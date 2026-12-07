@@ -187,14 +187,15 @@ class AdaptiveOneClassSVM(BaseModel):
 
     def _estimate_optimal_gamma(self, std: np.ndarray) -> float:
         """Estimate gamma from pairwise distances in the recent raw-data buffer."""
-        if len(self.data_buffer) < 10:
+        buffer_len = len(self.data_buffer)
+        if buffer_len < 10:
             return self.gamma
 
-        standardized = self._standardize(np.array(self.data_buffer), std)
-
-        n_samples = min(50, len(standardized))
-        indices = self.rng.choice(len(standardized), size=n_samples, replace=False)
-        sampled_data = standardized[indices]
+        n_samples = min(50, buffer_len)
+        indices = self.rng.choice(buffer_len, size=n_samples, replace=False)
+        sampled_data = self._standardize(
+            np.array([self.data_buffer[int(i)] for i in indices]), std
+        )
 
         # Each sample pairs with the next nine, in row-major order. The norm of
         # each difference is the square root of its dot product with itself,
@@ -212,23 +213,30 @@ class AdaptiveOneClassSVM(BaseModel):
         optimal_gamma = 1.0 / (2.0 * median_distance**2)
         return float(np.clip(optimal_gamma, self.gamma_min, self.gamma_max))
 
-    def _adapt_gamma(self, std: np.ndarray) -> None:
+    def _adapt_gamma(self, std: np.ndarray, *, refresh: bool = True) -> bool:
         """Adapt gamma every 20 learned samples."""
         if self.n_samples % 20 != 0:
-            return
+            return False
 
         target_gamma = self._estimate_optimal_gamma(std)
         gamma_diff = target_gamma - self.gamma
         if abs(gamma_diff) <= 0.01 * self.gamma:
-            return
+            return False
 
         self.gamma += self.adaptation_rate * gamma_diff
         self.gamma = float(np.clip(self.gamma, self.gamma_min, self.gamma_max))
-        self._update_kernel_matrix(std)
-        self._update_rho()
+        if refresh:
+            self._update_kernel_matrix(std)
+            self._update_rho()
+        return True
 
     def _manage_support_vectors(
-        self, x: np.ndarray, alpha_new: float, std: np.ndarray
+        self,
+        x: np.ndarray,
+        alpha_new: float,
+        std: np.ndarray,
+        *,
+        refresh: bool = True,
     ) -> None:
         """Add a raw support vector and enforce the configured budget."""
         self.support_vectors.append(x.copy())
@@ -251,8 +259,9 @@ class AdaptiveOneClassSVM(BaseModel):
             del self.birth_sample[remove_index]
 
         self._support_matrix = np.array(self.support_vectors)
-        self._update_kernel_matrix(std)
-        self._update_rho()
+        if refresh:
+            self._update_kernel_matrix(std)
+            self._update_rho()
 
     def _decision_function(self, x: np.ndarray, std: np.ndarray) -> float:
         """Compute the decision value for a raw feature vector."""
@@ -286,12 +295,19 @@ class AdaptiveOneClassSVM(BaseModel):
             self._schema.commit(prepared)
             return
 
+        needs_refresh = False
         decision_value = self._decision_function(raw_vector, std)
         if decision_value < -self.tolerance:
             alpha_new = min(-decision_value, 1.0 / self.nu)
-            self._manage_support_vectors(raw_vector, alpha_new, std)
+            self._manage_support_vectors(raw_vector, alpha_new, std, refresh=False)
+            needs_refresh = True
 
-        self._adapt_gamma(std)
+        if self._adapt_gamma(std, refresh=False):
+            needs_refresh = True
+
+        if needs_refresh:
+            self._update_kernel_matrix(std)
+            self._update_rho()
         self._schema.commit(prepared)
 
     def score_one(self, x: dict[str, float]) -> float:

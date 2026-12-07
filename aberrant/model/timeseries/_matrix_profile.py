@@ -403,6 +403,7 @@ def _nearest_multivariate_match(
     for candidate in candidates:
         index = int(candidate)
         distances = []
+        pruned = False
         for channel, query_stats in enumerate(query_statistics):
             reference = series[index : index + m, channel]
             if normalize:
@@ -422,7 +423,12 @@ def _nearest_multivariate_match(
                     )
             else:
                 distance = math.dist(reference, query[:, channel])
+            if distance >= best_distance:
+                pruned = True
+                break
             distances.append(distance)
+        if pruned:
+            continue
         joint_distance = max(distances)
         if joint_distance < best_distance:
             best_distance, best_index, best_channels = joint_distance, index, distances

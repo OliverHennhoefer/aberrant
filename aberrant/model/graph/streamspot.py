@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import struct
 from collections import OrderedDict, deque
 from dataclasses import dataclass
 
@@ -17,6 +18,9 @@ from aberrant._utils.validation import (
 from aberrant.base.model import BaseModel
 from aberrant.base.readiness import Readiness, ReadinessUnit
 from aberrant.exceptions import ValidationError
+
+_EDGE_TOKEN_STRUCT = struct.Struct("=cdcd")
+_TYPED_EDGE_TOKEN_STRUCT = struct.Struct("=cdcdcd")
 
 
 @dataclass(slots=True)
@@ -271,15 +275,9 @@ class StreamSpot(BaseModel):
         )
 
     def _edge_token(self, src: float, dst: float, edge_type: float | None) -> bytes:
-        payload = bytearray()
-        payload.extend(b"s")
-        payload.extend(np.float64(src).tobytes())
-        payload.extend(b"d")
-        payload.extend(np.float64(dst).tobytes())
-        if edge_type is not None:
-            payload.extend(b"y")
-            payload.extend(np.float64(edge_type).tobytes())
-        return bytes(payload)
+        if edge_type is None:
+            return _EDGE_TOKEN_STRUCT.pack(b"s", src, b"d", dst)
+        return _TYPED_EDGE_TOKEN_STRUCT.pack(b"s", src, b"d", dst, b"y", edge_type)
 
     def _candidate_shingle(self, tail: deque[bytes], token: bytes) -> bytes | None:
         if self.shingle_size == 1:

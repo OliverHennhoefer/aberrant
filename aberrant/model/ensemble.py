@@ -21,24 +21,28 @@ _COMBINATIONS = ("mean", "max", "median")
 
 
 class _History:
-    """A member's last learned scores, in arrival and in sorted order."""
+    """A member's last learned scores, in arrival and optionally sorted order."""
 
-    def __init__(self, size: int) -> None:
+    def __init__(self, size: int, *, keep_ordered: bool = True) -> None:
         self.size = size
+        self.keep_ordered = keep_ordered
         self.recent: deque[float] = deque()
         self.ordered: list[float] = []
 
     def add(self, score: float) -> None:
         if len(self.recent) == self.size:
             leaving = self.recent.popleft()
-            del self.ordered[bisect_left(self.ordered, leaving)]
+            if self.keep_ordered:
+                del self.ordered[bisect_left(self.ordered, leaving)]
         self.recent.append(score)
-        insort(self.ordered, score)
+        if self.keep_ordered:
+            insort(self.ordered, score)
 
     def copy(self) -> _History:
-        copied = _History(self.size)
+        copied = _History(self.size, keep_ordered=self.keep_ordered)
         copied.recent = deque(self.recent)
-        copied.ordered = list(self.ordered)
+        if self.keep_ordered:
+            copied.ordered = list(self.ordered)
         return copied
 
     def rank(self, score: float) -> float:
@@ -47,11 +51,10 @@ class _History:
         return (below + equal / 2) / len(self.ordered)
 
     def zscore(self, score: float) -> float:
-        size = len(self.ordered)
-        mean = math.fsum(self.ordered) / size
-        spread = math.sqrt(
-            math.fsum((item - mean) ** 2 for item in self.ordered) / size
-        )
+        values = self.recent
+        size = len(values)
+        mean = math.fsum(values) / size
+        spread = math.sqrt(math.fsum((item - mean) ** 2 for item in values) / size)
         return (score - mean) / spread if spread > 0 else 0.0
 
 
@@ -113,7 +116,10 @@ class ScoreEnsemble(BaseModel):
         self.warm_up = coerce_integer_count(warm_up, label="warm_up")
         if self.warm_up > self.window_size:
             raise ValueError("warm_up must be at most window_size")
-        self._histories = [_History(self.window_size) for _ in members]
+        keep_ordered = normalize == "rank"
+        self._histories = [
+            _History(self.window_size, keep_ordered=keep_ordered) for _ in members
+        ]
         self._scored: tuple[dict[str, float], list[float | None]] | None = None
         self._seen = 0
 
@@ -149,7 +155,10 @@ class ScoreEnsemble(BaseModel):
         """The combined normalized score, or 0.0 before readiness."""
         scores = self._member_scores(x)
         self._scored = (dict(x), scores)
-        if not self.readiness.ready:
+        if not (
+            all(score is not None for score in scores)
+            and min(len(history.recent) for history in self._histories) >= self.warm_up
+        ):
             return 0.0
         normalized = []
         for history, score in zip(self._histories, scores, strict=True):

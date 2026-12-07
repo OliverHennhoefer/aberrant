@@ -76,13 +76,13 @@ class _CMSGroup:
             gap_accumulated=np.zeros(shape, dtype=np.float64),
         )
 
-    def cells(self, indices: np.ndarray) -> list[_Cell]:
+    def cells(self, indices: list[int]) -> list[_Cell]:
         """Copy the queried cell of every row as plain Python numbers."""
-        return [_Cell(self, row, column) for row, column in enumerate(indices.tolist())]
+        return [_Cell(self, row, column) for row, column in enumerate(indices)]
 
-    def store(self, indices: np.ndarray, cells: list[_Cell]) -> None:
+    def store(self, indices: list[int], cells: list[_Cell]) -> None:
         """Write cells back to the queried cell of every row."""
-        for row, column in enumerate(indices.tolist()):
+        for row, column in enumerate(indices):
             cells[row].write(self, row, column)
 
 
@@ -307,16 +307,14 @@ class ISCONNA(BaseModel):
         """Number of observed samples processed via learn_one."""
         return self._samples_seen
 
-    def _indices(self, a: int, b: int) -> np.ndarray:
+    def _indices(self, a: int, b: int) -> list[int]:
         # The upstream implementation uses ((a + 347*b) * p + q) % cols.
         combined = int(a) + 347 * int(b)
-        return np.asarray(
-            [
-                (combined * multiplier + offset) % self.sketch_width
-                for multiplier, offset in self._hash_parameters
-            ],
-            dtype=np.intp,
-        )
+        width = self.sketch_width
+        return [
+            (combined * multiplier + offset) % width
+            for multiplier, offset in self._hash_parameters
+        ]
 
     @staticmethod
     def _g_test(current: float, accumulated: float, time: int) -> float:
@@ -327,9 +325,7 @@ class ISCONNA(BaseModel):
             # Work in log space so a large elapsed-time ratio cannot overflow.
             log_ratio = math.log(current) + math.log(time - 1) - math.log(accumulated)
             return 2.0 * current * abs(log_ratio)
-        return float(
-            2.0 * current * abs(np.log(current * float(time - 1) / accumulated))
-        )
+        return 2.0 * current * abs(math.log(current * float(time - 1) / accumulated))
 
     def _reset_group(self, group: _CMSGroup) -> None:
         group.frequency_current *= self.time_decay_factor
@@ -368,7 +364,7 @@ class ISCONNA(BaseModel):
     def _preview_group(
         self,
         group: _CMSGroup,
-        indices: np.ndarray,
+        indices: list[int],
         *,
         rollover: bool,
         time_index: int,
@@ -405,11 +401,28 @@ class ISCONNA(BaseModel):
             ),
         )
 
-    def _update_group(self, group: _CMSGroup, indices: np.ndarray) -> None:
-        cells = group.cells(indices)
-        for cell in cells:
-            cell.observe(self.time_decay_factor)
-        group.store(indices, cells)
+    def _update_group(self, group: _CMSGroup, indices: list[int]) -> None:
+        decay = self.time_decay_factor
+        freq_cur = group.frequency_current
+        freq_acc = group.frequency_accumulated
+        busy_cur = group.busy_current
+        busy_prev = group.busy_previous
+        width_cur = group.width_current
+        width_acc = group.width_accumulated
+        width_time = group.width_time
+        for row, column in enumerate(indices):
+            freq_cur[row, column] = freq_cur.item(row, column) + 1.0
+            freq_acc[row, column] = freq_acc.item(row, column) + 1.0
+            if not busy_cur.item(row, column):
+                w_cur = width_cur.item(row, column)
+                if not busy_prev.item(row, column):
+                    width_acc[row, column] = width_acc.item(row, column) + w_cur
+                    w_cur *= decay
+                    width_time[row, column] = (
+                        min(width_time.item(row, column), _COUNTER_LIMIT) + 1
+                    )
+                width_cur[row, column] = w_cur + 1.0
+                busy_cur[row, column] = True
 
     def _component_scores(
         self, bucket: int, src: int, dst: int
