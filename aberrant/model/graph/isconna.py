@@ -80,11 +80,6 @@ class _CMSGroup:
         """Copy the queried cell of every row as plain Python numbers."""
         return [_Cell(self, row, column) for row, column in enumerate(indices)]
 
-    def store(self, indices: list[int], cells: list[_Cell]) -> None:
-        """Write cells back to the queried cell of every row."""
-        for row, column in enumerate(indices):
-            cells[row].write(self, row, column)
-
 
 class _Cell:
     """
@@ -120,19 +115,6 @@ class _Cell:
         self.width_accumulated: float = group.width_accumulated.item(row, column)
         self.gap_current: float = group.gap_current.item(row, column)
         self.gap_accumulated: float = group.gap_accumulated.item(row, column)
-
-    def write(self, group: _CMSGroup, row: int, column: int) -> None:
-        """Write the cell's values to one cell of a sketch."""
-        group.busy_current[row, column] = self.busy_current
-        group.busy_previous[row, column] = self.busy_previous
-        group.width_time[row, column] = self.width_time
-        group.gap_time[row, column] = self.gap_time
-        group.frequency_current[row, column] = self.frequency_current
-        group.frequency_accumulated[row, column] = self.frequency_accumulated
-        group.width_current[row, column] = self.width_current
-        group.width_accumulated[row, column] = self.width_accumulated
-        group.gap_current[row, column] = self.gap_current
-        group.gap_accumulated[row, column] = self.gap_accumulated
 
     def roll_over(self, decay: float) -> None:
         """Move the cell to a new time bucket, as ``ISCONNA._reset_group`` does."""
