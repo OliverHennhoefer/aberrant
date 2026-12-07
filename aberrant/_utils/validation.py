@@ -13,6 +13,7 @@ from aberrant.exceptions import ValidationError
 
 # Built once: an ``int | float | np.number`` expression creates a union per call.
 _NUMERIC_TYPES = (int, float, np.number)
+_INTEGER_TYPES = (int, np.integer)
 # Exact value types whose float value is the value itself, so a well-formed
 # sample made of them needs only a finiteness check.
 _PLAIN_FLOAT_TYPES = (float, np.float64)
@@ -29,7 +30,7 @@ def coerce_integer_count(value: object, *, label: str, minimum: int = 1) -> int:
     else:
         requirement = f"an integer greater than {minimum - 1}"
     message = f"{label} must be {requirement}"
-    if isinstance(value, bool) or not isinstance(value, int | np.integer):
+    if isinstance(value, bool) or not isinstance(value, _INTEGER_TYPES):
         raise ValueError(message)
     result = int(value)
     if result < minimum:
@@ -61,7 +62,7 @@ def coerce_event_number(value: object, *, label: str) -> float:
 
 def coerce_integer_feature(value: object, key: str) -> int:
     """Return an integer-like finite feature value."""
-    if isinstance(value, int | np.integer):
+    if isinstance(value, _INTEGER_TYPES):
         return int(value)
     as_float = coerce_event_number(value, label=f"Feature '{key}'")
     as_int = int(round(as_float))
@@ -72,13 +73,18 @@ def coerce_integer_feature(value: object, key: str) -> int:
 
 def coerce_feature_values(features: Mapping[str, float]) -> dict[str, float]:
     """Validate a complete transformer sample, preserving float coercion."""
-    validated = {}
+    validated: dict[str, float] = {}
     for key, value in features.items():
-        try:
-            numeric = float(value)
-        except (TypeError, ValueError) as exc:
-            raise ValidationError(f"Feature '{key}' must be numeric") from exc
-        validated[key] = coerce_event_number(numeric, label=f"Feature '{key}'")
+        if type(value) is float:
+            numeric = value
+        else:
+            try:
+                numeric = float(value)
+            except (TypeError, ValueError) as exc:
+                raise ValidationError(f"Feature '{key}' must be numeric") from exc
+        if not math.isfinite(numeric):
+            raise ValidationError(f"Feature '{key}' must be finite")
+        validated[key] = numeric
     return validated
 
 
@@ -270,7 +276,7 @@ class MonotonicClock:
         current_time: int | float
         if implicit:
             current_time = arrival_index
-        elif isinstance(value, int | np.integer):
+        elif isinstance(value, _INTEGER_TYPES):
             current_time = int(value)
         else:
             current_time = coerce_event_number(value, label="Timestamp value")

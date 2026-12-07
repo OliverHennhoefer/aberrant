@@ -16,6 +16,8 @@ from .protocols import (
 )
 from .readiness import Readiness
 
+_NUMERIC_SCORE_TYPES = (int, float)
+
 
 class Pipeline:
     """Chain transformers with a transformer or model terminal.
@@ -84,6 +86,15 @@ class Pipeline:
         else:
             self._prefix = prefix
             self._terminal = second
+        self._prefix_transactional = tuple(
+            isinstance(stage, TransactionalLearnerProtocol) for stage in self._prefix
+        )
+        self._terminal_transactional = isinstance(
+            self._terminal, TransactionalLearnerProtocol
+        )
+        self._has_transactional = (
+            any(self._prefix_transactional) or self._terminal_transactional
+        )
 
     @property
     def first(self) -> TransformerProtocol:
@@ -114,15 +125,32 @@ class Pipeline:
 
     def learn_one(self, x: FeatureMap) -> None:
         """Learn from one sample using each prefix transformer's updated state."""
-        with ExitStack() as transaction:
+        if not self._has_transactional:
             current = x
             for transformer in self._prefix:
-                if isinstance(transformer, TransactionalLearnerProtocol):
-                    transaction.enter_context(transformer.learning_transaction(current))
                 transformer.learn_one(current)
                 current = self._checked_transform(transformer, current)
-            if isinstance(self._terminal, TransactionalLearnerProtocol):
-                transaction.enter_context(self._terminal.learning_transaction(current))
+            self._terminal.learn_one(current)
+            return
+        with ExitStack() as transaction:
+            current = x
+            for transformer, is_transactional in zip(
+                self._prefix, self._prefix_transactional, strict=True
+            ):
+                if is_transactional:
+                    transaction.enter_context(
+                        cast(
+                            "TransactionalLearnerProtocol", transformer
+                        ).learning_transaction(current)
+                    )
+                transformer.learn_one(current)
+                current = self._checked_transform(transformer, current)
+            if self._terminal_transactional:
+                transaction.enter_context(
+                    cast(
+                        "TransactionalLearnerProtocol", self._terminal
+                    ).learning_transaction(current)
+                )
             self._terminal.learn_one(current)
 
     def _transform_prefix(self, x: FeatureMap) -> FeatureMap:
@@ -151,6 +179,9 @@ class Pipeline:
         fresh = self.clone()
         self._prefix = fresh._prefix
         self._terminal = fresh._terminal
+        self._prefix_transactional = fresh._prefix_transactional
+        self._terminal_transactional = fresh._terminal_transactional
+        self._has_transactional = fresh._has_transactional
 
     def __getnewargs__(
         self,
@@ -225,7 +256,7 @@ class ModelPipeline(Pipeline):
         if not self.readiness.ready:
             return 0.0
         score = self._terminal.score_one(self._transform_prefix(x))
-        if not isinstance(score, int | float):
+        if not isinstance(score, _NUMERIC_SCORE_TYPES):
             raise PipelineError(
                 "The final component must return a numeric score from score_one."
             )
