@@ -9,7 +9,11 @@ from collections.abc import Hashable
 
 import numpy as np
 
-from aberrant.calibration._window import ScoreHistory, conformal_quantile
+from aberrant.calibration._window import (
+    ScoreHistory,
+    _remove_sorted,
+    conformal_quantile,
+)
 
 # Fewest excesses the generalized Pareto fit is made from.
 MIN_PEAKS = 10
@@ -183,9 +187,3 @@ def _log_likelihood(peaks: np.ndarray, gamma: float, sigma: float) -> float:
     return float(
         -len(peaks) * math.log(sigma) - (1 + 1 / gamma) * np.log(shifted).sum()
     )
-
-
-def _remove_sorted(values: list[float], value: float) -> None:
-    index = bisect.bisect_left(values, value)
-    if index < len(values) and values[index] == value:
-        del values[index]

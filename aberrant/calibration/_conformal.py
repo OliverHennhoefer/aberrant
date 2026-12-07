@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import bisect
 import math
+from collections import deque
 from collections.abc import Hashable, Sequence
 
 from aberrant.calibration._window import ScoreHistory, pinball
@@ -247,18 +248,20 @@ class NexCP:
         self.alpha = alpha
         self.rho = rho
         self.scores = SortedScores(max_len)
+        self._powers = [rho**age for age in range(max_len)]
 
     def predict(self, key: Hashable) -> float:
         items = self.scores.items
         if not items:
             return math.inf
         newest = self.scores.newest
+        powers = self._powers
         total = 1.0
         for _, index in items:
-            total += self.rho ** (newest - index)
+            total += powers[newest - index]
         cumulative = 0.0
         for score, index in items:
-            cumulative += self.rho ** (newest - index)
+            cumulative += powers[newest - index]
             if cumulative / total >= 1 - self.alpha:
                 return score
         return math.inf
@@ -357,10 +360,11 @@ class SFOGD:
 
 
 class _Expert:
-    __slots__ = ("start", "lifetime", "q", "g2", "z", "wz", "age")
+    __slots__ = ("start", "prior", "lifetime", "q", "g2", "z", "wz", "age")
 
     def __init__(self, start: int, lifetime: int, q: float) -> None:
         self.start = start
+        self.prior = 1 / (start * start * (1 + math.floor(math.log2(start))))
         self.lifetime = lifetime
         self.q = q
         self.g2 = 0.0
@@ -396,7 +400,7 @@ class SAOCP:
             return 0.0 if initial is None else initial
         zp = zw = num = num_prior = 0.0
         for e in self.experts:
-            prior = 1 / (e.start * e.start * (1 + math.floor(math.log2(e.start))))
+            prior = e.prior
             p = prior * max(0.0, e.weight())
             zp += prior
             zw += p
@@ -445,6 +449,7 @@ class SortedScores:
     def __init__(self, max_len: int) -> None:
         self.max_len = max_len
         self.items: list[tuple[float, int]] = []
+        self._recent: deque[float] = deque()
         self.n = 0
 
     @property
@@ -453,18 +458,16 @@ class SortedScores:
 
     def push(self, score: float) -> None:
         items = self.items
-        low, high = 0, len(items)
-        while low < high:
-            mid = (low + high) >> 1
-            if items[mid][0] < score:
-                low = mid + 1
-            else:
-                high = mid
-        items.insert(low, (score, self.n))
+        pos = bisect.bisect_left(items, (score, -1))
+        items.insert(pos, (score, self.n))
+        self._recent.append(score)
         self.n += 1
         if len(items) > self.max_len:
             oldest = self.n - 1 - self.max_len
-            for i, (_, index) in enumerate(items):
-                if index == oldest:
-                    del items[i]
+            oldest_score = self._recent.popleft()
+            idx = bisect.bisect_left(items, (oldest_score, -1))
+            while idx < len(items):
+                if items[idx][1] == oldest:
+                    del items[idx]
                     break
+                idx += 1

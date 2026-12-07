@@ -254,22 +254,26 @@ class ChangepointCP:
         self.model = BOCPD(history, lam)
         self.scores = SortedScores(max_len)
         self.decay = _powers(rho, max_len + 1)
+        self._floor_decay = [floor * d for d in self.decay]
 
     def _weight(self, survival: list[float], age: int) -> float:
-        return max(survival[age], self.floor * self.decay[age])
+        return max(survival[age], self._floor_decay[age])
 
     def predict(self, key: Hashable) -> float:
         items = self.scores.items
         if not items:
             return math.inf
         survival = self.model.survival(len(items))
+        weights = [
+            max(s, fd) for s, fd in zip(survival, self._floor_decay, strict=False)
+        ]
         newest = self.scores.newest
         total = 1.0
         for _, index in items:
-            total += self._weight(survival, newest - index)
+            total += weights[newest - index]
         cumulative = 0.0
         for score, index in items:
-            cumulative += self._weight(survival, newest - index)
+            cumulative += weights[newest - index]
             if cumulative / total >= 1 - self.alpha:
                 return score
         return math.inf
@@ -311,18 +315,24 @@ class BayesianBelief:
             return math.inf
         newest = self.scores.newest
         c = (1 - self.lam) * (1 - self.beta)
-        empirical = sum(c * self.decay[newest - index] for _, index in items)
+        decay = self.decay
+        empirical = sum(c * decay[newest - index] for _, index in items)
         p0 = max(0.0, 1 - empirical)
         low, span = self.low, self.high - self.low
         target = 1 - self.alpha
         cumulative = 0.0
         for score, index in items:
-            if cumulative + p0 * self._uniform(score) >= target:
+            if span > 0:
+                uniform = min(1.0, max(0.0, (score - low) / span))
+            else:
+                uniform = 1.0 if score >= low else 0.0
+            prior_term = p0 * uniform
+            if cumulative + prior_term >= target:
                 if span > 0 and p0 > 0:
                     return low + span * min(1.0, (target - cumulative) / p0)
                 return score
-            cumulative += c * self.decay[newest - index]
-            if cumulative + p0 * self._uniform(score) >= target:
+            cumulative += c * decay[newest - index]
+            if cumulative + prior_term >= target:
                 return score
         if span > 0 and p0 > 0:
             return low + span * min(1.0, max(0.0, (target - cumulative) / p0))

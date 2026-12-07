@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import bisect
 import math
 from collections import deque
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
+from itertools import chain
 from time import perf_counter_ns
 
 from aberrant import __version__
@@ -209,14 +211,14 @@ class ForecastEvaluator:
         errors: list[tuple[float, float | None] | None] = [None] * self._horizon
         if value is None:
             return errors
-        for issued, forecast in [*self._pending, (self._n_seen, current)]:
+        for issued, forecast in chain(self._pending, ((self._n_seen, current),)):
             lead = self._n_seen - issued + 1
-            if (
-                forecast is not None
-                and lead <= self._horizon
-                and lead in forecast.leads
-            ):
-                errors[lead - 1] = (value - forecast.point(lead), forecast.spread(lead))
+            if forecast is not None and lead <= self._horizon:
+                leads = forecast.leads
+                index = bisect.bisect_left(leads, lead)
+                if index < len(leads) and leads[index] == lead:
+                    spread = None if forecast.scale is None else forecast.scale[index]
+                    errors[lead - 1] = (value - forecast.mean[index], spread)
         return errors
 
     def update(self, value: float | None) -> ForecastRecord:
