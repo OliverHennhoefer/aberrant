@@ -83,6 +83,24 @@ def test_zscore_uses_each_members_own_mean_and_spread() -> None:
     assert ensemble.score_one({"a": 5.0, "b": 9.0}) == pytest.approx((3.0 + 0.0) / 2)
 
 
+def test_zscore_forgets_the_oldest_score_and_restores_on_failure() -> None:
+    ensemble = learned(
+        ScoreEnsemble(
+            [Echo(feature="a"), Restoring(feature="b")],
+            normalize="zscore",
+            window_size=2,
+            warm_up=2,
+        ),
+        [(100.0, 100.0), (1.0, 1.0), (3.0, 3.0)],
+    )
+    assert ensemble.score_one({"a": 5.0, "b": 5.0}) == pytest.approx(3.0)
+    with pytest.raises(RuntimeError), ensemble.learning_transaction({"a": 7.0}):
+        ensemble.learn_one({"a": 7.0, "b": 7.0})
+        raise RuntimeError("a later step refused")
+    assert [list(history.recent) for history in ensemble._histories] == [[1.0, 3.0]] * 2
+    assert ensemble.score_one({"a": 5.0, "b": 5.0}) == pytest.approx(3.0)
+
+
 @pytest.mark.parametrize(
     ("combine", "expected"), [("mean", 0.5), ("max", 1.0), ("median", 0.5)]
 )
