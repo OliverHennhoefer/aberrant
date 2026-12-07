@@ -64,6 +64,26 @@ def _plain_value(value: object) -> object:
     return value
 
 
+_COMPONENT_FIELDS = frozenset({"id", "params"})
+_DETECTOR_FIELDS = frozenset({"version", "model", "transformers"})
+
+
+def _reject_unexpected_fields(
+    value: Mapping[str, object], allowed: frozenset[str], label: str
+) -> None:
+    unexpected = set(value) - allowed
+    if unexpected:
+        names = ", ".join(sorted(str(name) for name in unexpected))
+        message = f"Unexpected {label} fields: {names}"
+        raise ConfigurationError(
+            message,
+            issues=tuple(
+                ConfigurationIssue("invalid_configuration", (str(name),), message)
+                for name in sorted(unexpected, key=str)
+            ),
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class ComponentConfig:
     """A catalog component identifier and its constructor parameters."""
@@ -95,17 +115,7 @@ class ComponentConfig:
     @classmethod
     def from_mapping(cls, value: Mapping[str, object]) -> ComponentConfig:
         """Parse a strict JSON-compatible component object."""
-        unexpected = set(value) - {"id", "params"}
-        if unexpected:
-            names = ", ".join(sorted(str(name) for name in unexpected))
-            message = f"Unexpected component fields: {names}"
-            raise ConfigurationError(
-                message,
-                issues=tuple(
-                    ConfigurationIssue("invalid_configuration", (str(name),), message)
-                    for name in sorted(unexpected, key=str)
-                ),
-            )
+        _reject_unexpected_fields(value, _COMPONENT_FIELDS, "component")
         if "id" not in value:
             raise invalid(
                 "invalid_configuration",
@@ -157,17 +167,7 @@ class DetectorConfig:
     @classmethod
     def from_mapping(cls, value: Mapping[str, object]) -> DetectorConfig:
         """Parse the versioned, strict detector configuration format."""
-        unexpected = set(value) - {"version", "model", "transformers"}
-        if unexpected:
-            names = ", ".join(sorted(str(name) for name in unexpected))
-            message = f"Unexpected detector fields: {names}"
-            raise ConfigurationError(
-                message,
-                issues=tuple(
-                    ConfigurationIssue("invalid_configuration", (str(name),), message)
-                    for name in sorted(unexpected, key=str)
-                ),
-            )
+        _reject_unexpected_fields(value, _DETECTOR_FIELDS, "detector")
         version = value.get("version", CONFIG_FORMAT_VERSION)
         if type(version) is not int or version != CONFIG_FORMAT_VERSION:
             raise invalid(
@@ -477,21 +477,26 @@ class ResolvedDetectorConfig:
 
     def build(self) -> ModelProtocol:
         """Construct independent components, never reusing a learned detector."""
-        model = _model_instance(self._model)
-        transformers: list[TransformerProtocol] = []
-        for component in self._transformers:
-            transformer = component.build()
-            if not isinstance(transformer, TransformerProtocol):  # pragma: no cover
-                raise RuntimeError(
-                    f"Catalog transformer '{component.spec.id}' has an invalid interface"
-                )
-            transformers.append(transformer)
-        if not transformers:
-            return model
-        prefix = transformers[0]
-        for transformer in transformers[1:]:
-            prefix = Pipeline(prefix, transformer)
-        return Pipeline(prefix, model)
+        return _build_pipeline(_model_instance(self._model), self._transformers)
+
+
+def _build_pipeline(
+    model: ModelProtocol, transformers: tuple[_ResolvedComponent, ...]
+) -> ModelProtocol:
+    built_transformers: list[TransformerProtocol] = []
+    for component in transformers:
+        transformer = component.build()
+        if not isinstance(transformer, TransformerProtocol):  # pragma: no cover
+            raise RuntimeError(
+                f"Catalog transformer '{component.spec.id}' has an invalid interface"
+            )
+        built_transformers.append(transformer)
+    if not built_transformers:
+        return model
+    prefix = built_transformers[0]
+    for transformer in built_transformers[1:]:
+        prefix = Pipeline(prefix, transformer)
+    return Pipeline(prefix, model)
 
 
 def _fingerprint(config: DetectorConfig) -> str:
@@ -554,10 +559,10 @@ def normalize_detector_config(
     return normalized
 
 
-def _capabilities(
+def _capabilities_with_model(
     model: _ResolvedComponent,
     transformers: tuple[_ResolvedComponent, ...],
-) -> ModelCapabilities:
+) -> tuple[ModelCapabilities, ModelProtocol]:
     feature_count: int | None = None
     for transformer in transformers:
         assert isinstance(transformer.spec, TransformerSpec)
@@ -569,7 +574,8 @@ def _capabilities(
     assert isinstance(model.spec, ModelSpec)
     with _at((*model.loc, "params")):
         capabilities = model.spec._resolved_capabilities(model.params)
-    capabilities = _with_warm_up(capabilities, _model_instance(model))
+    instance = _model_instance(model)
+    capabilities = _with_warm_up(capabilities, instance)
     if feature_count is not None and not capabilities.feature_count.accepts(
         feature_count
     ):
@@ -587,7 +593,7 @@ def _capabilities(
             f"Model '{model.spec.id}' expects {expected} features, but its "
             f"transformer pipeline produces {feature_count}",
         )
-    return capabilities
+    return capabilities, instance
 
 
 def _with_warm_up(
@@ -648,7 +654,7 @@ def resolve_detector_config(
 ) -> ResolvedDetectorConfig:
     """Resolve a reusable configuration, building the model once for its warm-up."""
     normalized, model, transformers = _resolve_components(config)
-    capabilities = _capabilities(model, transformers)
+    capabilities, _ = _capabilities_with_model(model, transformers)
     return ResolvedDetectorConfig(normalized, capabilities, model, transformers)
 
 
@@ -663,4 +669,6 @@ def build_detector(
     config: DetectorConfig | Mapping[str, object],
 ) -> ModelProtocol:
     """Validate and construct a model-ending pipeline from declarative config."""
-    return resolve_detector_config(config).build()
+    _, model, transformers = _resolve_components(config)
+    _, instance = _capabilities_with_model(model, transformers)
+    return _build_pipeline(instance, transformers)

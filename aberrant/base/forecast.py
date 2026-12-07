@@ -5,12 +5,14 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
+_NUMERIC_TYPES = (int, float)
+
 
 def _finite_tuple(values: object, label: str) -> tuple[float, ...]:
     if not isinstance(values, tuple):
         raise ValueError(f"{label} must be a tuple")
     for value in values:
-        if isinstance(value, bool) or not isinstance(value, int | float):
+        if isinstance(value, bool) or not isinstance(value, _NUMERIC_TYPES):
             raise ValueError(f"{label} must hold numbers")
         if not math.isfinite(value):
             raise ValueError(f"{label} must be finite")

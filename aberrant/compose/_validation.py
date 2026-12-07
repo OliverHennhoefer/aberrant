@@ -1,5 +1,6 @@
 """Construction-time graph checks and finite, detached feature boundaries."""
 
+import math
 from collections.abc import Sequence
 from heapq import heappop, heappush
 
@@ -120,6 +121,19 @@ def checked_features(
     value: object, expected: tuple[str, ...] | None = None
 ) -> dict[str, float]:
     """Own each branch mapping, preserving an already established feature order."""
+    if expected is not None and isinstance(value, dict) and len(value) == len(expected):
+        result: dict[str, float] = {}
+        try:
+            for key in expected:
+                item = value[key]
+                if type(item) is float and math.isfinite(item):
+                    result[key] = item
+                else:
+                    break
+            else:
+                return result
+        except KeyError:
+            pass
     if not isinstance(value, dict) or not value:
         raise ValueError("Graph features must be a non-empty dict[str, float]")
     if any(not isinstance(key, str) or not key for key in value):

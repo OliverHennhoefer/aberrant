@@ -154,7 +154,7 @@ class GraphPipeline(Parameterized):
         execution: LearningPass,
         transactions: LearningTransactions,
     ) -> None:
-        current = dict(execution.available[node.input])
+        current = execution.available[node.input]
         execution.phase = "learn"
         transactions.enter_learner(node.transformer, current)
         self._observe_call(
@@ -175,7 +175,7 @@ class GraphPipeline(Parameterized):
         if self.output not in execution.available:
             return
         execution.node_id, execution.phase = MODEL, "learn"
-        current = dict(execution.available[self.output])
+        current = execution.available[self.output]
         transactions.enter_learner(self.model, current)
         self._observe_call(
             MODEL, "learn", current, lambda: self.model.learn_one(dict(current))
@@ -247,26 +247,27 @@ class GraphPipeline(Parameterized):
         available: dict[str, dict[str, float]],
         schemas: dict[str, tuple[str, ...]],
     ) -> dict[str, float]:
-        started = perf_counter_ns()
+        started = perf_counter_ns() if self.observer is not None else 0
         merged: dict[str, float] = {}
         for source in node.inputs:
             values = available[source]
-            if set(merged).intersection(values):
+            if not merged.keys().isdisjoint(values):
                 raise ValueError(
                     "Merge produces duplicate features; rename them explicitly"
                 )
             merged.update(values)
         result = checked_features(merged, schemas.get(node.id))
         schemas[node.id] = tuple(result)
-        self._emit(
-            NodeObservation(
-                node.id,
-                "merge",
-                tuple(merged.items()),
-                tuple(result.items()),
-                perf_counter_ns() - started,
+        if self.observer is not None:
+            self._emit(
+                NodeObservation(
+                    node.id,
+                    "merge",
+                    tuple(merged.items()),
+                    tuple(result.items()),
+                    perf_counter_ns() - started,
+                )
             )
-        )
         return result
 
     def _observe_call(
