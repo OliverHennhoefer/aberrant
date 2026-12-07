@@ -213,8 +213,8 @@ class AdaptiveOneClassSVM(BaseModel):
         optimal_gamma = 1.0 / (2.0 * median_distance**2)
         return float(np.clip(optimal_gamma, self.gamma_min, self.gamma_max))
 
-    def _adapt_gamma(self, std: np.ndarray, *, refresh: bool = True) -> bool:
-        """Adapt gamma every 20 learned samples."""
+    def _adapt_gamma(self, std: np.ndarray) -> bool:
+        """Adapt gamma every 20 learned samples; the caller refreshes the kernel."""
         if self.n_samples % 20 != 0:
             return False
 
@@ -225,9 +225,6 @@ class AdaptiveOneClassSVM(BaseModel):
 
         self.gamma += self.adaptation_rate * gamma_diff
         self.gamma = float(np.clip(self.gamma, self.gamma_min, self.gamma_max))
-        if refresh:
-            self._update_kernel_matrix(std)
-            self._update_rho()
         return True
 
     def _manage_support_vectors(
@@ -302,7 +299,7 @@ class AdaptiveOneClassSVM(BaseModel):
             self._manage_support_vectors(raw_vector, alpha_new, std, refresh=False)
             needs_refresh = True
 
-        if self._adapt_gamma(std, refresh=False):
+        if self._adapt_gamma(std):
             needs_refresh = True
 
         if needs_refresh:
