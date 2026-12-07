@@ -293,10 +293,17 @@ def _path_length(path: list[MondrianNode]) -> float:
 
 
 def _plan(
-    trees: Sequence[MondrianTree], values: np.ndarray
+    trees: Sequence[MondrianTree],
+    values: np.ndarray,
+    selected_indices: np.ndarray | None = None,
 ) -> tuple[np.ndarray, list[list[float]], list[list[MondrianNode]]]:
     """Project a point into the subspace of each tree and walk each tree."""
-    points = values[np.array([tree.selected_indices for tree in trees])]
+    indices = (
+        selected_indices
+        if selected_indices is not None
+        else np.array([tree.selected_indices for tree in trees])
+    )
+    points = values[indices]
     rows = points.tolist()
     paths = [tree._walk(row) for tree, row in zip(trees, rows, strict=True)]
     return points, rows, paths
@@ -459,6 +466,7 @@ class MondrianIsolationForest(BaseModel):
 
         self.rng = np.random.default_rng(seed)
         self.trees: list[MondrianTree] = []
+        self._selected_indices: np.ndarray | None = None
         self.n_samples = 0
         self._schema = FeatureSchema()
         self._window: deque[np.ndarray] = deque(maxlen=window_size)
@@ -480,7 +488,7 @@ class MondrianIsolationForest(BaseModel):
         if planned is not None and planned.key == values.tobytes():
             _extend_all(self.trees, planned.points, planned.rows, planned.paths)
         else:
-            _extend_all(self.trees, *_plan(self.trees, values))
+            _extend_all(self.trees, *_plan(self.trees, values, self._selected_indices))
 
         self.n_samples += 1
         if self.window_size is not None:
@@ -510,8 +518,17 @@ class MondrianIsolationForest(BaseModel):
         for point in self._window:
             if not building:
                 break
-            trees = [self.trees[t] for t in building]
-            points, rows, paths = _plan(trees, point)
+            if len(building) == len(self.trees):
+                trees = self.trees
+                selected = self._selected_indices
+            else:
+                trees = [self.trees[t] for t in building]
+                selected = (
+                    self._selected_indices[building]
+                    if self._selected_indices is not None
+                    else None
+                )
+            points, rows, paths = _plan(trees, point, selected)
             rates = _walk_rates(paths, points)
             for t, tree, x_values, row, path, path_rates in zip(
                 list(building), trees, points, rows, paths, rates, strict=True
@@ -540,7 +557,7 @@ class MondrianIsolationForest(BaseModel):
             return 0.0
 
         values = prepared.values
-        points, rows, paths = _plan(self.trees, values)
+        points, rows, paths = _plan(self.trees, values, self._selected_indices)
         self._planned = _Plan(values.tobytes(), points, rows, paths)
         path_length_sum = 0.0
         for path in paths:
@@ -571,6 +588,9 @@ class MondrianIsolationForest(BaseModel):
             tree_seed = int(self.rng.integers(0, max_seed))
             tree_rng = np.random.default_rng(tree_seed)
             self.trees.append(MondrianTree(selected_indices, self.lifetime, tree_rng))
+        self._selected_indices = np.array(
+            [tree.selected_indices for tree in self.trees]
+        )
 
     def _compute_c_factor(self) -> float:
         """Compute forest-level isolation normalization term."""

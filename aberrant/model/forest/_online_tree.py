@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from bisect import bisect_right
 from collections import deque
 from collections.abc import Sequence
@@ -29,6 +30,11 @@ class _Bounds:
         minimum = data.min(axis=0).astype(np.float64)
         maximum = data.max(axis=0).astype(np.float64)
         return cls(np.vstack((minimum, -maximum)))
+
+    @classmethod
+    def from_point(cls, point: np.ndarray) -> _Bounds:
+        point_f64 = point.astype(np.float64, copy=False)
+        return cls(np.stack((point_f64, -point_f64)))
 
     @classmethod
     def union(cls, bounds: Sequence[_Bounds]) -> _Bounds:
@@ -109,9 +115,7 @@ class OnlineIsolationTree:
     ) -> float:
         if num_samples < max_leaf_samples:
             return 0.0
-        return float(
-            np.log(num_samples / max_leaf_samples) / np.log(2 * branching_factor)
-        )
+        return math.log(num_samples / max_leaf_samples) / math.log(2 * branching_factor)
 
     @staticmethod
     def get_random_path_lengths(

@@ -19,7 +19,7 @@ def _point_box(point: np.ndarray) -> np.ndarray:
     return np.stack((point, np.negative(point)))
 
 
-@dataclass(eq=False)
+@dataclass(eq=False, slots=True)
 class _RCFLeaf:
     """Leaf node for one or more identical points.
 
@@ -34,7 +34,7 @@ class _RCFLeaf:
     size: int = 1
 
 
-@dataclass(eq=False)
+@dataclass(eq=False, slots=True)
 class _RCFBranch:
     """Branch node with random cut split."""
 
@@ -124,7 +124,9 @@ def _descend(
     cuts: list[tuple[int, float, np.ndarray] | None] = [None] * len(trees)
     skipped = [0] * len(trees)
     scratch = np.zeros((len(trees), point.size + 1))
+    all_rows = np.arange(len(trees))
     while active:
+        rows = all_rows[: len(active)]
         boxes = np.array([branch.box for branch in branches])
         expanded = np.minimum(boxes, point_box)
         low = expanded[:, 0]
@@ -133,8 +135,7 @@ def _descend(
         # A box without span samples no cut and draws nothing.
         drawing = totals > 0.0
         randoms = _draw_uniforms(draws, active, drawing, skipped)
-        dims, cut_values = _place_cuts(low, spans, randoms * totals, scratch)
-        rows = np.arange(len(active))
+        dims, cut_values = _place_cuts(low, spans, randoms * totals, scratch, rows)
         hits = (cut_values <= boxes[rows, 0, dims]) | (
             np.negative(cut_values) <= boxes[rows, 1, dims]
         )
@@ -183,7 +184,11 @@ def _draw_uniforms(
 
 
 def _place_cuts(
-    low: np.ndarray, spans: np.ndarray, offsets: np.ndarray, scratch: np.ndarray
+    low: np.ndarray,
+    spans: np.ndarray,
+    offsets: np.ndarray,
+    scratch: np.ndarray,
+    rows: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return the dimension and value of the cut at each row's offset.
 
@@ -194,7 +199,6 @@ def _place_cuts(
     before = scratch[: len(offsets)]
     np.add.accumulate(spans, axis=1, out=before[:, 1:])
     dims = np.minimum(_search_right(before[:, 1:], offsets), spans.shape[1] - 1)
-    rows = np.arange(len(offsets))
     return dims, low[rows, dims] + (offsets - before[rows, dims])
 
 

@@ -257,9 +257,15 @@ class _RandomHistogramTree:
         self._node_random: dict[int, tuple[float, float]] = {}
         self.root: _RHFNode | None = None
 
-    def build(self, points: list[np.ndarray]) -> None:
+    def build(
+        self,
+        points: list[np.ndarray],
+        root_stats: tuple[np.ndarray, np.ndarray, np.ndarray, float] | None = None,
+    ) -> None:
         """Build a complete tree from one reference window."""
-        self.root = self._build_node(points, 0, 0, self._node_random)
+        self.root = self._build_node(
+            points, 0, 0, self._node_random, precomputed=root_stats
+        )
 
     def _random_values(
         self,
@@ -302,36 +308,42 @@ class _RandomHistogramTree:
         depth: int,
         node_id: int,
         draws: dict[int, tuple[float, float]],
+        precomputed: tuple[np.ndarray, np.ndarray, np.ndarray, float] | None = None,
     ) -> _RHFNode:
-        leaf = _RHFLeaf(depth=depth, node_id=node_id, points=list(points))
         if len(points) <= 1 or depth >= self.max_depth:
-            return leaf
+            return _RHFLeaf(depth=depth, node_id=node_id, points=list(points))
 
-        matrix = np.array(points)
-        moments = np.array([_fold_moments(column) for column in matrix.T.tolist()])
-        weights = _kurtosis_weights(moments)
-        total = float(np.sum(weights))
+        if precomputed is not None:
+            matrix, moments, weights, total = precomputed
+        else:
+            matrix = np.array(points)
+            moments = np.array([_fold_moments(column) for column in matrix.T.tolist()])
+            weights = _kurtosis_weights(moments)
+            total = float(np.sum(weights))
         if total <= 0.0:
-            return leaf
-        feature_random, _ = self._random_values(node_id, draws)
+            return _RHFLeaf(depth=depth, node_id=node_id, points=list(points))
+        feature_random, split_random = self._random_values(node_id, draws)
         feature = _selected_feature(weights, total, feature_random)
 
         values = matrix[:, feature]
         minimum = float(np.min(values))
         maximum = float(np.max(values))
         if minimum == maximum:
-            return leaf
-        _, split_random = self._random_values(node_id, draws)
+            return _RHFLeaf(depth=depth, node_id=node_id, points=list(points))
         split_value = minimum + split_random * (maximum - minimum)
         # Values are finite and the split value is not NaN, so every point
         # goes to exactly one side.
-        goes_left = (values <= split_value).tolist()
-        left_points = [p for p, left in zip(points, goes_left, strict=True) if left]
-        right_points = [
-            p for p, left in zip(points, goes_left, strict=True) if not left
-        ]
+        left_points: list[np.ndarray] = []
+        right_points: list[np.ndarray] = []
+        for point, go_left in zip(
+            points, (values <= split_value).tolist(), strict=True
+        ):
+            if go_left:
+                left_points.append(point)
+            else:
+                right_points.append(point)
         if not left_points or not right_points:
-            return leaf
+            return _RHFLeaf(depth=depth, node_id=node_id, points=list(points))
 
         return _RHFBranch(
             depth=depth,
@@ -367,7 +379,7 @@ class _RandomHistogramTree:
         return self.leaf_size(point)
 
     @staticmethod
-    def _leaf_size_from(node: _RHFNode, point: np.ndarray) -> int:
+    def _leaf_size_from(node: _RHFNode, point: np.ndarray | list[float]) -> int:
         """Return the leaf size reached by a point from a supplied subtree."""
         while isinstance(node, _RHFBranch):
             node = node.child(point)
@@ -447,6 +459,13 @@ class RHF(BaseModel):
         names = self._schema.names
         if names is None:
             raise RuntimeError("Forest schema is not initialized")
+        root_stats: tuple[np.ndarray, np.ndarray, np.ndarray, float] | None = None
+        if len(points) > 1 and self.max_depth > 0:
+            matrix = np.array(points)
+            moments = np.array([_fold_moments(column) for column in matrix.T.tolist()])
+            weights = _kurtosis_weights(moments)
+            total = float(np.sum(weights))
+            root_stats = (matrix, moments, weights, total)
         self._trees = []
         for tree_index in range(self.n_trees):
             tree = _RandomHistogramTree(
@@ -454,7 +473,7 @@ class RHF(BaseModel):
                 len(names),
                 self._tree_seed_sequences[tree_index],
             )
-            tree.build(points)
+            tree.build(points, root_stats=root_stats)
             self._trees.append(tree)
         self._forest_size = len(points)
 
@@ -501,9 +520,10 @@ class RHF(BaseModel):
 
         insertions = _plan_insertions(self._trees, point, preview=True)
         self._previewed = (point, insertions)
+        values = point.tolist()
         score = 0.0
         for insertion in insertions:
-            leaf_size = _RandomHistogramTree._leaf_size_from(insertion.subtree, point)
+            leaf_size = _RandomHistogramTree._leaf_size_from(insertion.subtree, values)
             if leaf_size > 0:
                 score += math.log(float(candidate_size) / float(leaf_size))
         return float(score)

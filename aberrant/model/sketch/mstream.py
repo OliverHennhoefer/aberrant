@@ -33,6 +33,7 @@ class _NumericState:
     """Initialized state for numeric attributes."""
 
     indices: np.ndarray
+    feature_index: np.ndarray
     minimum: np.ndarray
     maximum: np.ndarray
     counts: _CountState
@@ -43,6 +44,7 @@ class _CategoricalState:
     """Initialized state for categorical attributes."""
 
     indices: np.ndarray
+    feature_index: np.ndarray
     hash_a: np.ndarray
     hash_b: np.ndarray
     counts: _CountState
@@ -137,6 +139,11 @@ class MStream(BaseModel):
     def _reset_state(self) -> None:
         self._rng = np.random.default_rng(self.seed)
         self._row_index = np.arange(self.n_hashes, dtype=np.intp)
+        n_record_bits = math.ceil(math.log2(self.sketch_width))
+        self._bit_weights = np.left_shift(
+            np.int64(1),
+            np.arange(n_record_bits, dtype=np.int64),
+        )
         self._boundary = NumericEventBoundary(
             time_key=self.time_key,
             integer_time=True,
@@ -183,10 +190,10 @@ class MStream(BaseModel):
         numeric_indices: np.ndarray,
         categorical_indices: np.ndarray,
     ) -> tuple[np.ndarray, np.ndarray]:
-        numeric = values[numeric_indices]
         if categorical_indices.size == 0:
-            return numeric, _NO_CATEGORIES
+            return values, _NO_CATEGORIES
 
+        numeric = values[numeric_indices]
         categorical_values = values[categorical_indices]
         rounded = np.rint(categorical_values)
         # Values are finite, so this is np.allclose with rtol=0 and atol=1e-9.
@@ -213,6 +220,7 @@ class MStream(BaseModel):
         )
         numeric = _NumericState(
             indices=numeric_indices,
+            feature_index=np.arange(n_numeric, dtype=np.intp),
             minimum=np.full(n_numeric, np.inf, dtype=np.float64),
             maximum=np.full(n_numeric, -np.inf, dtype=np.float64),
             counts=_CountState(
@@ -228,6 +236,7 @@ class MStream(BaseModel):
         )
         categorical = _CategoricalState(
             indices=categorical_indices,
+            feature_index=np.arange(n_categorical, dtype=np.intp)[:, np.newaxis],
             hash_a=self._rng.integers(
                 1,
                 high,
@@ -312,17 +321,18 @@ class MStream(BaseModel):
     def _numeric_bins(self, normalized: np.ndarray) -> np.ndarray:
         return np.floor(normalized * float(self.sketch_width - 1)).astype(np.intp)
 
-    def _numeric_cells(self, normalized: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def _numeric_cells(
+        self, state: _NumericState, normalized: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
         """Index the histogram cell of every numeric feature."""
-        bins = self._numeric_bins(normalized)
-        return np.arange(bins.size), bins
+        return state.feature_index, self._numeric_bins(normalized)
 
     def _categorical_cells(
         self, state: _CategoricalState, categorical: np.ndarray
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Index the hashed cell of every categorical feature in every row."""
         bins = self._categorical_bins(state, categorical)
-        return np.arange(len(bins))[:, np.newaxis], self._row_index, bins
+        return state.feature_index, self._row_index, bins
 
     def _categorical_bins(
         self,
@@ -347,11 +357,7 @@ class MStream(BaseModel):
             numeric_hash = np.zeros(self.n_hashes, dtype=np.int64)
         else:
             signs = np.einsum("rbn,n->rb", state.numeric_planes, normalized) >= 0.0
-            bit_weights = np.left_shift(
-                np.int64(1),
-                np.arange(signs.shape[1], dtype=np.int64),
-            )
-            numeric_hash = signs.astype(np.int64) @ bit_weights
+            numeric_hash = signs.astype(np.int64) @ self._bit_weights
 
         categorical_hash = (
             state.categorical_weights @ categorical
@@ -375,6 +381,19 @@ class MStream(BaseModel):
             + math.log(time_index)
             + math.log1p(1 / max(1, time_index - 1))
         )
+
+    @staticmethod
+    def _log_anomaly_with_terms(
+        total: float,
+        current: float,
+        inv_time: float,
+        log_time: float,
+        log1p_term: float,
+    ) -> float:
+        residual = max(0.0, current - total * inv_time)
+        if residual == 0.0:
+            return -math.inf
+        return 2.0 * math.log(residual) - math.log(total) + log_time + log1p_term
 
     def _candidate_counts(
         self,
@@ -400,17 +419,22 @@ class MStream(BaseModel):
     ) -> float:
         rollover = self._is_rollover(state, bucket)
         time_index = self._time_index(state, bucket)
+        inv_time = 1 / time_index
+        log_time = math.log(time_index)
+        log1p_term = math.log1p(1 / max(1, time_index - 1))
         log_statistics: list[float] = []
 
         decay = self.alpha if rollover else 1.0
-        numeric_cells = self._numeric_cells(normalized)
+        numeric_cells = self._numeric_cells(state.numeric, normalized)
         numeric_currents = state.numeric.counts.current[numeric_cells] * decay + 1.0
         numeric_totals = state.numeric.counts.total[numeric_cells] + 1.0
         for total, current in zip(
             numeric_totals.tolist(), numeric_currents.tolist(), strict=True
         ):
             log_statistics.append(
-                self._counts_to_log_anomaly(total, current, time_index)
+                self._log_anomaly_with_terms(
+                    total, current, inv_time, log_time, log1p_term
+                )
             )
 
         if categorical.size:
@@ -425,7 +449,9 @@ class MStream(BaseModel):
                 strict=True,
             ):
                 log_statistics.append(
-                    self._counts_to_log_anomaly(total, current, time_index)
+                    self._log_anomaly_with_terms(
+                        total, current, inv_time, log_time, log1p_term
+                    )
                 )
 
         record_bins = self._record_bins(state.record, normalized, categorical)
@@ -434,7 +460,9 @@ class MStream(BaseModel):
             record_bins,
             rollover=rollover,
         )
-        log_statistics.append(self._counts_to_log_anomaly(total, current, time_index))
+        log_statistics.append(
+            self._log_anomaly_with_terms(total, current, inv_time, log_time, log1p_term)
+        )
         # Initial log(1) preserves log(1 + sum(statistics)), including all zeros.
         return float(np.logaddexp.reduce(log_statistics, initial=0.0))
 
@@ -478,7 +506,7 @@ class MStream(BaseModel):
 
         normalized = self._normalize_numeric(state.numeric, numeric, update=True)
         # Every cell below is distinct, so each is incremented exactly once.
-        numeric_cells = self._numeric_cells(normalized)
+        numeric_cells = self._numeric_cells(state.numeric, normalized)
         state.numeric.counts.current[numeric_cells] += 1.0
         state.numeric.counts.total[numeric_cells] += 1.0
 

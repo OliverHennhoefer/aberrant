@@ -167,35 +167,25 @@ class SDOStream(BaseModel):
             return np.zeros(0, dtype=np.float64)
 
         diff = observer_matrix - vector
-        abs_diff = np.abs(diff)
 
         if self.distance == "euclidean":
-            return np.asarray(np.sqrt(np.sum(diff * diff, axis=1)), dtype=np.float64)
+            np.square(diff, out=diff)
+            return np.asarray(np.sqrt(np.sum(diff, axis=1)), dtype=np.float64)
+
+        np.abs(diff, out=diff)
         if self.distance == "manhattan":
-            return np.asarray(np.sum(abs_diff, axis=1), dtype=np.float64)
+            return np.asarray(np.sum(diff, axis=1), dtype=np.float64)
         if self.distance == "chebyshev":
-            return np.asarray(np.max(abs_diff, axis=1), dtype=np.float64)
+            return np.asarray(np.max(diff, axis=1), dtype=np.float64)
 
         # Minkowski distance.
         return np.asarray(
-            np.sum(abs_diff**self.minkowski_p, axis=1) ** (1.0 / self.minkowski_p),
+            np.sum(diff**self.minkowski_p, axis=1) ** (1.0 / self.minkowski_p),
             dtype=np.float64,
         )
 
     def _insert_observer(self, vector: np.ndarray, current_time: float) -> None:
-        if (
-            self._observers is None
-            or self._observations is None
-            or self._time_added is None
-            or self._time_touched is None
-        ):
-            raise RuntimeError("Model state arrays are not initialized")
-
-        idx = self._n_observers
-        self._observers[idx] = vector
-        self._observations[idx] = 1.0
-        self._time_added[idx] = current_time
-        self._time_touched[idx] = current_time
+        self._replace_observer(self._n_observers, vector, current_time)
         self._n_observers += 1
 
     def _replace_observer(
@@ -239,7 +229,9 @@ class SDOStream(BaseModel):
         threshold = self._n_observers - active_count
         return np.argpartition(decayed, threshold)[threshold:]
 
-    def _choose_replacement_index(self, current_time: float) -> int:
+    def _choose_replacement_index(
+        self, current_time: float, decayed: np.ndarray | None = None
+    ) -> int:
         if (
             self._time_added is None
             or self._time_touched is None
@@ -248,9 +240,10 @@ class SDOStream(BaseModel):
             raise RuntimeError("Model state arrays are not initialized")
 
         idx = slice(0, self._n_observers)
-        decayed = self._observations[idx] * self._decay_factor(
-            current_time - self._time_touched[idx]
-        )
+        if decayed is None:
+            decayed = self._observations[idx] * self._decay_factor(
+                current_time - self._time_touched[idx]
+            )
         # The activity an observer can have gathered since it was added
         # decays like its observations; one added at this instant is kept.
         reachable = 1.0 - self._decay_factor(current_time - self._time_added[idx])
@@ -307,11 +300,11 @@ class SDOStream(BaseModel):
         nn_idx = self._nearest_indices(distances, nn_count)
 
         # Lazy decay update for touched observers only.
-        for idx in nn_idx:
-            delta = current_time - self._time_touched[idx]
-            self._observations[idx] *= float(self._decay_factor(delta))
-            self._observations[idx] += 1.0
-            self._time_touched[idx] = current_time
+        deltas = current_time - self._time_touched[nn_idx]
+        self._observations[nn_idx] = (
+            self._observations[nn_idx] * self._decay_factor(deltas) + 1.0
+        )
+        self._time_touched[nn_idx] = current_time
 
         decayed = self._decayed_observations(current_time)
         obs_sum = float(np.sum(decayed))
@@ -332,7 +325,7 @@ class SDOStream(BaseModel):
             if self._n_observers < self.max_observers:
                 self._insert_observer(vector, current_time)
             else:
-                replace_idx = self._choose_replacement_index(current_time)
+                replace_idx = self._choose_replacement_index(current_time, decayed)
                 self._replace_observer(replace_idx, vector, current_time)
 
             self._last_added_index = current_index
