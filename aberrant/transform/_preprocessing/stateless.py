@@ -52,11 +52,17 @@ class SignedLog(_Stateless):
         ):
             raise ValueError("apply_to must be distinct, non-empty feature names")
         self.apply_to = names
+        self._apply_to_set = None if names is None else frozenset(names)
 
     def transform_one(self, x: dict[str, float]) -> dict[str, float]:
         """The event with each selected value on the signed log scale."""
         values = coerce_feature_values(x)
-        selected = values.keys() if self.apply_to is None else set(self.apply_to)
+        if self._apply_to_set is None:
+            return {
+                name: math.copysign(math.log1p(abs(value)), value)
+                for name, value in values.items()
+            }
+        selected = self._apply_to_set
         missing = selected - values.keys()
         if missing:
             raise ValidationError(

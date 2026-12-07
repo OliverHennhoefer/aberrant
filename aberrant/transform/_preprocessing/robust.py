@@ -1,6 +1,7 @@
 """Exact rolling median/IQR scaling with explicit calibration control."""
 
 import math
+from bisect import bisect_left, insort
 from collections.abc import Iterator
 from contextlib import contextmanager
 
@@ -27,7 +28,7 @@ class RollingRobustScaler(BaseTransformer):
     Adaptive updates do not re-express downstream points or split boundaries.
 
     For F features in an event and window size W, adaptive learning costs
-    O(F W log W), transformation O(F), and persistent storage O(D W) for D
+    O(F W), transformation O(F), and persistent storage O(D W) for D
     distinct learned features. Use a schema guard to bound D. Frozen learning
     validates inputs in O(F) and leaves calibration unchanged.
 
@@ -57,6 +58,7 @@ class RollingRobustScaler(BaseTransformer):
         self.warm_up = warm_up
         self.fallback_scale = scale
         self._windows: dict[str, tuple[float, ...]] = {}
+        self._sorted: dict[str, list[float]] = {}
         self._statistics: dict[str, tuple[float, float]] = {}
         self._frozen = False
 
@@ -97,18 +99,24 @@ class RollingRobustScaler(BaseTransformer):
     def learning_transaction(self, x: dict[str, float]) -> Iterator[None]:
         """Restore this event's windows if a downstream pipeline update fails."""
         previous = {
-            feature: (self._windows.get(feature), self._statistics.get(feature))
+            feature: (
+                self._windows.get(feature),
+                self._sorted.get(feature),
+                self._statistics.get(feature),
+            )
             for feature in x
         }
         try:
             yield
         except BaseException:
-            for feature, (window, statistics) in previous.items():
-                if window is None or statistics is None:
+            for feature, (window, ordered, statistics) in previous.items():
+                if window is None or ordered is None or statistics is None:
                     self._windows.pop(feature, None)
+                    self._sorted.pop(feature, None)
                     self._statistics.pop(feature, None)
                 else:
                     self._windows[feature] = window
+                    self._sorted[feature] = ordered
                     self._statistics[feature] = statistics
             raise
 
@@ -120,10 +128,18 @@ class RollingRobustScaler(BaseTransformer):
                 self._require_seen(feature)
             return
         windows: dict[str, tuple[float, ...]] = {}
+        sorted_windows: dict[str, list[float]] = {}
         statistics: dict[str, tuple[float, float]] = {}
         for feature, value in values.items():
-            window = (*self._windows.get(feature, ()), value)[-self.window_size :]
-            ordered = sorted(window)
+            prev_window = self._windows.get(feature, ())
+            prev_sorted = self._sorted.get(feature)
+            ordered = [] if prev_sorted is None else list(prev_sorted)
+            if len(prev_window) == self.window_size:
+                del ordered[bisect_left(ordered, prev_window[0])]
+                window = (*prev_window[1:], value)
+            else:
+                window = (*prev_window, value)
+            insort(ordered, value)
             median = linear_quantile(ordered, 0.5)
             iqr = linear_quantile(ordered, 0.75) - linear_quantile(ordered, 0.25)
             if not math.isfinite(median) or not math.isfinite(iqr):
@@ -131,8 +147,10 @@ class RollingRobustScaler(BaseTransformer):
                     f"Feature '{feature}' median and IQR must be finite"
                 )
             windows[feature] = window
+            sorted_windows[feature] = ordered
             statistics[feature] = (median, iqr if iqr > 0.0 else self.fallback_scale)
         self._windows.update(windows)
+        self._sorted.update(sorted_windows)
         self._statistics.update(statistics)
 
     def transform_one(self, x: dict[str, float]) -> dict[str, float]:

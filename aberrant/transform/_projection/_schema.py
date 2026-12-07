@@ -27,6 +27,9 @@ class ProjectionSchema(FeatureSchema):
             )
 
     def prepare(self, x: Mapping[str, float]) -> PreparedFeatures:
+        plain_values = self._well_formed_values(x)
+        if plain_values is not None:
+            return self._prepare(plain_values)
         values = coerce_feature_values(x)
         if self.names is not None:
             missing = [name for name in self.names if name not in values]

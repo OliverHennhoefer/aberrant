@@ -66,6 +66,15 @@ class Imputer(BaseTransformer):
         self.indicate = indicate
         self.features = None if names is None else list(names)
         self._names = names
+        self._name_set: frozenset[str] | None = (
+            None if names is None else frozenset(names)
+        )
+        self._indicator_pairs: tuple[tuple[str, str], ...] | None = (
+            None
+            if names is None or not indicate
+            else tuple((name, f"{name}_missing") for name in names)
+        )
+        self._clashes_checked = False
         self._last: dict[str, float] = {}
         self._count: dict[str, int] = {}
         self._mean: dict[str, float] = {}
@@ -85,7 +94,8 @@ class Imputer(BaseTransformer):
         self, x: Mapping[str, object]
     ) -> tuple[tuple[str, ...], dict[str, float]]:
         names = self._names if self._names is not None else tuple(x)
-        extra = [key for key in x if key not in names]
+        name_set = self._name_set if self._name_set is not None else frozenset(names)
+        extra = [key for key in x if key not in name_set]
         if extra:
             raise ValidationError(f"Unexpected features: {sorted(extra)}")
         observed: dict[str, float] = {}
@@ -100,18 +110,27 @@ class Imputer(BaseTransformer):
             if math.isnan(number):
                 continue
             observed[name] = coerce_event_number(number, label=f"Feature '{name}'")
-        if self.indicate:
+        if self.indicate and not self._clashes_checked:
             clashes = [
-                f"{name}_missing" for name in names if f"{name}_missing" in names
+                f"{name}_missing" for name in names if f"{name}_missing" in name_set
             ]
             if clashes:
                 raise ValidationError(f"Features already exist: {clashes}")
+            if self._names is not None:
+                self._clashes_checked = True
         return names, observed
 
     def learn_one(self, x: dict[str, float]) -> None:
         """Learn the observed values; missing ones change nothing."""
         names, observed = self._split(x)
-        self._names = names
+        if self._names is None:
+            self._names = names
+            self._name_set = frozenset(names)
+            if self.indicate:
+                self._indicator_pairs = tuple(
+                    (name, f"{name}_missing") for name in names
+                )
+                self._clashes_checked = True
         for name, number in observed.items():
             count = self._count.get(name, 0) + 1
             mean = self._mean.get(name, 0.0)
@@ -124,8 +143,13 @@ class Imputer(BaseTransformer):
         names, observed = self._split(x)
         result = {name: observed.get(name, self._fill(name)) for name in names}
         if self.indicate:
-            for name in names:
-                result[f"{name}_missing"] = 0.0 if name in observed else 1.0
+            pairs = (
+                self._indicator_pairs
+                if self._indicator_pairs is not None
+                else tuple((name, f"{name}_missing") for name in names)
+            )
+            for name, indicator in pairs:
+                result[indicator] = 0.0 if name in observed else 1.0
         return result
 
     def _fill(self, name: str) -> float:
@@ -138,9 +162,25 @@ class Imputer(BaseTransformer):
     @contextmanager
     def learning_transaction(self, x: dict[str, float]) -> Iterator[None]:
         """Restore the schema and learned values if a pipeline update fails."""
-        saved = (self._names, dict(self._last), dict(self._count), dict(self._mean))
+        saved = (
+            self._names,
+            self._name_set,
+            self._indicator_pairs,
+            self._clashes_checked,
+            dict(self._last),
+            dict(self._count),
+            dict(self._mean),
+        )
         try:
             yield
         except BaseException:
-            self._names, self._last, self._count, self._mean = saved
+            (
+                self._names,
+                self._name_set,
+                self._indicator_pairs,
+                self._clashes_checked,
+                self._last,
+                self._count,
+                self._mean,
+            ) = saved
             raise
