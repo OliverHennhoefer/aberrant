@@ -22,6 +22,8 @@ _TOLERANCE = 1e-9
 # gradients.
 _RATIO_FLOOR = 1e-8
 _RATIO_CEILING = 1e3
+_LOG_RATIO_FLOOR = math.log(_RATIO_FLOOR)
+_LOG_RATIO_CEILING = math.log(_RATIO_CEILING)
 _GRADIENT_FADING = 0.99
 
 
@@ -215,6 +217,7 @@ class KalmanForecaster(BaseForecaster):
         # The ratio of each state's step, and the ratios as given.
         self._groups = np.array(groups)
         self._ratios = np.array(ratios)
+        self._state_indices = np.arange(size)
         # Row h of _leads maps the next state to lead h + 1; row h of _paths
         # weighs the state steps taken before that lead.
         leads = [self._observe]
@@ -284,8 +287,7 @@ class KalmanForecaster(BaseForecaster):
         with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
             if value is not None:
                 filtered = self._corrected(filtered, value)
-            predicted = self._predicted(filtered)
-            noise = self._noise(predicted.log_ratios)
+            predicted, noise = self._predicted(filtered)
             means, scales = self._issued(
                 predicted.state, predicted.covariance, predicted.variance, noise
             )
@@ -334,10 +336,18 @@ class KalmanForecaster(BaseForecaster):
         tangents = (filtered.tangent_state, filtered.tangent_covariance)
         variance = filtered.variance
         if self.learn_ratios:
+            d_state, d_covariance = tangents
+            d_m = d_covariance @ z
+            d_f = d_m @ z
+            d_error = -(d_state @ z)
             if variance > 0:
-                gradient = _gradient(tangents, z, error, f_star, variance)
+                gradient = _gradient_from_derivatives(
+                    d_error, d_f, error, f_star, variance
+                )
                 log_ratios, squares = self._stepped(log_ratios, squares, gradient)
-            tangents = _filtered(tangents, z, error, m_star, f_star)
+            tangents = _filtered_from_derivatives(
+                tangents, (d_m, d_f, d_error), error, m_star, f_star
+            )
         errors = filtered.errors + 1
         weight = max(self.residual_alpha, 1 / errors)
         return filtered._replace(
@@ -351,8 +361,8 @@ class KalmanForecaster(BaseForecaster):
             tangent_covariance=tangents[1],
         )
 
-    def _predicted(self, filtered: _Filter) -> _Filter:
-        """The filter one event on."""
+    def _predicted(self, filtered: _Filter) -> tuple[_Filter, np.ndarray]:
+        """The filter one event on, together with its step noise."""
         transition = self._transition
         diffuse = filtered.diffuse
         if diffuse.any():
@@ -360,7 +370,9 @@ class KalmanForecaster(BaseForecaster):
             if np.abs(diffuse).max() <= _TOLERANCE:
                 diffuse = np.zeros_like(diffuse)
         noise = self._noise(filtered.log_ratios)
-        covariance = transition @ filtered.covariance @ transition.T + np.diag(noise)
+        covariance = transition @ filtered.covariance @ transition.T
+        indices = self._state_indices
+        covariance[indices, indices] += noise
         tangent_state, tangent_covariance = (
             filtered.tangent_state,
             filtered.tangent_covariance,
@@ -368,17 +380,19 @@ class KalmanForecaster(BaseForecaster):
         if self.learn_ratios:
             tangent_state = tangent_state @ transition.T
             tangent_covariance = transition @ tangent_covariance @ transition.T
-            indices = np.arange(noise.size)
             tangent_covariance[self._groups, indices, indices] += noise
             tangent_covariance = (
                 tangent_covariance + tangent_covariance.transpose(0, 2, 1)
             ) / 2
-        return filtered._replace(
-            state=transition @ filtered.state,
-            diffuse=diffuse,
-            covariance=(covariance + covariance.T) / 2,
-            tangent_state=tangent_state,
-            tangent_covariance=tangent_covariance,
+        return (
+            filtered._replace(
+                state=transition @ filtered.state,
+                diffuse=diffuse,
+                covariance=(covariance + covariance.T) / 2,
+                tangent_state=tangent_state,
+                tangent_covariance=tangent_covariance,
+            ),
+            noise,
         )
 
     def _stepped(
@@ -398,8 +412,8 @@ class KalmanForecaster(BaseForecaster):
         step = np.where(squares > 0, gradient / np.sqrt(squares), 0.0)
         log_ratios = np.clip(
             log_ratios + self.ratio_rate * step,
-            math.log(_RATIO_FLOOR),
-            math.log(_RATIO_CEILING),
+            _LOG_RATIO_FLOOR,
+            _LOG_RATIO_CEILING,
         )
         return log_ratios, squares
 
@@ -422,7 +436,7 @@ class KalmanForecaster(BaseForecaster):
         means, scales = self._forecast
         return Forecast(
             origin=self.n_samples_seen,
-            leads=tuple(range(1, self.horizon + 1)),
+            leads=self._lead_indices,
             mean=means,
             scale=scales,
         )
@@ -437,8 +451,19 @@ def _gradient(
 ) -> np.ndarray:
     """Gradient of one value's Gaussian log-likelihood in the log ratios."""
     d_state, d_covariance = tangents
-    d_error = -(d_state @ z)
-    d_f = (d_covariance @ z) @ z
+    return _gradient_from_derivatives(
+        -(d_state @ z), (d_covariance @ z) @ z, error, f, variance
+    )
+
+
+def _gradient_from_derivatives(
+    d_error: np.ndarray,
+    d_f: np.ndarray,
+    error: float,
+    f: float,
+    variance: float,
+) -> np.ndarray:
+    """Gradient of one value's Gaussian log-likelihood in the log ratios."""
     standardized = error * error / (variance * f)
     gradient: np.ndarray = -0.5 * (
         d_f / f * (1 - standardized) + 2 * error * d_error / (variance * f)
@@ -446,18 +471,16 @@ def _gradient(
     return gradient
 
 
-def _filtered(
+def _filtered_from_derivatives(
     tangents: tuple[np.ndarray, np.ndarray],
-    z: np.ndarray,
+    derivatives: tuple[np.ndarray, np.ndarray, np.ndarray],
     error: float,
     m: np.ndarray,
     f: float,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Derivatives of the filtered state and covariance after one value."""
     d_state, d_covariance = tangents
-    d_m = d_covariance @ z
-    d_f = d_m @ z
-    d_error = -(d_state @ z)
+    d_m, d_f, d_error = derivatives
     gain = m / f
     d_gain = d_m / f - np.outer(d_f, m) / f**2
     d_state = d_state + d_gain * error + np.outer(d_error, gain)

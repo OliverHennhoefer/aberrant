@@ -228,8 +228,8 @@ class ADWIN(BaseDriftDetector):
             merged_var = v1 + v2 + n1 * n2 * (mean1 - mean2) ** 2 / (n1 + n2)
 
             # Remove two oldest buckets from current level
-            self._bucket_sum[level] = self._bucket_sum[level][2:]
-            self._bucket_variance[level] = self._bucket_variance[level][2:]
+            del self._bucket_sum[level][:2]
+            del self._bucket_variance[level][:2]
             self._bucket_count[level] -= 2
 
             # Add merged bucket to next level
@@ -250,6 +250,9 @@ class ADWIN(BaseDriftDetector):
         # Try different split points
         n0 = 0
         sum0 = 0.0
+        variance = self.variance
+        delta_prime = self.delta / math.log(self._width)
+        log_term = math.log(2 / delta_prime)
 
         # Iterate through buckets from newest to oldest
         for level in range(len(self._bucket_count)):
@@ -268,9 +271,8 @@ class ADWIN(BaseDriftDetector):
 
                 # Hoeffding bound for the difference of means
                 m = 1.0 / n0 + 1.0 / n1
-                delta_prime = self.delta / math.log(self._width)
-                eps = math.sqrt(2 * m * self.variance * math.log(2 / delta_prime))
-                eps += 2 / 3 * m * math.log(2 / delta_prime)
+                eps = math.sqrt(2 * m * variance * log_term)
+                eps += 2 / 3 * m * log_term
 
                 if abs(mean0 - mean1) > eps:
                     # Shrink window by removing oldest elements
@@ -310,8 +312,8 @@ class ADWIN(BaseDriftDetector):
                 removed_variance += bucket_variance
                 removed_count += bucket_size
 
-                self._bucket_sum[level] = self._bucket_sum[level][1:]
-                self._bucket_variance[level] = self._bucket_variance[level][1:]
+                del self._bucket_sum[level][0]
+                del self._bucket_variance[level][0]
                 self._bucket_count[level] -= 1
 
         self._total = original_total - removed_sum
