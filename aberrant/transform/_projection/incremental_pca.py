@@ -179,15 +179,9 @@ class IncrementalPCA(BaseTransformer):
         # orthogonal basis even for repeated or nearly repeated eigenvalues.
         eigenvalues, eigenvectors = np.linalg.eigh(matrix_to_decompose)
 
-        # Sort in descending order
-        idx = np.argsort(eigenvalues)[::-1]
-        eigenvalues = eigenvalues[idx]
-        eigenvectors = eigenvectors[:, idx]
-
-        # Keep only top n_components
-        if len(eigenvalues) > self.n_components:
-            eigenvalues = eigenvalues[: self.n_components]
-            eigenvectors = eigenvectors[:, : self.n_components]
+        # eigh returns eigenvalues in ascending order; slice top n_components descending.
+        eigenvalues = eigenvalues[::-1][: self.n_components]
+        eigenvectors = eigenvectors[:, ::-1][:, : self.n_components]
 
         # Publish both arrays only after the entire decomposition succeeds.
         self.values, self.vectors = eigenvalues, vectors @ eigenvectors

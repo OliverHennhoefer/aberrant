@@ -39,10 +39,11 @@ class Select(Passthrough):
         if len(features) != len(set(features)):
             raise ValueError("features cannot contain duplicates")
         self.features = tuple(features)
+        self._feature_set = frozenset(self.features)
 
     def transform_one(self, x: dict[str, float]) -> dict[str, float]:
         values = coerce_feature_values(x)
-        missing = set(self.features).difference(values)
+        missing = self._feature_set.difference(values)
         if missing:
             raise ValidationError(f"Missing selected features: {sorted(missing)}")
         return {key: values[key] for key in self.features}
@@ -64,7 +65,7 @@ class Rename(Passthrough):
 
     def transform_one(self, x: dict[str, float]) -> dict[str, float]:
         values = coerce_feature_values(x)
-        missing = set(self.mapping).difference(values)
+        missing = self.mapping.keys() - values.keys()
         if missing:
             raise ValidationError(f"Missing renamed features: {sorted(missing)}")
         result: dict[str, float] = {}

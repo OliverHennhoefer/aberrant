@@ -130,6 +130,7 @@ class _SequenceTransformer(BaseTransformer):
 
     def __init__(self, apply_to: Sequence[str] | None) -> None:
         self.apply_to = _apply_to(apply_to)
+        self._apply_to_set = None if self.apply_to is None else frozenset(self.apply_to)
         self._states: dict[str, State] = {}
         self._seen: dict[str, int] = {}
         self._learned: tuple[dict[str, float], dict[str, float]] | None = None
@@ -188,12 +189,14 @@ class _SequenceTransformer(BaseTransformer):
     def _outputs(
         self, values: dict[str, float]
     ) -> tuple[dict[str, float], dict[str, State]]:
-        selected = set(self._selected(values))
+        if self._apply_to_set is not None:
+            self._selected(values)
+        selected = self._apply_to_set
         result: dict[str, float] = {}
         states: dict[str, State] = {}
         appended: list[tuple[str, float]] = []
         for key, value in values.items():
-            if key not in selected:
+            if selected is not None and key not in selected:
                 result[key] = value
                 continue
             state = self._states.get(key)

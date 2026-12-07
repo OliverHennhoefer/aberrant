@@ -83,6 +83,18 @@ class OneHotEncoder(BaseTransformer):
             declared[name] = texts
         self.categories = {name: list(values) for name, values in categories.items()}
         self._declared = declared
+        self._zero_templates: dict[str, dict[str, float]] = {}
+        self._nan_templates: dict[str, dict[str, float]] = {}
+        self._key_maps: dict[str, dict[str, str]] = {}
+        self._other_keys: dict[str, str] = {}
+        for name, texts in declared.items():
+            other_key = f"{name}_other"
+            key_map = {text: f"{name}_{text}" for text in texts}
+            all_keys = (*key_map.values(), other_key)
+            self._key_maps[name] = key_map
+            self._other_keys[name] = other_key
+            self._zero_templates[name] = dict.fromkeys(all_keys, 0.0)
+            self._nan_templates[name] = dict.fromkeys(all_keys, math.nan)
 
     @contextmanager
     def learning_transaction(self, x: dict[str, float]) -> Iterator[None]:
@@ -98,12 +110,12 @@ class OneHotEncoder(BaseTransformer):
         result: dict[str, float] = {}
         for name, value in x.items():
             if name in self._declared:
-                result.update(self._indicators(name, value))
+                self._write_indicators(result, name, value)
             else:
                 result[name] = value
         for name in self._declared:
             if name not in x:
-                result.update(self._indicators(name, None))
+                result.update(self._nan_templates[name])
         expected = len(x) + sum(
             len(values) + (name not in x) for name, values in self._declared.items()
         )
@@ -113,15 +125,16 @@ class OneHotEncoder(BaseTransformer):
             )
         return result
 
-    def _indicators(self, name: str, value: object) -> dict[str, float]:
+    def _write_indicators(
+        self, result: dict[str, float], name: str, value: object
+    ) -> None:
         category = _category(value, name)
-        declared = self._declared[name]
         if category is None:
-            return {f"{name}_{text}": math.nan for text in (*declared, "other")}
-        other = category not in declared
-        indicators = {f"{name}_{text}": float(text == category) for text in declared}
-        indicators[f"{name}_other"] = float(other)
-        return indicators
+            result.update(self._nan_templates[name])
+            return
+        result.update(self._zero_templates[name])
+        key = self._key_maps[name].get(category, self._other_keys[name])
+        result[key] = 1.0
 
 
 class FrequencyEncoder(BaseTransformer):
