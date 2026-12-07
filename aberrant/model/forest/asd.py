@@ -11,6 +11,7 @@ import numpy as np
 from aberrant._utils.validation import FeatureSchema, coerce_integer_count
 from aberrant.base.model import BaseModel
 from aberrant.base.readiness import Readiness
+from aberrant.model.forest.mondrian import _average_path_length
 
 
 @dataclass(frozen=True, slots=True)
@@ -188,12 +189,7 @@ class ASDIsolationForest(BaseModel):
     @staticmethod
     def _compute_c(n: int) -> float:
         """Compute the average unsuccessful-search path length ``c(n)``."""
-        if n <= 1:
-            return 0.0
-        if n == 2:
-            return 1.0
-        harmonic = math.log(n - 1) + ASDIsolationForest.EULER_MASCHERONI
-        return 2.0 * harmonic - 2.0 * (n - 1) / n
+        return _average_path_length(n)
 
     @property
     def readiness(self) -> Readiness:
@@ -222,20 +218,26 @@ class ASDIsolationForest(BaseModel):
             return
 
         sample_size = min(self.max_samples, len(data))
+        max_height = math.ceil(math.log2(max(sample_size, 2)))
+        columns = np.ascontiguousarray(data.T)
         trees: list[_ASDNode] = []
         nodes = _FlatNodes()
         roots: list[int] = []
         for _ in range(self.n_trees):
             indices = self.rng.choice(len(data), size=sample_size, replace=False)
             roots.append(len(nodes.features))
-            trees.append(self._build_tree(data[indices], nodes))
+            trees.append(
+                self._build_tree_recursive(
+                    columns.take(indices, axis=1), max_height, 0, nodes
+                )
+            )
 
         self.trees = trees
         self._flat = nodes.freeze(roots)
         self.c_n = self._compute_c(sample_size)
         self._samples_since_retrain = 0
         self._fits_completed += 1
-        self._last_fit_window = data.copy()
+        self._last_fit_window = data
 
     def _build_tree(
         self, data_arr: np.ndarray, nodes: _FlatNodes | None = None

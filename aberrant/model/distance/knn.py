@@ -110,8 +110,10 @@ class KNN(BaseModel):
         if self.backend == "faiss":
             return self._faiss_score(vector)
         reference = self._window[: self._count]
-        distances = np.sqrt(((reference - vector) ** 2).sum(axis=1))
-        nearest = np.partition(distances, self.k - 1)[: self.k]
+        diff = reference - vector
+        np.square(diff, out=diff)
+        sq_distances = diff.sum(axis=1)
+        nearest = np.sqrt(np.partition(sq_distances, self.k - 1)[: self.k])
         return float(nearest.mean())
 
     def _vector(self, values: np.ndarray) -> np.ndarray:

@@ -149,7 +149,7 @@ class OnlineIsolationForest(BaseModel):
 
         # The trees do not read the normalization, so it is refreshed once at
         # the end.
-        point_bounds = _Bounds.from_data(point.astype(np.float64)[np.newaxis])
+        point_bounds = _Bounds.from_point(point)
         for tree in self.trees:
             tree.learn_point(point_bounds, values)
         self.data_size += 1
@@ -159,7 +159,8 @@ class OnlineIsolationForest(BaseModel):
             for tree in self.trees:
                 tree.unlearn_point(oldest_values)
             self.data_size -= 1
-        self._refresh_normalization()
+        else:
+            self._refresh_normalization()
         self._schema.commit(prepared)
 
     def score_one(self, x: dict[str, float]) -> float:

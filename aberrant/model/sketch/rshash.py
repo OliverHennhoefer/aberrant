@@ -241,7 +241,7 @@ class RSHash(BaseModel):
             log_delta = _log_time_difference(current_time, previous_time)
         else:
             if delta <= 745.0:
-                return self._scale * float(np.exp(-self.decay * delta))
+                return self._scale * math.exp(-self.decay * delta)
             log_delta = (
                 _log_time_difference(current_time, previous_time)
                 if isinstance(delta, float) and math.isinf(delta)

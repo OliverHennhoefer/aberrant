@@ -216,9 +216,20 @@ class HalfSpaceTrees(BaseModel):
             x: Feature dictionary with string keys and float values.
                 Values should be in [0, 1] range for best results.
         """
+        if self._schema.is_established:
+            values = self._schema.preview_values(x)
+            if not self._initialized:
+                self._initialize_trees()
+            self._update_masses(values)
+            self._samples_in_window += 1
+            if self._samples_in_window >= self.window_size:
+                self._reference_window_size = self._samples_in_window
+                self._reset_masses()
+                self._samples_in_window = 0
+            return
+
         prepared = self._schema.preview(x)
-        if not self._schema.is_established:
-            self._n_features = len(prepared.names)
+        self._n_features = len(prepared.names)
 
         # Build trees on first sample
         if not self._initialized:

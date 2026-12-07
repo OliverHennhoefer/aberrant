@@ -298,7 +298,7 @@ class LocalOutlierFactor(BaseModel):
             ]
             # Tied distances are summed in the window's order unless their
             # reach distances agree, which makes the order irrelevant.
-            if len(set(near[:size])) == size or not any(
+            if not any(
                 near[index] == near[index + 1] and reach[index] != reach[index + 1]
                 for index in range(size - 1)
             ):
