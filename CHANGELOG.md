@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on Keep a Changelog and the project aims to follow
 Semantic Versioning.
 
-## [2.0.0] - Unreleased
+## [2.0.0] - 2026-12-07
 
 ### Added
 
@@ -216,6 +216,18 @@ Semantic Versioning.
 - `XStream` scores and learns about 12% faster with the same scores: sketch
   hashes use int32 arithmetic where the sums fit and a mask for power-of-two
   widths, and chain scores come from a precomputed table for small windows.
+- Most detectors, forecasters, drift detectors, transformers, calibrators,
+  pipelines and evaluators do less work per event, with the same scores.
+  Among the larger changes: `vus` sorts scores once and adds each range in
+  place, `ForecastEvaluator` matches errors to leads by bisection, `KSWIN`
+  compares its windows in one merge, `RollingRobustScaler` and the conformal
+  calibrators keep sorted windows, `RLSRegressor` allocates two matrices per
+  update instead of nine, `MovingMahalanobisDistance` reuses its
+  decomposition while the window is unchanged, and `RHF` computes its root
+  statistics once per forest. Dataset streams convert rows in chunks and
+  verify checksums while downloading.
+- The README's logo and figures switch with GitHub's light or dark theme in
+  every browser, including Safari.
 - **Breaking:** aberrant requires Python 3.12 or newer and is tested on 3.12
   to 3.14.
 - **Breaking:** `ForecasterProtocol.learn_one` takes `None` for a missing
