@@ -36,6 +36,7 @@ class BaseForecaster(Parameterized, abc.ABC):
 
     def __init__(self, *, horizon: int) -> None:
         self.horizon = coerce_integer_count(horizon, label="horizon")
+        self._lead_indices = tuple(range(1, self.horizon + 1))
 
     @property
     @abc.abstractmethod

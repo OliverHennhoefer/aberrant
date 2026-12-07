@@ -233,7 +233,7 @@ class EnsembleForecaster(BaseForecaster):
             return None
         return Forecast(
             origin=self.n_samples_seen,
-            leads=tuple(range(1, self.horizon + 1)),
+            leads=self._lead_indices,
             mean=self._errors.issued[-1],
             scale=self._errors.scales,
         )

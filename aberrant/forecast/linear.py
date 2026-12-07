@@ -39,11 +39,17 @@ def rls_update(
         new_weights = weights + gain * error
         # Joseph form (I - k z')P(I - k z')' + lambda k k', in two rank-one
         # steps: it stays positive where P - k (Pz)' cancels to zero.
-        reduced = covariance - np.outer(gain, pz)
-        new_covariance = (
-            reduced - np.outer(reduced @ z, gain) + forgetting * np.outer(gain, gain)
-        ) / forgetting
-        new_covariance = (new_covariance + new_covariance.T) / 2
+        buf = np.outer(gain, pz)
+        new_covariance = covariance - buf
+        reduced_z = new_covariance @ z
+        np.outer(reduced_z, gain, out=buf)
+        new_covariance -= buf
+        np.outer(gain, gain, out=buf)
+        buf *= forgetting
+        new_covariance += buf
+        new_covariance /= forgetting
+        new_covariance += new_covariance.T
+        new_covariance *= 0.5
     if not (
         math.isfinite(error)
         and math.isfinite(denominator)

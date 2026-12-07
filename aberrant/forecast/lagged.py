@@ -136,6 +136,11 @@ class LagForecaster(BaseForecaster):
                 | {j * m for j in range(1, self.seasonal_order + 1)}
             )
         )
+        self._lag_names = tuple((lag, f"lag_{lag}") for lag in self._lags)
+        self._phase_terms = tuple(
+            (2 * math.pi * k / m, f"phase_sin_{k}", f"phase_cos_{k}")
+            for k in range(1, self.harmonics + 1)
+        )
         self._differencing = _differencing(self.difference, self.seasonal_difference, m)
         self._reset_state()
 
@@ -170,11 +175,13 @@ class LagForecaster(BaseForecaster):
 
     def _features(self, lagged: list[float], index: int) -> dict[str, float]:
         """Covariates of the differenced value at event ``index``."""
-        x = {f"lag_{lag}": lagged[-lag] for lag in self._lags}
-        for k in range(1, self.harmonics + 1):
-            angle = 2 * math.pi * k * (index % self.season_length) / self.season_length
-            x[f"phase_sin_{k}"] = math.sin(angle)
-            x[f"phase_cos_{k}"] = math.cos(angle)
+        x = {name: lagged[-lag] for lag, name in self._lag_names}
+        if self._phase_terms:
+            pos = index % self.season_length
+            for step, sin_name, cos_name in self._phase_terms:
+                angle = step * pos
+                x[sin_name] = math.sin(angle)
+                x[cos_name] = math.cos(angle)
         return x
 
     def learn_one(self, y: float | None) -> None:
@@ -253,7 +260,7 @@ class LagForecaster(BaseForecaster):
             return None
         return Forecast(
             origin=self.n_samples_seen,
-            leads=tuple(range(1, self.horizon + 1)),
+            leads=self._lead_indices,
             mean=self._errors.issued[-1],
             scale=self._errors.scales,
         )

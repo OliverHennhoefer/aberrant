@@ -97,6 +97,9 @@ class CUSUM(BaseDriftDetector):
         self.target = target
         self.scale = scale
         self.mode = mode
+        self._warmup_target = (
+            0 if self.target is not None and self.scale is not None else self.warm_up
+        )
         self._n_detections = 0
         self._restart()
 
@@ -104,6 +107,8 @@ class CUSUM(BaseDriftDetector):
         self._seen = 0
         self._mean = 0.0
         self._squares = 0.0
+        self._half_reference: float = 0.0 if self.target is None else self.target / 2
+        self._half_deviation: float = 0.0 if self.scale is None else self.scale / 2
         self._upper = 0.0
         self._lower = 0.0
         self._upper_run = 0
@@ -159,14 +164,17 @@ class CUSUM(BaseDriftDetector):
         if self._drift_detected:
             self._restart()
 
-        if self._seen < self._estimated_count():
+        if self._seen < self._warmup_target:
             self._seen += 1
             half = x / 2 - self._mean / 2
             self._mean += half * (2 / self._seen)
             self._squares += 4 * half * (x / 2 - self._mean / 2)
+            if self._seen == self._warmup_target:
+                self._half_reference = self._reference() / 2
+                self._half_deviation = self._deviation() / 2
             return False
 
-        z = _standardized(x / 2 - self._reference() / 2, self._deviation() / 2)
+        z = _standardized(x / 2 - self._half_reference, self._half_deviation)
         self._upper = max(0.0, self._upper + z - self.k)
         self._lower = max(0.0, self._lower - z - self.k)
         self._upper_run = self._upper_run + 1 if self._upper > 0 else 0
@@ -179,9 +187,7 @@ class CUSUM(BaseDriftDetector):
         return self._drift_detected
 
     def _estimated_count(self) -> int:
-        if self.target is not None and self.scale is not None:
-            return 0
-        return self.warm_up
+        return self._warmup_target
 
     def _reference(self) -> float:
         return self._mean if self.target is None else self.target

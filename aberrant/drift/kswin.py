@@ -1,9 +1,7 @@
 """KSWIN (Kolmogorov-Smirnov WINdowing) drift detector."""
 
 import random
-from bisect import bisect_right
 from collections import deque
-from itertools import chain
 
 from aberrant._utils.validation import coerce_integer_count
 from aberrant.drift.base import BaseDriftDetector, _finite_observation
@@ -162,10 +160,16 @@ def _ks_two_sample(first: list[float], second: list[float]) -> tuple[float, floa
         raise ValueError("KS samples must be non-empty and of equal size")
     first = sorted(first)
     second = sorted(second)
-    h = max(
-        abs(bisect_right(first, value) - bisect_right(second, value))
-        for value in chain(first, second)
-    )
+    h = 0
+    i = j = 0
+    while i < n and j < n:
+        value = first[i] if first[i] <= second[j] else second[j]
+        while i < n and first[i] == value:
+            i += 1
+        while j < n and second[j] == value:
+            j += 1
+        diff = i - j if i >= j else j - i
+        h = max(h, diff)
     if h == 0:
         return 0.0, 1.0
     probability = 0.0

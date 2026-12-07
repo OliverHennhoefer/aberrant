@@ -106,15 +106,19 @@ class ResidualDetector(BaseModel):
         ready = len(self._issued) >= self.lead and self._issued[0] is not None
         return Readiness(ready, model.observed, required, model.unit)
 
-    def _split(self, x: FeatureMap) -> tuple[FeatureMap, float]:
+    def _target_value(self, x: FeatureMap) -> float:
         if self.target not in x:
             raise ValidationError(f"Event is missing the target {self.target!r}")
-        y = coerce_event_number(x[self.target], label=f"Feature '{self.target}'")
+        return coerce_event_number(x[self.target], label=f"Feature '{self.target}'")
+
+    def _split(self, x: FeatureMap) -> tuple[FeatureMap, float]:
+        y = self._target_value(x)
         covariates = {key: value for key, value in x.items() if key != self.target}
         return covariates, y
 
-    def _forecast_for(self, covariates: FeatureMap) -> Forecast | None:
+    def _forecast_for(self, covariates: FeatureMap | None) -> Forecast | None:
         if self._regressor is not None:
+            assert covariates is not None
             return self._regressor.predict_one(covariates)
         if len(self._issued) < self.lead:
             return None
@@ -128,6 +132,8 @@ class ResidualDetector(BaseModel):
         of ``x``. The target is not read, so ``x`` may be the event before its
         target is known.
         """
+        if self._regressor is None:
+            return self._forecast_for(None)
         return self._forecast_for(
             {key: value for key, value in x.items() if key != self.target}
         )
@@ -138,8 +144,12 @@ class ResidualDetector(BaseModel):
         Before a forecast exists return ``(0.0, None, None)``. A positive
         residual means the target exceeds what was expected.
         """
-        covariates, y = self._split(x)
-        forecast = self._forecast_for(covariates)
+        if self._regressor is None:
+            y = self._target_value(x)
+            forecast = self._forecast_for(None)
+        else:
+            covariates, y = self._split(x)
+            forecast = self._forecast_for(covariates)
         if forecast is None:
             return 0.0, None, None
         expected = forecast.point(self.lead)
@@ -151,10 +161,11 @@ class ResidualDetector(BaseModel):
 
     def learn_one(self, x: FeatureMap) -> None:
         """Learn the event, then keep the forecaster's next forecast."""
-        covariates, y = self._split(x)
         if self._regressor is not None:
+            covariates, y = self._split(x)
             self._regressor.learn_one(covariates, y)
             return
+        y = self._target_value(x)
         assert self._forecaster is not None
         self._forecaster.learn_one(y)
         self._issued.append(self._forecaster.forecast_one())

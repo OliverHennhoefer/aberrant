@@ -96,13 +96,17 @@ class ScaledRegressor(BaseRegressor, abc.ABC):
             raise OverflowError("Regression arithmetic exceeds the float range")
         return mean
 
+    def _featurize(self, z: np.ndarray) -> np.ndarray:
+        return z
+
     def predict_one(self, x: FeatureMap) -> Forecast | None:
         """Predict the target of the event with covariates ``x`` at lead 0."""
         prepared = self._schema.preview(x)
         if self._mae is None:
             return None
         with np.errstate(over="ignore", invalid="ignore"):
-            mean = self._unscaled(self._predict(self._scaled(prepared.values)))
+            features = self._featurize(self._scaled(prepared.values))
+            mean = self._unscaled(self._predict(features))
         return Forecast(
             origin=self.n_samples_seen,
             leads=(0,),
@@ -118,13 +122,12 @@ class ScaledRegressor(BaseRegressor, abc.ABC):
             self._warm(prepared.values, target)
         else:
             with np.errstate(over="ignore", invalid="ignore"):
-                mean = self._unscaled(self._predict(self._scaled(prepared.values)))
+                features = self._featurize(self._scaled(prepared.values))
+                mean = self._unscaled(self._predict(features))
                 error = abs(target - mean)
                 if not math.isfinite(error):
                     raise OverflowError("Regression arithmetic exceeds the float range")
-                update = self._checked(
-                    self._learned(self._scaled(prepared.values), self._standard(target))
-                )
+                update = self._checked(self._learned(features, self._standard(target)))
             weight = self.residual_alpha
             mae = error if self._mae is None else blend(self._mae, error, weight)
             self.__dict__.update(update)
@@ -159,7 +162,9 @@ class ScaledRegressor(BaseRegressor, abc.ABC):
                     raise OverflowError("Regression arithmetic exceeds the float range")
                 self._start(rows.shape[1])
                 for row, value in buffer:
-                    update = self._learned(self._scaled(row), self._standard(value))
+                    update = self._learned(
+                        self._featurize(self._scaled(row)), self._standard(value)
+                    )
                     self.__dict__.update(self._checked(update))
         except BaseException:
             self.__dict__.clear()

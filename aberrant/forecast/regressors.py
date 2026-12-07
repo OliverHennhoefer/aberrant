@@ -88,6 +88,7 @@ class RandomFourierRegressor(ScaledRegressor):
         seed: int | None = None,
     ) -> None:
         self.n_components = coerce_integer_count(n_components, label="n_components")
+        self._scale = math.sqrt(2 / self.n_components)
         self.length_scale = _positive(length_scale, "length_scale")
         self.forgetting = _forgetting(forgetting)
         self.delta = _positive(delta, "delta")
@@ -113,16 +114,18 @@ class RandomFourierRegressor(ScaledRegressor):
         self._covariance = np.eye(size) * self.delta
 
     def _design(self, z: np.ndarray) -> np.ndarray:
-        scale = math.sqrt(2 / self.n_components)
-        waves = scale * np.cos(self._frequencies @ z + self._phases)
+        waves = self._scale * np.cos(self._frequencies @ z + self._phases)
         return np.concatenate((z, waves, (1.0,)))
 
+    def _featurize(self, z: np.ndarray) -> np.ndarray:
+        return self._design(z)
+
     def _predict(self, z: np.ndarray) -> float:
-        return float(self._weights @ self._design(z))
+        return float(self._weights @ z)
 
     def _learned(self, z: np.ndarray, target: float) -> dict[str, Any]:
         _, weights, covariance = rls_update(
-            self._weights, self._covariance, self._design(z), target, self.forgetting
+            self._weights, self._covariance, z, target, self.forgetting
         )
         return {"_weights": weights, "_covariance": covariance}
 
@@ -307,33 +310,40 @@ class KNNRegressor(ScaledRegressor):
     def _reset_model(self) -> None:
         self._rows = np.zeros((0, 0))
         self._targets = np.zeros(0)
+        self._size = 0
         self._next = 0
 
     def _start(self, features: int) -> None:
-        self._rows = np.zeros((0, features))
+        self._rows = np.empty((self.window_size, features))
+        self._targets = np.empty(self.window_size)
+        self._size = 0
+        self._next = 0
 
     def _predict(self, z: np.ndarray) -> float:
-        targets = self._targets
-        if not targets.size:
+        size = self._size
+        if not size:
             return 0.0
-        distances = np.sqrt(((self._rows - z) ** 2).sum(axis=1))
-        k = min(self.k, targets.size)
-        nearest = np.argpartition(distances, k - 1)[:k]
+        rows = self._rows[:size]
+        targets = self._targets[:size]
+        diff = rows - z
+        np.square(diff, out=diff)
+        sq_distances = diff.sum(axis=1)
+        k = min(self.k, size)
+        nearest = np.argpartition(sq_distances, k - 1)[:k]
         if not self.weighted:
             return float(targets[nearest].mean())
-        weights = 1 / np.maximum(distances[nearest], 1e-12)
+        weights = 1 / np.maximum(np.sqrt(sq_distances[nearest]), 1e-12)
         return float(weights @ targets[nearest] / weights.sum())
 
     def _learned(self, z: np.ndarray, target: float) -> dict[str, Any]:
-        if self._targets.size < self.window_size:
-            return {
-                "_rows": np.vstack((self._rows, z)),
-                "_targets": np.append(self._targets, target),
-            }
-        rows, targets = self._rows.copy(), self._targets.copy()
-        rows[self._next], targets[self._next] = z, target
-        return {
-            "_rows": rows,
-            "_targets": targets,
-            "_next": (self._next + 1) % self.window_size,
-        }
+        if not (np.isfinite(z).all() and math.isfinite(target)):
+            raise OverflowError("Regression arithmetic exceeds the float range")
+        if self._size < self.window_size:
+            slot = self._size
+            self._rows[slot] = z
+            self._targets[slot] = target
+            return {"_size": slot + 1}
+        slot = self._next
+        self._rows[slot] = z
+        self._targets[slot] = target
+        return {"_next": (slot + 1) % self.window_size}
