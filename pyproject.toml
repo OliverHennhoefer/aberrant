@@ -1,10 +1,10 @@
 [build-system]
-requires = ["hatchling==1.33.0"]
+requires = ["hatchling==1.33.0", "hatch-fancy-pypi-readme==25.1.0"]
 build-backend = "hatchling.build"
 
 [project]
 name = "aberrant"
-dynamic = ["version"]
+dynamic = ["version", "readme"]
 description = "Real-time anomaly detection for data streams"
 authors = [
     { name = "Oliver Hennhoefer", email = "oliver.hennhoefer@mail.de" },
@@ -17,7 +17,6 @@ maintainers = [
 ]
 license = "MIT"
 license-files = ["LICENSE"]
-readme = { file = "README.md", content-type = "text/markdown" }
 keywords = [
     "anomaly detection",
     "outlier detection",
@@ -101,6 +100,19 @@ benchmark = [
 
 [tool.hatch.version]
 path = "aberrant/__init__.py"
+
+# The README shows one image per GitHub theme via #gh-light-mode-only and
+# #gh-dark-mode-only, which PyPI ignores, so its description drops the dark ones.
+[tool.hatch.metadata.hooks.fancy-pypi-readme]
+content-type = "text/markdown"
+
+[[tool.hatch.metadata.hooks.fancy-pypi-readme.fragments]]
+path = "README.md"
+
+[[tool.hatch.metadata.hooks.fancy-pypi-readme.substitutions]]
+pattern = '\n *<!-- pypi-strip-start -->(?s:.*?)<!-- pypi-strip-end -->'
+replacement = ""
+ignore-case = false
 
 [tool.hatch.build.targets.sdist]
 exclude = [".github", ".pre-commit-config.yaml", "codecov.yml"]
@@ -191,4 +203,3 @@ check_untyped_defs = true
 warn_redundant_casts = true
 warn_unused_ignores = true
 show_error_codes = true
-

@@ -1,10 +1,8 @@
 <p align="center">
-  <a href="https://oliverhennhoefer.github.io/aberrant/">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/OliverHennhoefer/aberrant/main/docs/img/logo-dark.svg">
-      <img src="https://raw.githubusercontent.com/OliverHennhoefer/aberrant/main/docs/img/logo-light.svg" alt="aberrant" width="360">
-    </picture>
-  </a>
+  <a href="https://oliverhennhoefer.github.io/aberrant/#gh-light-mode-only"><img src="https://raw.githubusercontent.com/OliverHennhoefer/aberrant/main/docs/img/logo-light.svg" alt="aberrant" width="360"></a>
+  <!-- pypi-strip-start -->
+  <a href="https://oliverhennhoefer.github.io/aberrant/#gh-dark-mode-only"><img src="https://raw.githubusercontent.com/OliverHennhoefer/aberrant/main/docs/img/logo-dark.svg" alt="aberrant" width="360"></a>
+  <!-- pypi-strip-end -->
 </p>
 
 <h3 align="center">Real-time anomaly detection for data streams.</h3>
@@ -42,10 +40,10 @@ five highest peaks of its score fall on the five events that the Numenta
 Anomaly Benchmark labels in this stream.
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/OliverHennhoefer/aberrant/main/docs/img/taxi-dark.svg">
-    <img src="https://raw.githubusercontent.com/OliverHennhoefer/aberrant/main/docs/img/taxi-light.svg" width="100%" alt="Seven months of half-hourly New York taxi passenger counts with a regular daily and weekly rhythm. Below them, the RollingMatrixProfile score, computed as each count arrives. Its five highest peaks are marked: the New York marathon, Thanksgiving, Christmas, New Year and a snowstorm.">
-  </picture>
+  <img src="https://raw.githubusercontent.com/OliverHennhoefer/aberrant/main/docs/img/taxi-light.svg#gh-light-mode-only" width="100%" alt="Seven months of half-hourly New York taxi passenger counts with a regular daily and weekly rhythm. Below them, the RollingMatrixProfile score, computed as each count arrives. Its five highest peaks are marked: the New York marathon, Thanksgiving, Christmas, New Year and a snowstorm.">
+  <!-- pypi-strip-start -->
+  <img src="https://raw.githubusercontent.com/OliverHennhoefer/aberrant/main/docs/img/taxi-dark.svg#gh-dark-mode-only" width="100%" alt="Seven months of half-hourly New York taxi passenger counts with a regular daily and weekly rhythm. Below them, the RollingMatrixProfile score, computed as each count arrives. Its five highest peaks are marked: the New York marathon, Thanksgiving, Christmas, New Year and a snowstorm.">
+  <!-- pypi-strip-end -->
 </p>
 
 <p align="center"><sub>Series <code>realKnownCause/nyc_taxi</code> (Lavin and Ahmad, 2015), with <code>RollingMatrixProfile(subsequence_length=48)</code>. Scores start once the detector's 16 days of history are full. Reproduce with <a href="https://github.com/OliverHennhoefer/aberrant/blob/main/docs/scripts/taxi_figure.py"><code>docs/scripts/taxi_figure.py</code></a>.</sub></p>
@@ -163,10 +161,10 @@ the wrong shape, yet every one of its samples lies inside the normal range.
 bounded memory, and its highest score lands on that beat.
 
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/OliverHennhoefer/aberrant/main/docs/img/discord-dark.svg">
-    <img src="https://raw.githubusercontent.com/OliverHennhoefer/aberrant/main/docs/img/discord-light.svg" width="100%" alt="Eleven heartbeats of a noisy ECG. One beat, drawn in orange, lacks the tall spike of its neighbours, yet stays between the lowest and the highest normal value. Below them, the DAMP score for all 30,000 samples of the recording has a single dominant peak, on that beat.">
-  </picture>
+  <img src="https://raw.githubusercontent.com/OliverHennhoefer/aberrant/main/docs/img/discord-light.svg#gh-light-mode-only" width="100%" alt="Eleven heartbeats of a noisy ECG. One beat, drawn in orange, lacks the tall spike of its neighbours, yet stays between the lowest and the highest normal value. Below them, the DAMP score for all 30,000 samples of the recording has a single dominant peak, on that beat.">
+  <!-- pypi-strip-start -->
+  <img src="https://raw.githubusercontent.com/OliverHennhoefer/aberrant/main/docs/img/discord-dark.svg#gh-dark-mode-only" width="100%" alt="Eleven heartbeats of a noisy ECG. One beat, drawn in orange, lacks the tall spike of its neighbours, yet stays between the lowest and the highest normal value. Below them, the DAMP score for all 30,000 samples of the recording has a single dominant peak, on that beat.">
+  <!-- pypi-strip-end -->
 </p>
 
 <p align="center"><sub>Series <code>013_UCR_Anomaly_DISTORTEDECG3</code> (Wu and Keogh, 2021), with <code>DAMP(subsequence_length=167)</code>. Reproduce with <a href="https://github.com/OliverHennhoefer/aberrant/blob/main/docs/scripts/discord_figure.py"><code>docs/scripts/discord_figure.py</code></a>.</sub></p>
