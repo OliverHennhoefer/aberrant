@@ -25,7 +25,6 @@ import hashlib
 import hmac
 import os
 import secrets
-import shutil
 import urllib.request
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -431,10 +430,18 @@ class DatasetStream:
         return f"DatasetStream({str(self.path)!r})"
 
 
+_SAMPLE_CHUNK_SIZE = 1024
+
+
 def _samples(features: np.ndarray, labels: np.ndarray) -> Iterator[Sample]:
     names = [f"feature_{index}" for index in range(features.shape[1])]
-    for row, label in zip(features.tolist(), labels.tolist(), strict=True):
-        yield dict(zip(names, row, strict=True)), int(label)
+    n_rows = len(features)
+    for start in range(0, n_rows, _SAMPLE_CHUNK_SIZE):
+        stop = start + _SAMPLE_CHUNK_SIZE
+        for row, label in zip(
+            features[start:stop].tolist(), labels[start:stop].tolist(), strict=True
+        ):
+            yield dict(zip(names, row, strict=True)), int(label)
 
 
 Anomaly = Literal["spike", "level_shift", "variance", "flatline", "decoupling"]
@@ -641,11 +648,8 @@ def data_dir() -> Path:
 
 
 def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
     with path.open("rb") as file:
-        for chunk in iter(lambda: file.read(1 << 20), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
+        return hashlib.file_digest(file, "sha256").hexdigest()
 
 
 def _is_verified(path: Path, info: DatasetInfo) -> bool:
@@ -679,12 +683,15 @@ def download(dataset: Dataset | str, *, force: bool = False) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.{secrets.token_hex(8)}.part")
     try:
+        digest = hashlib.sha256()
         with (
             temporary.open("xb") as file,
             _open_url(f"{RELEASE_URL}/{path.name}") as response,
         ):
-            shutil.copyfileobj(response, file)
-        if not _is_verified(temporary, dataset.info):
+            while chunk := response.read(1 << 20):
+                file.write(chunk)
+                digest.update(chunk)
+        if not hmac.compare_digest(digest.hexdigest(), dataset.info.sha256):
             raise ValueError(
                 f"The download of {dataset.value} does not match its SHA-256; "
                 "nothing was cached. Try again, or report it if it persists."

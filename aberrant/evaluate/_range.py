@@ -57,9 +57,10 @@ def vus(
     positives = float(label.sum())
     ranges = _ranges(label)
 
-    order_desc = -np.sort(-score)
+    sorted_score = np.sort(score)
+    order_desc = sorted_score[::-1]
     grid = order_desc[np.linspace(0, n - 1, thresholds).astype(int)]
-    predicted = n - np.searchsorted(np.sort(score), grid, side="left")
+    predicted = n - np.searchsorted(sorted_score, grid, side="left")
 
     near = _merged(ranges, window_size, n)
     region = np.concatenate([np.arange(a, b + 1) for a, b in near])
@@ -132,13 +133,17 @@ def _extended(
     """Labels with credit ``sqrt(1 - d / margin)`` at distance ``d`` outside a range."""
     soft = label.copy()
     n = len(soft)
-    distance = np.arange(1, margin // 2 + 1)
-    if not len(distance):
+    half = margin // 2
+    if half == 0:
         return soft
+    distance = np.arange(1, half + 1)
     weight = np.sqrt(1 - distance / margin)
     for start, end in ranges:
-        after, before = end + distance, start - distance
-        soft += np.bincount(after[after < n], weight[after < n], n)
-        soft += np.bincount(before[before >= 0], weight[before >= 0], n)
+        k_after = min(half, n - 1 - end)
+        if k_after > 0:
+            soft[end + 1 : end + 1 + k_after] += weight[:k_after]
+        k_before = min(half, start)
+        if k_before > 0:
+            soft[start - k_before : start] += weight[:k_before][::-1]
     capped: np.ndarray = np.minimum(soft, 1)
     return capped

@@ -27,10 +27,17 @@ def _nonnegative_int(value: object, name: str) -> int:
     return value
 
 
+_LABEL_TYPES = (Real, np.bool_)
+
+
 def _binary_label(value: object) -> int | None:
     if value is None:
         return None
-    if not isinstance(value, Real | np.bool_) or value not in (0, 1):
+    if type(value) is int:
+        if value in (0, 1):
+            return value
+        raise ValueError("Evaluation label must be 0, 1 or None")
+    if not isinstance(value, _LABEL_TYPES) or value not in (0, 1):
         raise ValueError("Evaluation label must be 0, 1 or None")
     return 1 if value == 1 else 0
 
@@ -154,9 +161,8 @@ class PrequentialEvaluator:
         if type(learn) is not bool:
             raise ValueError("learn_filter must return a boolean")
         if learn:
-            learn_event = dict(event)
             started = perf_counter_ns() if self._measure_time else 0
-            self.model.learn_one(learn_event)
+            self.model.learn_one(event)
             learn_ns = perf_counter_ns() - started if self._measure_time else None
 
         record = EvaluationRecord(

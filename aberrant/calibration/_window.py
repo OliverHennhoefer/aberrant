@@ -71,18 +71,43 @@ class ScoreHistory:
             raise ValueError(
                 f"The history keeps the last {self.lookback} scores; {n} were asked for"
             )
-        return list(islice(reversed(self._recent), n))[::-1]
+        out = list(islice(reversed(self._recent), n))
+        out.reverse()
+        return out
 
     def recent_range(self, n: int) -> float:
         """Largest absolute score among the last ``n`` scores."""
-        return max((abs(s) for s in self.recent(n)), default=0.0)
+        if n > self.lookback:
+            raise ValueError(
+                f"The history keeps the last {self.lookback} scores; {n} were asked for"
+            )
+        if n == self.window_size:
+            if not self._sorted:
+                return 0.0
+            return max(abs(self._sorted[0]), abs(self._sorted[-1]))
+        return max((abs(s) for s in islice(reversed(self._recent), n)), default=0.0)
 
     def spread(self, n: int) -> float:
         """Range (max - min) of the last ``n`` scores, 0 for fewer than two values."""
-        recent = self.recent(n)
-        if not recent:
+        if n > self.lookback:
+            raise ValueError(
+                f"The history keeps the last {self.lookback} scores; {n} were asked for"
+            )
+        if n == self.window_size:
+            if not self._sorted:
+                return 0.0
+            low, high = self._sorted[0], self._sorted[-1]
+            return high - low if high > low else 0.0
+        iterator = islice(reversed(self._recent), n)
+        first = next(iterator, None)
+        if first is None:
             return 0.0
-        low, high = min(recent), max(recent)
+        low = high = first
+        for s in iterator:
+            if s < low:
+                low = s
+            elif s > high:
+                high = s
         return high - low if high > low else 0.0
 
     def cap(self, q: float) -> float:
