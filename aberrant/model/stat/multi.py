@@ -77,7 +77,51 @@ def _initialize_bivariate_windows(
         window.setdefault(name, deque(maxlen=window_size))
 
 
-class MovingCovariance(BaseModel):
+class _BivariateWindowModel(BaseModel):
+    """Shared bounded two-feature window state for bivariate statistical models."""
+
+    def __init__(
+        self,
+        *,
+        window_size: int = 256,
+        bias: bool = True,
+        features: list[str] | None = None,
+    ) -> None:
+        super().__init__()
+        window_size = coerce_integer_count(window_size, label="window_size")
+        self.window_size = window_size
+        self.window: dict[str, deque[float]] = {}
+        self.features = None if features is None else list(features)
+        self._schema = FeatureSchema(names=features, expected_size=2)
+        self.bias = bias
+        if self._schema.names is not None:
+            _initialize_bivariate_windows(
+                self.window,
+                self._schema.names,
+                self.window_size,
+            )
+
+    @property
+    def readiness(self) -> Readiness:
+        """Ready once the window holds two events."""
+        return Readiness.after(_paired_length(self.window), 2)
+
+    def learn_one(self, x: dict[str, float]) -> None:
+        """Append one validated, finite bivariate observation."""
+        prepared = self._schema.preview(x)
+        if not self._schema.is_established:
+            _initialize_bivariate_windows(
+                self.window,
+                prepared.names,
+                self.window_size,
+            )
+        # Validate the complete point before mutating either feature window.
+        for name, value in zip(prepared.names, prepared.values, strict=True):
+            self.window[name].append(float(value))
+        self._schema.commit(prepared)
+
+
+class MovingCovariance(_BivariateWindowModel):
     """
     Moving covariance anomaly detection model.
 
@@ -101,58 +145,6 @@ class MovingCovariance(BaseModel):
         score = model.score_one({"x": 1.5, "y": 2.5})
         ```
     """
-
-    def __init__(
-        self,
-        *,
-        window_size: int = 256,
-        bias: bool = True,
-        features: list[str] | None = None,
-    ) -> None:
-        """Initialize the moving covariance model."""
-        super().__init__()
-
-        window_size = coerce_integer_count(window_size, label="window_size")
-
-        self.window_size = window_size
-        self.window: dict[str, deque[float]] = {}
-        self.features = None if features is None else list(features)
-        self._schema = FeatureSchema(names=features, expected_size=2)
-        self.bias = bias
-        if self._schema.names is not None:
-            _initialize_bivariate_windows(
-                self.window,
-                self._schema.names,
-                self.window_size,
-            )
-
-    @property
-    def readiness(self) -> Readiness:
-        """Ready once the window holds two events."""
-        return Readiness.after(_paired_length(self.window), 2)
-
-    def learn_one(self, x: dict[str, float]) -> None:
-        """
-        Update the model with a single data point.
-
-        Args:
-            x: Dictionary with exactly two key-value pairs.
-
-        Raises:
-            ValueError: If input doesn't contain exactly two features.
-        """
-        prepared = self._schema.preview(x)
-        if not self._schema.is_established:
-            _initialize_bivariate_windows(
-                self.window,
-                prepared.names,
-                self.window_size,
-            )
-
-        # Validate the complete point before mutating either feature window.
-        for name, value in zip(prepared.names, prepared.values, strict=True):
-            self.window[name].append(float(value))
-        self._schema.commit(prepared)
 
     def score_one(self, x: dict[str, float]) -> float:
         """
@@ -190,7 +182,7 @@ class MovingCovariance(BaseModel):
         return abs(difference)
 
 
-class MovingCorrelationCoefficient(BaseModel):
+class MovingCorrelationCoefficient(_BivariateWindowModel):
     """Score the candidate-induced change in bivariate Pearson correlation.
 
     The detector compares the correlation of the retained two-feature window
@@ -207,56 +199,10 @@ class MovingCorrelationCoefficient(BaseModel):
             successfully learned mapping establishes a sorted schema.
     """
 
-    def __init__(
-        self,
-        *,
-        window_size: int = 256,
-        bias: bool = True,
-        features: list[str] | None = None,
-    ) -> None:
-        """Initialize the bounded bivariate window."""
-        window_size = coerce_integer_count(window_size, label="window_size")
-        self.window_size = window_size
-        self.window: dict[str, deque[float]] = {}
-        self.features = None if features is None else list(features)
-        self._schema = FeatureSchema(names=features, expected_size=2)
-        self.bias = bias
-        if self._schema.names is not None:
-            _initialize_bivariate_windows(
-                self.window,
-                self._schema.names,
-                self.window_size,
-            )
-
-    @property
-    def readiness(self) -> Readiness:
-        """Ready once the window holds two events."""
-        return Readiness.after(_paired_length(self.window), 2)
-
-    def learn_one(self, x: dict[str, float]) -> None:
-        """Append one validated, finite bivariate observation.
-
-        Args:
-            x: Mapping containing exactly the established two feature names.
-
-        Raises:
-            ValueError: If values are invalid or the feature schema differs.
-        """
-        prepared = self._schema.preview(x)
-        if not self._schema.is_established:
-            _initialize_bivariate_windows(
-                self.window,
-                prepared.names,
-                self.window_size,
-            )
-        for name, value in zip(prepared.names, prepared.values, strict=True):
-            self.window[name].append(float(value))
-        self._schema.commit(prepared)
-
     def _correlation_coefficient(
         self,
-        window_0: Sequence[float],
-        window_1: Sequence[float],
+        window_0: Sequence[float] | np.ndarray,
+        window_1: Sequence[float] | np.ndarray,
     ) -> float:
         len_0 = len(window_0)
         len_1 = len(window_1)
@@ -264,16 +210,12 @@ class MovingCorrelationCoefficient(BaseModel):
             raise ValueError("Both windows must have the same length.")
         if len_0 < 2:
             return 0.0
-        n = len_0 if self.bias else len_0 - 1
-        mean_0 = sum(window_0) / len_0
-        mean_1 = sum(window_1) / len_1
-        cov = _covariance(window_0, window_1, ddof=0 if self.bias else 1)
-        std_0 = (sum((_ - mean_0) ** 2 for _ in window_0) / n) ** 0.5
-        std_1 = (sum((_ - mean_1) ** 2 for _ in window_1) / n) ** 0.5
-        if std_0 == 0 or std_1 == 0:
+        cov_matrix = np.cov(window_0, window_1, ddof=0 if self.bias else 1)
+        var_0 = float(cov_matrix[0, 0])
+        var_1 = float(cov_matrix[1, 1])
+        if var_0 <= 0.0 or var_1 <= 0.0:
             return 0.0
-        else:
-            return float(cov / (std_0 * std_1))
+        return float(cov_matrix[0, 1] / ((var_0**0.5) * (var_1**0.5)))
 
     def score_one(self, x: dict[str, float]) -> float:
         """Return the correlation change induced by a candidate observation.
@@ -288,13 +230,13 @@ class MovingCorrelationCoefficient(BaseModel):
         names = self._schema.names
         if names is None or not self.readiness.ready:
             return 0.0
-        score_window_0 = list(self.window[names[0]])
-        score_window_1 = list(self.window[names[1]])
-        score_window_0.append(float(prepared.values[0]))
-        score_window_1.append(float(prepared.values[1]))
+        window_0 = _float_array(self.window[names[0]])
+        window_1 = _float_array(self.window[names[1]])
+        score_0 = np.append(window_0, prepared.values[0])
+        score_1 = np.append(window_1, prepared.values[1])
         corr_coeff_diff = self._correlation_coefficient(
-            score_window_0, score_window_1
-        ) - self._correlation_coefficient(self.window[names[0]], self.window[names[1]])
+            score_0, score_1
+        ) - self._correlation_coefficient(window_0, window_1)
         return abs(corr_coeff_diff)
 
 
@@ -328,6 +270,14 @@ class MovingMahalanobisDistance(BaseModel):
         self.features = None if features is None else list(features)
         self._schema = FeatureSchema(names=features)
         self.bias = bias
+        self._cached_decomp: (
+            tuple[np.ndarray, float, float, np.ndarray, np.ndarray | None] | None
+        ) = None
+
+    def __getstate__(self) -> dict[str, object]:
+        state = super().__getstate__()
+        state["_cached_decomp"] = None
+        return state
 
     @property
     def readiness(self) -> Readiness:
@@ -342,6 +292,7 @@ class MovingMahalanobisDistance(BaseModel):
         """
         prepared = self._schema.preview(x)
         self.window.append(prepared.values.tolist())
+        self._cached_decomp = None
         self._schema.commit(prepared)
 
     def score_one(self, x: dict[str, float]) -> float:
@@ -357,7 +308,7 @@ class MovingMahalanobisDistance(BaseModel):
         prepared = self._schema.preview(x)
         if not self._schema.is_established or len(self.window) < 3:
             return 0.0
-        _, whitened, _ = self._decomposed(prepared.values)
+        _, whitened, _ = self._decomposed(prepared.values, compute_weighted=False)
         return float(whitened @ whitened)
 
     def attribute_one(self, x: dict[str, float]) -> dict[str, float]:
@@ -373,26 +324,29 @@ class MovingMahalanobisDistance(BaseModel):
         names = prepared.names
         if not self._schema.is_established or len(self.window) < 3:
             return dict.fromkeys(names, 0.0)
-        difference, _, weighted = self._decomposed(prepared.values)
+        difference, _, weighted = self._decomposed(
+            prepared.values, compute_weighted=True
+        )
+        assert weighted is not None
         return dict(zip(names, (difference * weighted).tolist(), strict=True))
 
-    def _decomposed(
-        self, values: np.ndarray
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """``(d, L^-1 d, S^-1 d)`` for the window, where ``S = L L'``.
-
-        All three are in one common scale of the features.
-        """
-        previous_points = _window_rows(self.window, values.size)
-        if np.all(previous_points == previous_points[0]):
+    def _window_decomposition(
+        self, n_features: int
+    ) -> tuple[np.ndarray, float, float, np.ndarray, np.ndarray | None]:
+        cached = self._cached_decomp
+        if cached is not None:
+            return cached
+        previous_points = _window_rows(self.window, n_features)
+        origin = previous_points[0]
+        if np.all(previous_points == origin):
             # Preserve the absolute 1e-6 covariance floor for constant windows,
             # where there is no observed variance to define a relative scale.
-            whitened = (values - previous_points[0]) / 1e-3
-            return whitened, whitened, whitened
+            cached = (origin, 1.0, 0.0, origin, None)
+            self._cached_decomp = cached
+            return cached
 
         # Center before selecting a common scale: a large constant coordinate
         # must not suppress the variance of smaller changing coordinates.
-        origin = previous_points[0]
         with np.errstate(over="ignore"):
             offsets = previous_points - origin
         offset_factor = 1.0
@@ -403,15 +357,6 @@ class MovingMahalanobisDistance(BaseModel):
         scale = float(np.max(np.abs(offsets)))
         scaled_points = offsets / scale
 
-        with np.errstate(over="ignore"):
-            query_offset = values * offset_factor - origin * offset_factor
-        scaled_query = query_offset / scale
-        overflowed = np.isinf(query_offset)
-        if np.any(overflowed):
-            scaled_query[overflowed] = (
-                values[overflowed] * offset_factor / scale
-                - origin[overflowed] * offset_factor / scale
-            )
         cov_matrix = np.atleast_2d(np.cov(scaled_points, rowvar=False, bias=self.bias))
         eigenvalues = np.linalg.eigvalsh(cov_matrix)
         if eigenvalues[0] <= 1e-12 * eigenvalues[-1]:
@@ -421,6 +366,35 @@ class MovingMahalanobisDistance(BaseModel):
         # Solving through a positive-definite factor yields a squared norm,
         # avoiding unstable explicit inverses and negative squared distances.
         factor = np.linalg.cholesky(cov_matrix)
-        diff = scaled_query - np.mean(scaled_points, axis=0)
+        mean = np.mean(scaled_points, axis=0)
+        cached = (origin, offset_factor, scale, mean, factor)
+        self._cached_decomp = cached
+        return cached
+
+    def _decomposed(
+        self, values: np.ndarray, *, compute_weighted: bool = True
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+        """``(d, L^-1 d, S^-1 d)`` for the window, where ``S = L L'``.
+
+        All three are in one common scale of the features.
+        """
+        origin, offset_factor, scale, mean, factor = self._window_decomposition(
+            values.size
+        )
+        if factor is None:
+            whitened = (values - origin) / 1e-3
+            return whitened, whitened, whitened
+
+        with np.errstate(over="ignore"):
+            query_offset = values * offset_factor - origin * offset_factor
+        scaled_query = query_offset / scale
+        overflowed = np.isinf(query_offset)
+        if np.any(overflowed):
+            scaled_query[overflowed] = (
+                values[overflowed] * offset_factor / scale
+                - origin[overflowed] * offset_factor / scale
+            )
+        diff = scaled_query - mean
         whitened = np.linalg.solve(factor, diff)
-        return diff, whitened, np.linalg.solve(factor.T, whitened)
+        weighted = np.linalg.solve(factor.T, whitened) if compute_weighted else None
+        return diff, whitened, weighted

@@ -173,20 +173,38 @@ class MovingMAD(_UnivariateWindow):
         self._sorted: list[float] = []
         self._median = 0.0
         self._scale = 0.0
+        self._scale_dirty = False
+
+    def __getstate__(self) -> dict[str, object]:
+        state = super().__getstate__()
+        state["_scale"] = 0.0
+        state["_scale_dirty"] = bool(self._sorted)
+        return state
 
     def learn_one(self, x: dict[str, float]) -> None:
-        """Add one value to the window and refresh its median and MAD."""
+        """Add one value to the window and refresh its median."""
         value, evicted = self._push(x)
         if evicted is not None:
             del self._sorted[bisect_left(self._sorted, evicted)]
         insort(self._sorted, value)
-        ordered = np.asarray(self._sorted, dtype=np.float64)
-        self._median = float(np.median(ordered))
-        self._scale = _MAD_TO_STD * float(np.median(np.abs(ordered - self._median)))
+        n = len(self._sorted)
+        mid = n >> 1
+        self._median = (
+            self._sorted[mid]
+            if n & 1
+            else 0.5 * (self._sorted[mid - 1] + self._sorted[mid])
+        )
+        self._scale_dirty = True
 
     def score_one(self, x: dict[str, float]) -> float:
         """Return the robust z-score of the event's value."""
         _, value = self._value(x)
         if not self.readiness.ready:
             return 0.0
+        if self._scale_dirty:
+            ordered = np.fromiter(
+                self._sorted, dtype=np.float64, count=len(self._sorted)
+            )
+            self._scale = _MAD_TO_STD * float(np.median(np.abs(ordered - self._median)))
+            self._scale_dirty = False
         return abs(value - self._median) / max(self._scale, self.min_mad)

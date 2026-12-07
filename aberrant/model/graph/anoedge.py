@@ -332,7 +332,8 @@ class AnoEdgeL(BaseModel):
 
         def matrix_value(query_row: int, query_col: int) -> float:
             candidate = 1.0 if query_row == row and query_col == col else 0.0
-            return float(sketch[query_row, query_col]) * factor + candidate
+            value: float = sketch.item(query_row, query_col)
+            return value * factor + candidate
 
         score = 0.0
         for learned in self._dense_submatrices[plane]:
@@ -345,20 +346,18 @@ class AnoEdgeL(BaseModel):
             score += submatrix.likelihood(row, col, matrix_value)
         return score
 
-    def _update_plane(self, plane: int, row: int, col: int) -> float:
+    def _update_plane(self, plane: int, row: int, col: int) -> None:
         sketch = self._sketch[plane]
         sketch[row, col] += 1.0
 
         def matrix_value(query_row: int, query_col: int) -> float:
-            return float(sketch[query_row, query_col])
+            value: float = sketch.item(query_row, query_col)
+            return value
 
-        score = 0.0
         for submatrix in self._dense_submatrices[plane]:
             if submatrix.check_and_add(row, col, matrix_value):
                 while submatrix.check_and_delete(matrix_value):
                     pass
-            score += submatrix.likelihood(row, col, matrix_value)
-        return score
 
     @property
     def readiness(self) -> Readiness:
