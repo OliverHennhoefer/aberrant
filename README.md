@@ -37,12 +37,14 @@ NumPy alone.
 Here `RollingMatrixProfile` reads seven months of New York taxi counts, one
 half hour at a time. It starts with no history and never sees a label. The
 five highest peaks of its score fall on the five events that the Numenta
-Anomaly Benchmark labels in this stream.
+Anomaly Benchmark labels in this stream. The next four, marked without a name,
+fall on days the benchmark leaves unlabelled, such as Labor Day and Martin
+Luther King Jr. Day.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/OliverHennhoefer/aberrant/main/docs/img/taxi-light.svg#gh-light-mode-only" width="100%" alt="Seven months of half-hourly New York taxi passenger counts with a regular daily and weekly rhythm. Below them, the RollingMatrixProfile score, computed as each count arrives. Its five highest peaks are marked: the New York marathon, Thanksgiving, Christmas, New Year and a snowstorm.">
+  <img src="https://raw.githubusercontent.com/OliverHennhoefer/aberrant/main/docs/img/taxi-light.svg#gh-light-mode-only" width="100%" alt="Seven months of half-hourly New York taxi passenger counts with a regular daily and weekly rhythm. Below them, the RollingMatrixProfile score, computed as each count arrives. Its five highest peaks are named: the New York marathon, Thanksgiving, Christmas, New Year and a snowstorm. Four more peaks, on days the benchmark does not label, are marked without a name.">
   <!-- pypi-strip-start -->
-  <img src="https://raw.githubusercontent.com/OliverHennhoefer/aberrant/main/docs/img/taxi-dark.svg#gh-dark-mode-only" width="100%" alt="Seven months of half-hourly New York taxi passenger counts with a regular daily and weekly rhythm. Below them, the RollingMatrixProfile score, computed as each count arrives. Its five highest peaks are marked: the New York marathon, Thanksgiving, Christmas, New Year and a snowstorm.">
+  <img src="https://raw.githubusercontent.com/OliverHennhoefer/aberrant/main/docs/img/taxi-dark.svg#gh-dark-mode-only" width="100%" alt="Seven months of half-hourly New York taxi passenger counts with a regular daily and weekly rhythm. Below them, the RollingMatrixProfile score, computed as each count arrives. Its five highest peaks are named: the New York marathon, Thanksgiving, Christmas, New Year and a snowstorm. Four more peaks, on days the benchmark does not label, are marked without a name.">
   <!-- pypi-strip-end -->
 </p>
 
