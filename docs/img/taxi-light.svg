@@ -63,9 +63,29 @@ L 466.265302 24.374859
 L 533.640558 24.374859
 " clip-path="url(#p28bae4bc47)" style="fill: none; stroke-dasharray: 0.7,2.8; stroke-dashoffset: 0; stroke: #8a8984; stroke-width: 0.7"/>
    </g>
+   <g id="line2d_6">
+    <path d="M 512.981581 112.574859
+L 512.981581 24.374859
+" clip-path="url(#p28bae4bc47)" style="fill: none; stroke-dasharray: 2.8,2.1; stroke-dashoffset: 0; stroke: #8a8984; stroke-width: 0.7"/>
+   </g>
+   <g id="line2d_7">
+    <path d="M 488.481488 112.574859
+L 488.481488 24.374859
+" clip-path="url(#p28bae4bc47)" style="fill: none; stroke-dasharray: 2.8,2.1; stroke-dashoffset: 0; stroke: #8a8984; stroke-width: 0.7"/>
+   </g>
+   <g id="line2d_8">
+    <path d="M 161.934698 112.574859
+L 161.934698 24.374859
+" clip-path="url(#p28bae4bc47)" style="fill: none; stroke-dasharray: 2.8,2.1; stroke-dashoffset: 0; stroke: #8a8984; stroke-width: 0.7"/>
+   </g>
+   <g id="line2d_9">
+    <path d="M 214.049302 112.574859
+L 214.049302 24.374859
+" clip-path="url(#p28bae4bc47)" style="fill: none; stroke-dasharray: 2.8,2.1; stroke-dashoffset: 0; stroke: #8a8984; stroke-width: 0.7"/>
+   </g>
    <g id="matplotlib.axis_1"/>
    <g id="matplotlib.axis_2"/>
-   <g id="line2d_6">
+   <g id="line2d_10">
     <path d="M 7.2 86.395002
 L 7.563349 104.359133
 L 7.770977 99.653268
@@ -2239,7 +2259,7 @@ z
    </g>
    <g id="matplotlib.axis_3">
     <g id="xtick_1">
-     <g id="line2d_7">
+     <g id="line2d_11">
       <defs>
        <path id="mb6f857f47f" d="M 0 0
 L 0 3.5
@@ -2254,7 +2274,7 @@ L 0 3.5
      </g>
     </g>
     <g id="xtick_2">
-     <g id="line2d_8">
+     <g id="line2d_12">
       <g>
        <use xlink:href="#mb6f857f47f" x="84.437581" y="257.222859" style="fill: #8a8984; stroke: #8a8984; stroke-width: 0.8"/>
       </g>
@@ -2264,7 +2284,7 @@ L 0 3.5
      </g>
     </g>
     <g id="xtick_3">
-     <g id="line2d_9">
+     <g id="line2d_13">
       <g>
        <use xlink:href="#mb6f857f47f" x="161.675163" y="257.222859" style="fill: #8a8984; stroke: #8a8984; stroke-width: 0.8"/>
       </g>
@@ -2274,7 +2294,7 @@ L 0 3.5
      </g>
     </g>
     <g id="xtick_4">
-     <g id="line2d_10">
+     <g id="line2d_14">
       <g>
        <use xlink:href="#mb6f857f47f" x="236.421209" y="257.222859" style="fill: #8a8984; stroke: #8a8984; stroke-width: 0.8"/>
       </g>
@@ -2284,7 +2304,7 @@ L 0 3.5
      </g>
     </g>
     <g id="xtick_5">
-     <g id="line2d_11">
+     <g id="line2d_15">
       <g>
        <use xlink:href="#mb6f857f47f" x="313.658791" y="257.222859" style="fill: #8a8984; stroke: #8a8984; stroke-width: 0.8"/>
       </g>
@@ -2294,7 +2314,7 @@ L 0 3.5
      </g>
     </g>
     <g id="xtick_6">
-     <g id="line2d_12">
+     <g id="line2d_16">
       <g>
        <use xlink:href="#mb6f857f47f" x="388.404837" y="257.222859" style="fill: #8a8984; stroke: #8a8984; stroke-width: 0.8"/>
       </g>
@@ -2304,7 +2324,7 @@ L 0 3.5
      </g>
     </g>
     <g id="xtick_7">
-     <g id="line2d_13">
+     <g id="line2d_17">
       <g>
        <use xlink:href="#mb6f857f47f" x="465.642419" y="257.222859" style="fill: #8a8984; stroke: #8a8984; stroke-width: 0.8"/>
       </g>
@@ -2315,7 +2335,7 @@ L 0 3.5
     </g>
    </g>
    <g id="matplotlib.axis_4"/>
-   <g id="line2d_14">
+   <g id="line2d_18">
     <path d="M 47.064558 246.159624
 L 47.324093 245.292326
 L 47.687442 245.215976
@@ -4474,6 +4494,14 @@ z
    </g>
    <g id="text_14">
     <text style="font-size: 9.5px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; text-anchor: end; fill: #3d3c39" x="533.640558" y="171.237785" transform="rotate(-0 533.640558 171.237785)">Snowstorm</text>
+   </g>
+   <g id="PathCollection_6">
+    <g clip-path="url(#p3e136d9923)">
+     <use xlink:href="#m17bfbc46f7" x="512.981581" y="209.278669" style="fill: #eb6834"/>
+     <use xlink:href="#m17bfbc46f7" x="488.481488" y="209.748235" style="fill: #eb6834"/>
+     <use xlink:href="#m17bfbc46f7" x="161.934698" y="216.501636" style="fill: #eb6834"/>
+     <use xlink:href="#m17bfbc46f7" x="214.049302" y="218.643512" style="fill: #eb6834"/>
+    </g>
    </g>
    <g id="text_15">
     <text style="font-weight: 700; font-size: 11px; font-family: 'DejaVu Sans', 'Bitstream Vera Sans', 'Computer Modern Sans Serif', 'Lucida Grande', 'Verdana', 'Geneva', 'Lucid', 'Arial', 'Helvetica', 'Avant Garde', sans-serif; text-anchor: start; fill: #3d3c39" x="7.2" y="141.331481" transform="rotate(-0 7.2 141.331481)">RollingMatrixProfile score</text>

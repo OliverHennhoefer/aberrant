@@ -1,6 +1,6 @@
 """The look that the README figures share: palette, type and small helpers.
 
-``discord_figure.py`` and ``taxi_figure.py`` import it, so both draw a raw
+``forecast_figure.py`` and ``taxi_figure.py`` import it, so both draw a raw
 stream in grey, a score in blue and what the score found in orange, in a light
 and a dark variant with a transparent background.
 """

@@ -13,7 +13,9 @@ never sees a label.
 
 The figure draws the scores from the moment those 16 days are full. The five
 highest peaks from then on fall in the five labelled windows, one in each, and
-the script fails if they do not.
+the script fails if they do not. The next four peaks fall outside every window,
+on days that the benchmark leaves unlabelled, such as Labor Day and Martin
+Luther King Jr. Day. The figure marks them without a name.
 
 Requires matplotlib, which is not an aberrant dependency::
 
@@ -45,6 +47,7 @@ DATA_URL = (
 DATA_SHA256 = "d8fa6f7f0734bf5c8be12c52a94e20a82664c397d9dec4449156bd453d32856d"
 PER_DAY = 48  # one count per half hour
 PEAK_GAP = 2 * PER_DAY  # two peaks closer than this belong to one event
+UNLABELLED_PEAKS = 4  # large peaks on days the benchmark does not label
 SCORE_CEILING = 1.34  # top of the score axis; the highest score is drawn at 1
 # The benchmark's windows (labels/combined_windows.json), named after its
 # description of the series (data/README.md).
@@ -115,6 +118,28 @@ def name_peaks(times: list[datetime], peaks: list[int]) -> dict[str, int]:
     return named
 
 
+def in_window(time: datetime) -> bool:
+    """Return whether a time falls in one of the labelled windows."""
+    return any(
+        datetime.strptime(start, "%Y-%m-%d %H:%M")
+        <= time
+        <= datetime.strptime(stop, "%Y-%m-%d %H:%M")
+        for start, stop in LABELLED.values()
+    )
+
+
+def unlabelled_peaks(
+    times: list[datetime], scored: Scored, named: dict[str, int]
+) -> list[int]:
+    """Return the peaks after the named ones, or fail if one is labelled."""
+    peaks = highest_peaks(scored, len(named) + UNLABELLED_PEAKS)
+    rest = [peak for peak in peaks if peak not in named.values()]
+    for peak in rest:
+        if in_window(times[peak]):
+            raise RuntimeError(f"the peak at {times[peak]} falls in a labelled window")
+    return rest
+
+
 def month_ticks(times: list[datetime]) -> tuple[list[int], list[str]]:
     """Return the first count of each month and a label for it."""
     positions = [
@@ -139,9 +164,13 @@ def draw_stream(ax: plt.Axes, colors: dict[str, str], values: np.ndarray) -> Non
 
 
 def draw_scores(
-    ax: plt.Axes, colors: dict[str, str], scored: Scored, named: dict[str, int]
+    ax: plt.Axes,
+    colors: dict[str, str],
+    scored: Scored,
+    named: dict[str, int],
+    unnamed: list[int],
 ) -> None:
-    """Draw the scores and name their highest peaks."""
+    """Draw the scores, name their highest peaks and mark the unlabelled ones."""
     scores, start = scored
     scaled = scores / scores[start:].max()
     xs, ys = envelope(scaled[start:])
@@ -159,6 +188,14 @@ def draw_scores(
             ha=anchor,
             fontsize=9.5,
         )
+    ax.scatter(
+        unnamed,
+        scaled[unnamed],
+        s=30,
+        color=colors["accent"],
+        zorder=3,
+        linewidth=0,
+    )
     ax.set_xlim(0, len(scores))
     ax.set_ylim(0, SCORE_CEILING)
     ax.set_yticks([])
@@ -169,6 +206,8 @@ def render(
     values: np.ndarray,
     scored: Scored,
     named: dict[str, int],
+    unnamed: list[int],
+    *,
     theme: str,
 ) -> None:
     """Write one themed SVG with a transparent background."""
@@ -186,7 +225,7 @@ def render(
         f"{len(values):,} counts",
         "muted",
     )
-    draw_scores(score_ax, colors, scored, named)
+    draw_scores(score_ax, colors, scored, named, unnamed)
     heading(
         score_ax,
         colors,
@@ -200,6 +239,10 @@ def render(
         stream_ax.axvline(
             peak, color=colors["muted"], linewidth=0.7, linestyle=(0, (1, 4)), zorder=0
         )
+    for peak in unnamed:  # events that the benchmark does not label
+        stream_ax.axvline(
+            peak, color=colors["muted"], linewidth=0.7, linestyle=(0, (4, 3)), zorder=0
+        )
     save(fig, "taxi", theme)
 
 
@@ -207,11 +250,16 @@ def main() -> None:
     times, values = load_series()
     scored = score_series(values)
     named = name_peaks(times, highest_peaks(scored, len(LABELLED)))
+    unnamed = unlabelled_peaks(times, scored, named)
     for theme in THEMES:
-        render(times, values, scored, named, theme)
+        render(times, values, scored, named, unnamed, theme=theme)
     print(f"scores drawn from {times[scored.start]:%Y-%m-%d %H:%M}")
     for name, peak in named.items():
         print(f"{name}: {times[peak]:%Y-%m-%d %H:%M}, score {scored.scores[peak]:.2f}")
+    for peak in unnamed:
+        print(
+            f"unlabelled: {times[peak]:%Y-%m-%d %H:%M}, score {scored.scores[peak]:.2f}"
+        )
 
 
 if __name__ == "__main__":

@@ -37,12 +37,14 @@ NumPy alone.
 Here `RollingMatrixProfile` reads seven months of New York taxi counts, one
 half hour at a time. It starts with no history and never sees a label. The
 five highest peaks of its score fall on the five events that the Numenta
-Anomaly Benchmark labels in this stream.
+Anomaly Benchmark labels in this stream. The next four, marked without a name,
+fall on days the benchmark leaves unlabelled, such as Labor Day and Martin
+Luther King Jr. Day.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/OliverHennhoefer/aberrant/main/docs/img/taxi-light.svg#gh-light-mode-only" width="100%" alt="Seven months of half-hourly New York taxi passenger counts with a regular daily and weekly rhythm. Below them, the RollingMatrixProfile score, computed as each count arrives. Its five highest peaks are marked: the New York marathon, Thanksgiving, Christmas, New Year and a snowstorm.">
+  <img src="https://raw.githubusercontent.com/OliverHennhoefer/aberrant/main/docs/img/taxi-light.svg#gh-light-mode-only" width="100%" alt="Seven months of half-hourly New York taxi passenger counts with a regular daily and weekly rhythm. Below them, the RollingMatrixProfile score, computed as each count arrives. Its five highest peaks are named: the New York marathon, Thanksgiving, Christmas, New Year and a snowstorm. Four more peaks, on days the benchmark does not label, are marked without a name.">
   <!-- pypi-strip-start -->
-  <img src="https://raw.githubusercontent.com/OliverHennhoefer/aberrant/main/docs/img/taxi-dark.svg#gh-dark-mode-only" width="100%" alt="Seven months of half-hourly New York taxi passenger counts with a regular daily and weekly rhythm. Below them, the RollingMatrixProfile score, computed as each count arrives. Its five highest peaks are marked: the New York marathon, Thanksgiving, Christmas, New Year and a snowstorm.">
+  <img src="https://raw.githubusercontent.com/OliverHennhoefer/aberrant/main/docs/img/taxi-dark.svg#gh-dark-mode-only" width="100%" alt="Seven months of half-hourly New York taxi passenger counts with a regular daily and weekly rhythm. Below them, the RollingMatrixProfile score, computed as each count arrives. Its five highest peaks are named: the New York marathon, Thanksgiving, Christmas, New Year and a snowstorm. Four more peaks, on days the benchmark does not label, are marked without a name.">
   <!-- pypi-strip-end -->
 </p>
 
@@ -155,19 +157,21 @@ detector = MIDAS(source_key="src", destination_key="dst", time_key="t")
 detector = Imputer() | MinMaxScaler() | HalfSpaceTrees(seed=42)
 ```
 
-Not every anomaly is an outlying value. In this ECG, one of 181 heartbeats has
-the wrong shape, yet every one of its samples lies inside the normal range.
-`DAMP` scores the series in a single pass, with no training split and in
-bounded memory, and its highest score lands on that beat.
+A forecaster turns any seasonal model into a detector. Here
+`ResidualDetector` wraps `HoltWinters` with a daily season and default
+settings, and scores two weeks of readings from an AWS server by how far each
+one misses the forecast issued before it arrived. Its three highest peaks fall
+on the three incidents that the Numenta Anomaly Benchmark labels in this
+stream, the last of them the failure that ends it.
 
 <p align="center">
-  <img src="https://raw.githubusercontent.com/OliverHennhoefer/aberrant/main/docs/img/discord-light.svg#gh-light-mode-only" width="100%" alt="Eleven heartbeats of a noisy ECG. One beat, drawn in orange, lacks the tall spike of its neighbours, yet stays between the lowest and the highest normal value. Below them, the DAMP score for all 30,000 samples of the recording has a single dominant peak, on that beat.">
+  <img src="https://raw.githubusercontent.com/OliverHennhoefer/aberrant/main/docs/img/forecast-light.svg#gh-light-mode-only" width="100%" alt="Below, the HoltWinters forecast residual for two weeks of five-minute readings from an AWS server: its three highest peaks, on March 14, March 18 and the system failure on March 21, are marked. Above, the hours around each peak: the readings inside a shaded forecast band, with the reading that broke out of it marked. The March 18 reading spikes far above the band, the other two drop far below it.">
   <!-- pypi-strip-start -->
-  <img src="https://raw.githubusercontent.com/OliverHennhoefer/aberrant/main/docs/img/discord-dark.svg#gh-dark-mode-only" width="100%" alt="Eleven heartbeats of a noisy ECG. One beat, drawn in orange, lacks the tall spike of its neighbours, yet stays between the lowest and the highest normal value. Below them, the DAMP score for all 30,000 samples of the recording has a single dominant peak, on that beat.">
+  <img src="https://raw.githubusercontent.com/OliverHennhoefer/aberrant/main/docs/img/forecast-dark.svg#gh-dark-mode-only" width="100%" alt="Below, the HoltWinters forecast residual for two weeks of five-minute readings from an AWS server: its three highest peaks, on March 14, March 18 and the system failure on March 21, are marked. Above, the hours around each peak: the readings inside a shaded forecast band, with the reading that broke out of it marked. The March 18 reading spikes far above the band, the other two drop far below it.">
   <!-- pypi-strip-end -->
 </p>
 
-<p align="center"><sub>Series <code>013_UCR_Anomaly_DISTORTEDECG3</code> (Wu and Keogh, 2021), with <code>DAMP(subsequence_length=167)</code>. Reproduce with <a href="https://github.com/OliverHennhoefer/aberrant/blob/main/docs/scripts/discord_figure.py"><code>docs/scripts/discord_figure.py</code></a>.</sub></p>
+<p align="center"><sub>Series <code>realKnownCause/ec2_request_latency_system_failure</code> (Lavin and Ahmad, 2015), with <code>ResidualDetector(HoltWinters(season_length=288), target="latency")</code>. Scores start once the forecaster has seen two days. Reproduce with <a href="https://github.com/OliverHennhoefer/aberrant/blob/main/docs/scripts/forecast_figure.py"><code>docs/scripts/forecast_figure.py</code></a>.</sub></p>
 
 Coming from river or PySAD? The
 [migration guide](https://oliverhennhoefer.github.io/aberrant/user_guide/migrating/)
