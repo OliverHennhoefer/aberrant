@@ -63,6 +63,18 @@ def test_bounded_integers_follow_the_specification(span):
     assert rng.state == (reference.state, reference.increment)
 
 
+def test_uniform_overflowing_width_uses_one_draw_per_element():
+    scalar, vector = Rng(42), Rng(42)
+    lows = [-1e308, 0.0, -1e308]
+    highs = [1e308, 1.0, 1e308]
+    expected = [scalar.uniform(a, b) for a, b in zip(lows, highs, strict=True)]
+    with np.errstate(all="raise"):
+        actual = vector.uniform(np.array(lows), np.array(highs))
+    assert np.isfinite(actual).all()
+    assert actual.tolist() == expected
+    assert scalar.state == vector.state
+
+
 def test_full_range_and_negative_integers():
     reference = Reference((5,))
     rng = Rng(5)

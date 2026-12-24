@@ -15,6 +15,21 @@ from tests import score_sequences
 aberrant_rs = pytest.importorskip("aberrant_rs")
 
 
+@pytest.mark.parametrize("source", ["python", "auto"])
+def test_restored_single_feature_window_can_evict(source, monkeypatch):
+    model = LocalOutlierFactor(k=1, window_size=2, backend=source)
+    for x in (0.0, 1.0):
+        model.learn_one({"x": x})
+    checkpoint = pickle.dumps(model)
+    monkeypatch.setattr(backend_mod, "rust_module", lambda: None)
+    restored = pickle.loads(checkpoint)
+    assert restored.active_backend == "python"
+    for x in (2.0, 4.0, 8.0):
+        restored.learn_one({"x": x})
+        model.learn_one({"x": x})
+        assert restored.score_one({"x": 3.0}) == model.score_one({"x": 3.0})
+
+
 def _events(
     seed: int, n_events: int, n_features: int, kind: str = "normal"
 ) -> list[dict[str, float]]:

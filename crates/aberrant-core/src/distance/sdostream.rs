@@ -92,7 +92,6 @@ pub struct SDOStream {
     distance: SdoMetric,
     warm_up: usize,
     fading: f64,
-    ln_fading: f64,
     sampling_prefactor: f64,
 
     rng: Rng,
@@ -168,7 +167,6 @@ impl SDOStream {
         };
 
         let fading = (-1.0 / time_scale).exp();
-        let ln_fading = fading.ln();
         let max_obs_f = max_observers as f64;
         let sampling_prefactor = (max_obs_f * max_obs_f) / ((n_neighbors as f64) * time_scale);
 
@@ -180,7 +178,6 @@ impl SDOStream {
             distance,
             warm_up: resolved_warm_up,
             fading,
-            ln_fading,
             sampling_prefactor,
             rng: Rng::new(seed),
             dim: None,
@@ -300,7 +297,8 @@ impl SDOStream {
         } else if self.fading == 0.0 {
             0.0
         } else {
-            (delta * self.ln_fading).exp()
+            // Match Python's float_power before comparing observer activity.
+            self.fading.powf(delta)
         }
     }
 

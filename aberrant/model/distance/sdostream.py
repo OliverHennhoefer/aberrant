@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import math
 from typing import Any, Literal
 
 import numpy as np
@@ -134,7 +135,7 @@ class SDOStream(BaseModel):
         self._reset_state()
 
     def _init_constants(self) -> None:
-        self._fading = float(np.exp(-1.0 / self.time_scale))
+        self._fading = math.exp(-1.0 / self.time_scale)
         self._sampling_prefactor = (self.max_observers * self.max_observers) / (
             self.n_neighbors * self.time_scale
         )
@@ -358,7 +359,9 @@ class SDOStream(BaseModel):
         self._time_touched = np.zeros(self.max_observers, dtype=np.float64)
 
     def _decay_factor(self, delta: np.ndarray | float) -> np.ndarray | float:
-        return np.power(self._fading, delta)
+        # Use the same double-precision pow as Rust. Even one bit can
+        # decide which observer survives a normalized-activity tie.
+        return np.float_power(self._fading, delta)
 
     def _decayed_observations(self, current_time: float) -> np.ndarray:
         if self._observations is None or self._time_touched is None:
@@ -368,7 +371,8 @@ class SDOStream(BaseModel):
 
         idx = slice(0, self._n_observers)
         deltas = current_time - self._time_touched[idx]
-        return self._observations[idx] * self._decay_factor(deltas)
+        decayed: np.ndarray = self._observations[idx] * self._decay_factor(deltas)
+        return decayed
 
     def _pairwise_distances(
         self, vector: np.ndarray, observer_matrix: np.ndarray

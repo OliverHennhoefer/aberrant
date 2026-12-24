@@ -25,6 +25,17 @@ _DISTANCE_TOLERANCE = 1e-9
 _CLOSE_ABSOLUTE = 1e-300
 
 
+def _boundary_distance_sq(diff: np.ndarray) -> float:
+    """Use the same compensated sum as Rust near the acceptance boundary."""
+    total = correction = 0.0
+    for value in diff.tolist():
+        term = value * value - correction
+        updated = total + term
+        correction = (updated - total) - term
+        total = updated
+    return total
+
+
 class _CellMembers:
     """The points of one cell, oldest first, stored once as rows of a buffer.
 
@@ -465,10 +476,8 @@ class CellNeighborhoodDetector(BaseModel):
             return 0.0
         vector = event.features.values
         limit = self._distance_limit_sq
-        # Summing the squares of a batch may round differently from
-        # ``np.dot``, by far less than this relative margin. Distances that
-        # close to the limit, or not finite, are summed again with ``np.dot``
-        # so that every comparison matches the one point at a time.
+        # Only redo borderline reductions. BLAS and the fast batch sum can
+        # both round away small coordinates that change the neighbor count.
         margin = 4.0 * (vector.size + 2) * np.finfo(np.float64).eps
         close = margin * abs(limit) + _CLOSE_ABSOLUTE
         neighbors = 0
@@ -482,11 +491,10 @@ class CellNeighborhoodDetector(BaseModel):
                 points = points[size:]
                 distances = np.einsum("ij,ij->i", diffs, diffs)
                 inside = distances <= limit
-                unsure = ~(np.abs(distances - limit) > close)
+                unsure = np.abs(distances - limit) <= close
                 if unsure.any():
                     for row in np.flatnonzero(unsure).tolist():
-                        diff = diffs[row]
-                        inside[row] = float(np.dot(diff, diff)) <= limit
+                        inside[row] = _boundary_distance_sq(diffs[row]) <= limit
                 neighbors += int(np.count_nonzero(inside))
                 if neighbors >= self.k:
                     return 0.0

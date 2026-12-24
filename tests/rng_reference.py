@@ -59,7 +59,10 @@ class Reference:
         return low + self.bounded(high - low)
 
     def uniform(self, low: float, high: float) -> float:
-        return low + (high - low) * self.random()
+        u = self.random()
+        if math.isinf(high - low):
+            return low * (1.0 - u) + high * u
+        return low + (high - low) * u
 
     def standard_normal(self) -> float:
         u1 = self.random()

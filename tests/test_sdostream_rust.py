@@ -14,6 +14,21 @@ from aberrant.model.distance.sdostream import SDOStream
 aberrant_rs = pytest.importorskip("aberrant_rs")
 
 
+def test_replacement_at_an_activity_tie_survives_backend_change(monkeypatch):
+    model = SDOStream(max_observers=3, n_neighbors=1, time_scale=7, seed=6)
+    for x in (2, 2, 2, 1, 4, 1, 3):
+        model.learn_one({"x": x})
+    assert model.active_backend == "rust"
+    checkpoint = pickle.dumps(model)
+    monkeypatch.setattr(backend_mod, "rust_module", lambda: None)
+    restored = pickle.loads(checkpoint)
+    assert restored.active_backend == "python"
+    for detector in (model, restored):
+        detector.learn_one({"x": 1})
+    assert restored.score_one({"x": 2}) == model.score_one({"x": 2})
+    assert restored._export_state()["observers"] == model._export_state()["observers"]
+
+
 def _events(
     seed: int,
     n_events: int,

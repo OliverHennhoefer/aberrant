@@ -810,6 +810,9 @@ impl XStream {
         {
             return Ok(());
         }
+        // A later split can overflow after earlier cells have been overwritten.
+        // Only publish this cache again once every chain has succeeded.
+        state.has_last = false;
         let width = sketch_width as u64;
         let signed_width = sketch_width as i64;
         let width_f = sketch_width as f64;

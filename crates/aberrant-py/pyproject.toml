@@ -24,6 +24,8 @@ classifiers = [
 
 [tool.maturin]
 module-name = "aberrant_rs"
+# In the workspace sdist, maturin looks for stubs beside the root pyproject.
+include = [{ path = "aberrant_rs.pyi", format = "sdist" }]
 
 # Rebuild in `uv sync --extra rust` whenever the Rust sources change.
 [tool.uv]

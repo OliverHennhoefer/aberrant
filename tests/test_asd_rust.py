@@ -15,6 +15,16 @@ from tests import score_sequences
 aberrant_rs = pytest.importorskip("aberrant_rs")
 
 
+@pytest.mark.parametrize("backend_name", ["python", "rust"])
+def test_finite_extremes_produce_a_restorable_split(backend_name):
+    model = ASDIsolationForest(n_trees=1, max_samples=2, seed=42, backend=backend_name)
+    for x in (-1e308, 1e308):
+        model.learn_one({"x": x})
+    restored = pickle.loads(pickle.dumps(model))
+    assert restored.score_one({"x": 0.0}) == model.score_one({"x": 0.0})
+    assert restored.readiness == model.readiness
+
+
 def _events(
     seed: int, n_events: int, n_features: int, kind: str = "normal"
 ) -> list[dict[str, float]]:

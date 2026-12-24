@@ -16,6 +16,9 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
+  OMP_NUM_THREADS: "1"
+  OPENBLAS_NUM_THREADS: "1"
+  MKL_NUM_THREADS: "1"
   UV_VERSION: "0.12.18"
 
 jobs:
@@ -29,9 +32,8 @@ jobs:
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
-
-      - name: Install Python
-        run: uv python install 3.12
+          python-version: "3.12"
+          cache-suffix: minimal-3.12
 
       - name: Install base dependencies only
         run: uv sync --locked --no-dev
@@ -112,9 +114,8 @@ jobs:
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
-
-      - name: Install Python
-        run: uv python install 3.12
+          python-version: "3.12"
+          cache-suffix: dev-3.12
 
       - name: Install dependencies
         run: uv sync --locked
@@ -205,8 +206,6 @@ jobs:
         # main runs the whole matrix.
         exclude: ${{ github.event_name == 'pull_request' && fromJSON('[{"os":"windows-latest","python-version":"3.13"}]') || fromJSON('[]') }}
     runs-on: ${{ matrix.os }}
-    env:
-      UV_PYTHON: ${{ matrix.python-version }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -215,15 +214,14 @@ jobs:
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
-
-      - name: Install Python
-        run: uv python install ${{ matrix.python-version }}
+          python-version: "${{ matrix.python-version }}"
+          cache-suffix: dev-${{ matrix.python-version }}
 
       - name: Install dependencies
         run: uv sync --locked
 
       - name: Unit tests
-        run: uv run --locked python -m pytest tests --ignore=tests/integration -n auto -q
+        run: uv run --locked python -m pytest tests --ignore=tests/integration -n auto --dist=worksteal -q
 
   extras-smoke:
     runs-on: ubuntu-latest
@@ -235,16 +233,15 @@ jobs:
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
-
-      - name: Install Python
-        run: uv python install 3.12
+          python-version: "3.12"
+          cache-suffix: faiss-3.12
 
       - name: Install extras
         run: uv sync --locked --extra faiss
 
       - name: Extras import smoke
         run: |
-          uv run --locked python - <<'PY'
+          uv run --locked --extra faiss python - <<'PY'
           from aberrant.model.deep import Autoencoder, OnlineAutoencoderEnsemble
           from aberrant.model.distance import KNN
 
@@ -260,11 +257,14 @@ jobs:
         run: uv run --locked --with "pyod==3.6.9" python -m pytest tests/models/test_stat_ecdf.py -k pyod_aggregation_matches_pyod -q
 
       - name: FAISS model smoke tests
-        run: |
-          uv run --locked python -m pytest tests/models/test_distance_knn.py -q
-          uv run --locked python -m pytest tests/test_stream_longevity_forests_distance.py -k faiss -q
-          uv run --locked python -m pytest tests/test_public_imports_extras.py -q
-          uv run --locked python -m pytest tests/integration/test_detection_quality.py -k knn-faiss -q
+        run: >-
+          uv run --locked --extra faiss python -m pytest
+          tests/models/test_distance_knn.py
+          tests/test_stream_longevity_forests_distance.py
+          tests/test_public_imports_extras.py
+          tests/integration/test_detection_quality.py
+          -k "test_distance_knn or test_public_imports_extras or faiss"
+          -n auto --dist=worksteal -q
 
   integration-smoke:
     runs-on: ubuntu-latest
@@ -276,15 +276,14 @@ jobs:
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
-
-      - name: Install Python
-        run: uv python install 3.12
+          python-version: "3.12"
+          cache-suffix: dev-3.12
 
       - name: Install dependencies
         run: uv sync --locked
 
       - name: Integration smoke
-        run: uv run --locked python -m pytest tests/integration -n auto -q
+        run: uv run --locked python -m pytest tests/integration -n auto --dist=worksteal -q
 
   examples:
     runs-on: ubuntu-latest
@@ -296,34 +295,14 @@ jobs:
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
-
-      - name: Install Python
-        run: uv python install 3.12
+          python-version: "3.12"
+          cache-suffix: notebooks-3.12
 
       - name: Install dependencies
         run: uv sync --locked --group notebooks
 
-      - name: Run every example script
-        run: |
-          for script in examples/*.py; do
-            echo "::group::$script"
-            uv run --locked python "$script"
-            echo "::endgroup::"
-          done
-
-      - name: Execute every notebook
-        run: |
-          uv run --locked python -I - examples/notebooks/*.ipynb <<'PY'
-          import sys
-
-          import nbformat
-          from nbclient import NotebookClient
-
-          for path in sys.argv[1:]:
-              print(path, flush=True)
-              notebook = nbformat.read(path, as_version=4)
-              NotebookClient(notebook, timeout=600, kernel_name="python3").execute()
-          PY
+      - name: Run example scripts and notebooks
+        run: uv run --locked --group notebooks python -I .github/scripts/run_examples.py
 
   coverage:
     runs-on: ubuntu-latest
@@ -338,9 +317,8 @@ jobs:
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
-
-      - name: Install Python
-        run: uv python install 3.12
+          python-version: "3.14"
+          cache-suffix: faiss-3.14
 
       # FAISS is installed so the coverage report includes the FAISS backend
       # of KNN, which the extras job tests.
@@ -348,7 +326,7 @@ jobs:
         run: uv sync --locked --extra faiss
 
       - name: Coverage
-        run: uv run --locked python -m pytest tests --ignore=tests/integration -n auto --cov=aberrant --cov-report=xml --cov-report=term-missing:skip-covered -q
+        run: uv run --locked --extra faiss python -m pytest tests --ignore=tests/integration -n auto --dist=worksteal --cov=aberrant --cov-report=xml --cov-report=term-missing:skip-covered -q
 
       - name: Upload coverage artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -375,9 +353,8 @@ jobs:
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
-
-      - name: Install Python
-        run: uv python install 3.12
+          python-version: "3.12"
+          cache-suffix: build-3.12
 
       - name: Build sdist and wheel
         run: uv build

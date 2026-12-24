@@ -15,6 +15,21 @@ from tests import score_sequences
 aberrant_rs = pytest.importorskip("aberrant_rs")
 
 
+@pytest.mark.parametrize("dim", [8, 16])
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_small_coordinates_cross_the_radius_in_both_cache_paths(dim, backend):
+    model = CellNeighborhoodDetector(
+        k=1, radius=1.0, window_size=2, slide_size=1, backend=backend
+    )
+    names = [f"x{i}" for i in range(dim)]
+    model.learn_one(dict.fromkeys(names, 0.0))
+    # Keep a distant point in the query cell to exercise the cached path.
+    model.learn_one({**dict.fromkeys(names, 0.9), "x0": 1.99})
+    query = {**dict.fromkeys(names, 2.0**-27), "x0": (1.0 + 1e-9) ** 0.5}
+    for _ in range(2):
+        assert model.score_one(query) == 1.0
+
+
 def _events(
     seed: int, n_events: int, n_features: int, *, time_key: str | None = None
 ) -> list[dict[str, float]]:

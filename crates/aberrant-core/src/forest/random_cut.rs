@@ -56,7 +56,7 @@ impl fmt::Display for ForestError {
                 write!(f, "Expected {expected} features, got {got}")
             }
             Self::NotFinite => f.write_str("Feature values must be finite"),
-            Self::Overflow => f.write_str("Probabilities contain NaN or inf"),
+            Self::Overflow => f.write_str("The sum of the window spans overflows"),
             Self::InvalidState(message) => write!(f, "Invalid forest state: {message}"),
         }
     }
@@ -819,6 +819,46 @@ impl RandomCutForest {
         Ok(())
     }
 
+    fn prepare_shingle(&mut self, point: &[f64]) {
+        let lag = self.shingle_size - 1;
+        self.shingle.clear();
+        for values in self.history.iter().skip(self.history.len() - lag) {
+            self.shingle.extend_from_slice(values);
+        }
+        self.shingle.extend_from_slice(point);
+    }
+
+    // The total span of the root bounds every split in every tree. Check
+    // it before mutating history, evicting leaves or drawing any cuts.
+    fn check_span(&self) -> Result<(), ForestError> {
+        let tree = &self.trees[0];
+        let start = tree.start(tree.root);
+        let mut total = 0.0;
+        for (j, &value) in self.shingle.iter().enumerate() {
+            let lo = tree.boxes[start + j].min(value);
+            let hi = tree.boxes[start + tree.dim + j].max(value);
+            total += hi - lo;
+        }
+        if !total.is_finite() && self.window == self.sample_size {
+            // Eviction can make an otherwise overflowing window fit.
+            total = 0.0;
+            for (j, &value) in self.shingle.iter().enumerate() {
+                let (mut lo, mut hi) = (value, value);
+                for &leaf in tree.leaves.iter().skip(1) {
+                    let v = tree.low(leaf)[j];
+                    lo = lo.min(v);
+                    hi = hi.max(v);
+                }
+                total += hi - lo;
+            }
+        }
+        if total.is_finite() {
+            Ok(())
+        } else {
+            Err(ForestError::Overflow)
+        }
+    }
+
     /// Update the forest with one point.
     ///
     /// Once `shingle_size` points have arrived, every point completes a
@@ -827,12 +867,16 @@ impl RandomCutForest {
     /// # Errors
     ///
     /// When `point` is empty, holds a value that is not finite or has a
-    /// different length than the first learned point, which leaves the
-    /// forest unchanged; or with [`ForestError::Overflow`] when two shingles
-    /// are too far apart to split, which can leave the forest inconsistent,
-    /// as in Python.
+    /// different length than the first learned point, or when the sum of
+    /// window spans overflows. These errors leave the forest unchanged.
     pub fn learn(&mut self, point: &[f64]) -> Result<(), ForestError> {
         self.check(point)?;
+        if self.history.len() >= self.shingle_size - 1 {
+            self.prepare_shingle(point);
+            if self.window > 0 {
+                self.check_span()?;
+            }
+        }
         self.dim = Some(point.len());
         if self.history.len() == self.shingle_size {
             self.history.pop_front();
@@ -841,11 +885,6 @@ impl RandomCutForest {
         if self.history.len() < self.shingle_size {
             return Ok(());
         }
-        self.shingle.clear();
-        for values in &self.history {
-            self.shingle.extend_from_slice(values);
-        }
-
         if self.window >= self.sample_size {
             for tree in &mut self.trees {
                 tree.remove_oldest();
@@ -874,12 +913,7 @@ impl RandomCutForest {
         if !self.ready() || self.window == 0 {
             return Ok(0.0);
         }
-        let lag = self.shingle_size - 1;
-        self.shingle.clear();
-        for values in self.history.iter().skip(self.history.len() - lag) {
-            self.shingle.extend_from_slice(values);
-        }
-        self.shingle.extend_from_slice(point);
+        self.prepare_shingle(point);
         // A plain left-to-right sum, as in Python.
         let mut total = 0.0;
         for tree in &mut self.trees {

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import bisect
 import math
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import numpy as np
 
@@ -215,7 +215,11 @@ class LocalOutlierFactor(BaseModel):
             raise ValueError("Invalid LOF state: window exceeds window_size")
         self._n_points = rows
         self._oldest = 0
-        self._window = np.ascontiguousarray(raw.reshape(rows, d).T, dtype=np.float64)
+        # A single feature is already contiguous. Always detach the mutable
+        # eviction buffer from the read-only bytes backing the checkpoint.
+        self._window = np.array(
+            raw.reshape(rows, d).T, dtype=np.float64, order="C", copy=True
+        )
         self._near = [[] for _ in range(rows)]
         self._near_slots = [[] for _ in range(rows)]
         self._holders = [set() for _ in range(rows)]
@@ -513,12 +517,11 @@ def _sum_rows(values: np.ndarray) -> np.ndarray:
     short reduction per column.
     """
     n_rows = values.shape[0]
-    total: np.ndarray
     if n_rows < 8:
         total = values[0].copy()
         for row in values[1:]:
             total += row
-        return total
+        return cast(np.ndarray, total)
     if n_rows <= 128:
         partial = values[:8].copy()
         stop = n_rows - n_rows % 8
@@ -528,8 +531,7 @@ def _sum_rows(values: np.ndarray) -> np.ndarray:
         total += (partial[4] + partial[5]) + (partial[6] + partial[7])
         for row in values[stop:]:
             total += row
-        return total
+        return cast(np.ndarray, total)
     half = n_rows // 2
     half -= half % 8
-    total = _sum_rows(values[:half]) + _sum_rows(values[half:])
-    return total
+    return cast(np.ndarray, _sum_rows(values[:half]) + _sum_rows(values[half:]))
