@@ -46,6 +46,9 @@ Semantic Versioning.
   sums, so that another implementation can add in the same order. Seeded
   scores can move in the last bit; the trees are unchanged for points with
   fewer than eight values.
+- `RandomCutForest` rejects a window whose total span overflows before it
+  evicts points or changes the checkpoint. Uniform draws between finite
+  bounds now stay finite even when the width overflows.
 
 ### Development
 
