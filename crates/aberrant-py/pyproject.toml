@@ -1,0 +1,39 @@
+[build-system]
+requires = ["maturin>=1.16,<2"]
+build-backend = "maturin"
+
+# The optional Rust backend of `aberrant`, installed by `aberrant[rust]`.
+# `aberrant` stays pure Python and uses this module when it is installed in
+# the same version, which maturin takes from the workspace Cargo.toml.
+[project]
+name = "aberrant-rs"
+dynamic = ["version"]
+description = "Optional Rust backend of the aberrant anomaly detection library"
+requires-python = ">=3.12"
+license = "MIT"
+readme = "README.md"
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: Implementation :: CPython",
+]
+
+[project.urls]
+"Homepage" = "https://oliverhennhoefer.github.io/aberrant"
+"Source" = "https://github.com/OliverHennhoefer/aberrant"
+
+[tool.maturin]
+module-name = "aberrant_rs"
+
+# Rebuild in `uv sync --extra rust` whenever the Rust sources change.
+[tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" },
+    { file = "Cargo.toml" },
+    { file = "aberrant_rs.pyi" },
+    { file = "src/**/*.rs" },
+    { file = "../aberrant-core/Cargo.toml" },
+    { file = "../aberrant-core/src/**/*.rs" },
+    { file = "../../Cargo.toml" },
+    { file = "../../Cargo.lock" },
+]

@@ -9,6 +9,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from aberrant._utils.rng import Rng
 from aberrant._utils.validation import (
     MonotonicClock,
     PreparedTimestamp,
@@ -183,7 +184,7 @@ class StreamSpot(BaseModel):
         self._reset_state()
 
     def _reset_state(self) -> None:
-        self._rng = np.random.default_rng(self.seed)
+        self._rng = Rng(self.seed)
         max_uint64 = int(np.iinfo(np.uint64).max)
         index_salt = int(
             self._rng.integers(low=0, high=max_uint64, dtype=np.uint64)

@@ -67,11 +67,13 @@ pip install aberrant
 | `eval` | scikit-learn metrics for model evaluation |
 | `dl` | the PyTorch-backed `Autoencoder` |
 | `faiss` | the FAISS backend of `KNN` (`backend="faiss"`) |
+| `rust` | the optional Rust backend (`aberrant-rs`), accelerating supported detectors such as `RandomCutForest` with bit-identical scores |
 | `all` | `eval`, `dl` and `faiss` together |
 
 For example:
 
 ```bash
+pip install "aberrant[rust]"
 pip install "aberrant[eval,faiss]"
 ```
 
@@ -105,14 +107,14 @@ for t, (event, label) in enumerate(load(Dataset.SHUTTLE)):
     detector.learn_one(event)  # then learn the event
 
 print(f"Flagged {len(flagged):,} events, {sum(flagged):,} of them labelled anomalies")
-# Flagged 2,452 events, 2,328 of them labelled anomalies
+# Flagged 2,453 events, 2,304 of them labelled anomalies
 ```
 
 The labels only count the outcome; the detector never sees them. `"aci"` is
 adaptive conformal inference, one of 17 online
 [threshold methods](https://oliverhennhoefer.github.io/aberrant/user_guide/calibration/).
 At `alpha=0.05` it lets about 5% of scores through, fewer than the 7% of events
-that are anomalous, and 95% of what it flags is a labelled anomaly.
+that are anomalous, and 94% of what it flags is a labelled anomaly.
 
 ### Measure a detector
 
@@ -130,7 +132,7 @@ evaluator = PrequentialEvaluator(
 )
 result = evaluator.evaluate(load(Dataset.SHUTTLE))
 print(f"ROC AUC {result.roc_auc:.3f}, average precision {result.average_precision:.3f}")
-# ROC AUC 0.990, average precision 0.969
+# ROC AUC 0.991, average precision 0.965
 ```
 
 ### Other kinds of streams

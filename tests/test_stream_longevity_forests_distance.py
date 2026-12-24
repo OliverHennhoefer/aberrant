@@ -86,8 +86,13 @@ def test_mondrian_bounded_mode_replaces_history_and_population(pattern):
         assert math.isfinite(model.score_one(point))
         if i + 1 >= 2 * window and (i + 1) % window == 0:
             assert model.trees[0].n_samples == window
-            np.testing.assert_allclose(model.trees[0].root.min, np.min(recent, axis=0))
-            np.testing.assert_allclose(model.trees[0].root.max, np.max(recent, axis=0))
+            columns = model.trees[0].selected_indices
+            np.testing.assert_allclose(
+                model.trees[0].root.min, np.min(recent, axis=0)[columns]
+            )
+            np.testing.assert_allclose(
+                model.trees[0].root.max, np.max(recent, axis=0)[columns]
+            )
     assert model.n_samples == 1600
     assert model._compute_c_factor() == _average_path_length(model.trees[0].n_samples)
 
@@ -190,7 +195,12 @@ def test_online_forest_long_turnover_has_bounded_membership_and_tree(
 @pytest.mark.parametrize("pattern", ["duplicates", "unique"])
 def test_random_cut_forest_evicts_ids_and_preserves_score_preview(shingle, pattern):
     model = RandomCutForest(
-        n_trees=2, sample_size=16, shingle_size=shingle, warm_up=4, seed=2
+        n_trees=2,
+        sample_size=16,
+        shingle_size=shingle,
+        warm_up=4,
+        seed=2,
+        backend="python",
     )
     for i in range(1800):
         value = 2.0 if pattern == "duplicates" else float(i)

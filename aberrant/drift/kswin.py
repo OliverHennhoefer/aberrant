@@ -1,8 +1,8 @@
 """KSWIN (Kolmogorov-Smirnov WINdowing) drift detector."""
 
-import random
 from collections import deque
 
+from aberrant._utils.rng import Rng
 from aberrant._utils.validation import coerce_integer_count
 from aberrant.drift.base import BaseDriftDetector, _finite_observation
 
@@ -69,7 +69,7 @@ class KSWIN(BaseDriftDetector):
         self.stat_size = stat_size
         self.seed = seed
 
-        self._rng = random.Random(seed)
+        self._rng = Rng(seed)
         self._reset_state()
 
     def _reset_state(self) -> None:
@@ -128,9 +128,13 @@ class KSWIN(BaseDriftDetector):
         recent = window_values[-self.stat_size :]
 
         # Historical samples (random sample from earlier window)
-        historical_indices = range(len(window_values) - self.stat_size)
-        sample_indices = self._rng.sample(
-            historical_indices, min(self.stat_size, len(historical_indices))
+        n_historical = len(window_values) - self.stat_size
+        sample_indices = (
+            self._rng.choice(
+                n_historical, size=min(self.stat_size, n_historical), replace=False
+            ).tolist()
+            if n_historical > 0
+            else []
         )
         historical = [window_values[i] for i in sample_indices]
 

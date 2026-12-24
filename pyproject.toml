@@ -59,6 +59,8 @@ dependencies = [
 eval = ["scikit-learn>=1.9.1"]
 dl = ["torch>=2.6.0"]
 faiss = ["faiss-cpu>=1.10.0"]
+# The optional Rust backend, always in aberrant's own version.
+rust = ["aberrant-rs==2.0.0"]
 all = ["aberrant[eval,dl,faiss]"]
 
 [dependency-groups]
@@ -115,7 +117,15 @@ replacement = ""
 ignore-case = false
 
 [tool.hatch.build.targets.sdist]
-exclude = [".github", ".pre-commit-config.yaml", "codecov.yml"]
+exclude = [
+    ".github",
+    ".pre-commit-config.yaml",
+    "codecov.yml",
+    # The Rust crates ship in the separate aberrant-rs distribution.
+    "Cargo.toml",
+    "Cargo.lock",
+    "crates",
+]
 
 [tool.pytest.ini_options]
 addopts = ["--strict-markers", "--strict-config", "-m", "not benchmark"]
@@ -146,6 +156,9 @@ constraint-dependencies = [
     "setuptools>=84.1.0",
     "virtualenv>=21.14.10",
 ]
+
+[tool.uv.sources]
+aberrant-rs = { path = "crates/aberrant-py" }
 
 # Ruff configuration
 [tool.ruff]

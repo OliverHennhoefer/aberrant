@@ -36,6 +36,9 @@ eval = [
 faiss = [
     { name = "faiss-cpu" },
 ]
+rust = [
+    { name = "aberrant-rs" },
+]
 
 [package.dev-dependencies]
 benchmark = [
@@ -70,6 +73,7 @@ security = [
 
 [package.metadata]
 requires-dist = [
+    { name = "aberrant-rs", marker = "extra == 'rust'", directory = "crates/aberrant-py" },
     { name = "faiss-cpu", marker = "extra == 'all'", specifier = ">=1.10.0" },
     { name = "faiss-cpu", marker = "extra == 'faiss'", specifier = ">=1.10.0" },
     { name = "numpy", specifier = ">=2.2.3" },
@@ -78,7 +82,7 @@ requires-dist = [
     { name = "torch", marker = "extra == 'all'", specifier = ">=2.6.0" },
     { name = "torch", marker = "extra == 'dl'", specifier = ">=2.6.0" },
 ]
-provides-extras = ["all", "dl", "eval", "faiss"]
+provides-extras = ["all", "dl", "eval", "faiss", "rust"]
 
 [package.metadata.requires-dev]
 benchmark = [{ name = "river", specifier = ">=0.22.0,<1.0.0" }]
@@ -106,6 +110,10 @@ notebooks = [
     { name = "nbformat", specifier = ">=5.10.0,<6.0.0" },
 ]
 security = [{ name = "pip-audit", specifier = "==2.10.1" }]
+
+[[package]]
+name = "aberrant-rs"
+source = { directory = "crates/aberrant-py" }
 
 [[package]]
 name = "appnope"

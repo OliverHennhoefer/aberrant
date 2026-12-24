@@ -30,27 +30,33 @@ benchmark datasets.
 | `eval` | The evaluation examples and scikit-learn metrics | `scikit-learn` |
 | `dl` | The user-supplied PyTorch `Autoencoder` | `torch` |
 | `faiss` | the FAISS backend of `KNN` | `faiss-cpu` |
-| `all` | Every optional capability above | all of the above |
+| `rust` | Optional Rust acceleration for supported detectors (`RandomCutForest`) | `aberrant-rs` |
+| `all` | `eval`, `dl` and `faiss` together | `scikit-learn`, `torch`, `faiss-cpu` |
 
 Extras can be combined in one installation:
 
 === "pip"
 
     ```bash
+    python -m pip install "aberrant[rust]"
     python -m pip install "aberrant[eval,faiss]"
     ```
 
 === "uv"
 
     ```bash
+    uv pip install "aberrant[rust]"
     uv pip install "aberrant[eval,faiss]"
     ```
 
 !!! important "Optional imports are explicit"
 
     `Autoencoder` and the neural-network `Architecture` base require the `dl`
-    extra. `KNN(backend="faiss")` requires the `faiss` extra. Core package imports do
-    not import either optional dependency.
+    extra. `KNN(backend="faiss")` requires the `faiss` extra. Models with a
+    Rust port (currently `RandomCutForest`) default to `backend="auto"`, using
+    `aberrant-rs` when installed and falling back to Python otherwise;
+    `backend="rust"` requires the `rust` extra. Core package imports do not
+    import any optional dependency.
 
 ## Verify the installation
 

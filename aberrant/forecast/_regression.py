@@ -8,6 +8,7 @@ from typing import Any
 
 import numpy as np
 
+from aberrant._utils.rng import Rng
 from aberrant._utils.validation import (
     FeatureSchema,
     coerce_event_number,
@@ -20,11 +21,11 @@ from aberrant.forecast._arithmetic import blend
 from aberrant.forecast.base import BaseRegressor, check_spread_parameters
 
 
-def seeded_rng(seed: object) -> np.random.Generator:
+def seeded_rng(seed: object) -> Rng:
     """A generator from ``None`` or a non-negative integer seed."""
     if seed is None:
-        return np.random.default_rng()
-    return np.random.default_rng(coerce_integer_count(seed, label="seed", minimum=0))
+        return Rng()
+    return Rng(coerce_integer_count(seed, label="seed", minimum=0))
 
 
 class ScaledRegressor(BaseRegressor, abc.ABC):

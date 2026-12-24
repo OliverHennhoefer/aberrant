@@ -7,6 +7,7 @@ import math
 
 import numpy as np
 
+from aberrant._utils.rng import Rng
 from aberrant._utils.validation import EdgeEventBoundary, coerce_integer_count
 from aberrant.base.model import BaseModel
 from aberrant.base.readiness import Readiness
@@ -19,7 +20,7 @@ class _CountMinSketch:
         self,
         rows: int,
         cols: int,
-        rng: np.random.Generator | None = None,
+        rng: Rng | None = None,
         row_keys: tuple[bytes, ...] | None = None,
     ) -> None:
         self.rows = rows
@@ -168,7 +169,7 @@ class MIDAS(BaseModel):
             destination_key=self.destination_key,
             time_key=self.time_key,
         )
-        self._rng = np.random.default_rng(self.seed)
+        self._rng = Rng(self.seed)
         self._edge_current, self._edge_total = self._new_sketch_pair()
 
         self._source_current: _CountMinSketch | None = None

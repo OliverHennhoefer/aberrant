@@ -10,6 +10,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from aberrant._utils.rng import Rng
+
 
 @dataclass(slots=True)
 class _Bounds:
@@ -146,7 +148,7 @@ class OnlineIsolationTree:
         branching_factor: int,
         data_size: int,
         metric: str = "axisparallel",
-        rng: np.random.Generator | None = None,
+        rng: Rng | None = None,
     ) -> None:
         self.max_leaf_samples = max_leaf_samples
         self.tree_type = tree_type
@@ -154,7 +156,7 @@ class OnlineIsolationTree:
         self.branching_factor = branching_factor
         self.data_size = data_size
         self.metric = metric
-        self.rng = np.random.default_rng() if rng is None else rng
+        self.rng = Rng() if rng is None else rng
         # ``depth_limit`` is the random path length of this population: the
         # expected subsampled population at first, then ``data_size``. Updates
         # only record the population. The limit is computed when a leaf may

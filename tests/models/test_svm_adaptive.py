@@ -196,9 +196,7 @@ class TestIncrementalOneClassSVMAdaptiveKernelExactness(unittest.TestCase):
                     model._estimate_optimal_gamma(std),
                     _pairwise_gamma_estimate(reference, std),
                 )
-                self.assertEqual(
-                    model.rng.bit_generator.state, reference.rng.bit_generator.state
-                )
+                self.assertEqual(model.rng.state, reference.rng.state)
 
 
 if __name__ == "__main__":

@@ -11,6 +11,7 @@ import warnings
 
 import numpy as np
 
+from aberrant._utils.rng import Rng
 from aberrant.model.forest.rand_hist import (
     RHF,
     _fold_moments,
@@ -220,8 +221,8 @@ class TestStreamRandomHistogramForestEdgeCases(unittest.TestCase):
 
     def test_node_random_values_are_independent_of_visit_order(self):
         nodes = [0, 7, 2**32, 2**40 + 7]
-        tree1 = _RandomHistogramTree(64, 2, np.random.SeedSequence(42))
-        tree2 = _RandomHistogramTree(64, 2, np.random.SeedSequence(42))
+        tree1 = _RandomHistogramTree(64, 2, Rng(42))
+        tree2 = _RandomHistogramTree(64, 2, Rng(42))
 
         values1 = {node: tree1._random_values(node) for node in nodes}
         values2 = {node: tree2._random_values(node) for node in reversed(nodes)}

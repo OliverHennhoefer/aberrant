@@ -7,6 +7,7 @@ from typing import Any, Literal, NamedTuple
 
 import numpy as np
 
+from aberrant._utils.rng import Rng
 from aberrant._utils.validation import coerce_finite_number, coerce_integer_count
 from aberrant.drift import ADWIN
 from aberrant.forecast._regression import ScaledRegressor, seeded_rng
@@ -125,7 +126,7 @@ def _new_leaf(
     seen: tuple[np.ndarray, np.ndarray],
     moments: tuple[float, ...],
     model: tuple[np.ndarray, float, float],
-    rng: np.random.Generator | None,
+    rng: Rng | None,
 ) -> _Leaf:
     """A leaf of ``region``, binning the covariates its parent ``seen`` there."""
     lower, upper = region
@@ -163,7 +164,7 @@ def _new_leaf(
     )
 
 
-def _root(growth: _Growth, features: int, rng: np.random.Generator | None) -> _Leaf:
+def _root(growth: _Growth, features: int, rng: Rng | None) -> _Leaf:
     size = features + 1 if growth.leaf_prediction != "mean" else 0
     return _new_leaf(
         growth,
@@ -284,7 +285,7 @@ def _remaining(stats: np.ndarray) -> np.ndarray:
 
 
 def _split(
-    leaf: _Leaf, growth: _Growth, rng: np.random.Generator | None
+    leaf: _Leaf, growth: _Growth, rng: Rng | None
 ) -> tuple[_Split, _Leaf, _Leaf] | None:
     """The split a Hoeffding bound supports, as the node and its two leaves."""
     totals = leaf.stats.sum(axis=2)
@@ -358,7 +359,7 @@ def _tree_learned(
     *,
     weight: float,
     growth: _Growth,
-    rng: np.random.Generator | None,
+    rng: Rng | None,
 ) -> tuple[_Node, ...]:
     """The tree after learning one weighted event, as new nodes."""
     index = _route(nodes, z)
@@ -626,7 +627,7 @@ class AdaptiveRandomForestRegressor(ScaledRegressor):
         )
 
     def _reset_model(self) -> None:
-        self._rng: np.random.Generator | None = None
+        self._rng: Rng | None = None
         self._trees: tuple[tuple[_Node, ...], ...] = ()
         self._backgrounds: tuple[tuple[_Node, ...] | None, ...] = ()
         self._warnings: list[ADWIN] = []
@@ -652,7 +653,7 @@ class AdaptiveRandomForestRegressor(ScaledRegressor):
         assert self._rng is not None
         growth = self._growth(z.size)
         mode = self.leaf_prediction
-        state = self._rng.bit_generator.state
+        state = self._rng.state
         try:
             counts = self._rng.poisson(self.lambda_value, size=self.n_models)
             trees: list[tuple[_Node, ...]] = []
@@ -683,7 +684,7 @@ class AdaptiveRandomForestRegressor(ScaledRegressor):
                 trees.append(tree)
                 backgrounds.append(background)
         except BaseException:
-            self._rng.bit_generator.state = state
+            self._rng.state = state
             raise
         drifted = self._drifted
         for index, error in enumerate(errors):

@@ -1,7 +1,6 @@
 """Random model for baseline anomaly detection."""
 
-import numpy as np
-
+from aberrant._utils.rng import Rng
 from aberrant.base.model import BaseModel
 
 
@@ -31,7 +30,7 @@ class RandomModel(BaseModel):
         """Initialize the random model with a specified seed."""
         super().__init__()
         self.seed = seed
-        self.rng = np.random.default_rng(seed)
+        self.rng = Rng(seed)
 
     def learn_one(self, x: dict[str, float]) -> None:
         """

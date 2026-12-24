@@ -5,6 +5,11 @@ parameters, the seeded stream that was fed to it and the scores it produced
 when scoring and then learning every event. The files were recorded with
 aberrant 1.4.0, before the detectors were optimised for speed, so tests can
 check that faster implementations still produce the same score sequences.
+The files of randomized detectors were recorded again when aberrant moved
+from NumPy's samplers to its own random stream (``aberrant/_utils/rng.py``),
+after the optimised implementations had matched the 1.4.0 recordings; each
+file's ``recorded_with`` names the release. The streams fed to the models
+still come from NumPy, as test inputs only.
 
 To re-record a file with the importable aberrant, run for example::
 

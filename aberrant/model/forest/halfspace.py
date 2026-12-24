@@ -5,6 +5,7 @@ from typing import Any
 
 import numpy as np
 
+from aberrant._utils.rng import Rng
 from aberrant._utils.validation import FeatureSchema, coerce_integer_count
 from aberrant.base.model import BaseModel
 from aberrant.base.readiness import Readiness
@@ -126,7 +127,7 @@ class HalfSpaceTrees(BaseModel):
         self.window_size = window_size
         self.seed = seed
 
-        self.rng = np.random.default_rng(seed)
+        self.rng = Rng(seed)
         self._reset_state()
 
     def _reset_state(self) -> None:

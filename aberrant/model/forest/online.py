@@ -8,6 +8,7 @@ from typing import Literal
 
 import numpy as np
 
+from aberrant._utils.rng import Rng
 from aberrant._utils.validation import (
     FeatureSchema,
     PreparedFeatures,
@@ -102,7 +103,7 @@ class OnlineIsolationForest(BaseModel):
         self.metric = metric
         self.seed = seed
 
-        child_seeds = np.random.SeedSequence(seed).spawn(n_trees)
+        root = Rng(seed)
         self.trees = [
             OnlineIsolationTree(
                 max_leaf_samples=max_leaf_samples,
@@ -111,9 +112,9 @@ class OnlineIsolationForest(BaseModel):
                 branching_factor=branching_factor,
                 data_size=0,
                 metric=metric,
-                rng=np.random.default_rng(child_seed),
+                rng=root.child(index),
             )
-            for child_seed in child_seeds
+            for index in range(n_trees)
         ]
         self.data_window: deque[np.ndarray] = deque()
         self.data_size = 0

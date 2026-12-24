@@ -8,6 +8,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from aberrant._utils.rng import Rng
 from aberrant._utils.validation import FeatureSchema, coerce_integer_count
 from aberrant.base.model import BaseModel
 from aberrant.base.readiness import Readiness
@@ -249,11 +250,11 @@ class _RandomHistogramTree:
         self,
         max_depth: int,
         n_features: int,
-        seed_sequence: np.random.SeedSequence,
+        rng: Rng,
     ) -> None:
         self.max_depth = max_depth
         self.n_features = n_features
-        self.seed_sequence = seed_sequence
+        self.rng = rng
         self._node_random: dict[int, tuple[float, float]] = {}
         self.root: _RHFNode | None = None
 
@@ -284,16 +285,11 @@ class _RandomHistogramTree:
             words: list[int] = []
             remaining = node_id
             while remaining:
-                words.append(remaining & 0xFFFFFFFF)
-                remaining >>= 32
+                words.append(remaining & 0xFFFFFFFFFFFFFFFF)
+                remaining >>= 64
             if not words:
                 words.append(0)
-            node_seed = np.random.SeedSequence(
-                entropy=self.seed_sequence.entropy,
-                spawn_key=(*self.seed_sequence.spawn_key, len(words), *words),
-                pool_size=self.seed_sequence.pool_size,
-            )
-            values = np.random.default_rng(node_seed).uniform(
+            values = self.rng.child(len(words), *words).uniform(
                 _OPEN_UNIT_LOW,
                 1.0,
                 size=2,
@@ -446,7 +442,7 @@ class RHF(BaseModel):
         self.seed = seed
         self._schema = FeatureSchema()
 
-        self._tree_seed_sequences = np.random.SeedSequence(seed).spawn(n_trees)
+        self._root_rng = Rng(seed)
         self._initial_window: list[np.ndarray] = []
         self._current_window: list[np.ndarray] = []
         self._trees: list[_RandomHistogramTree] = []
@@ -471,7 +467,7 @@ class RHF(BaseModel):
             tree = _RandomHistogramTree(
                 self.max_depth,
                 len(names),
-                self._tree_seed_sequences[tree_index],
+                self._root_rng.child(tree_index),
             )
             tree.build(points, root_stats=root_stats)
             self._trees.append(tree)

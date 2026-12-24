@@ -6,6 +6,7 @@ from copy import copy
 
 import numpy as np
 
+from aberrant._utils.rng import Rng
 from aberrant._utils.validation import coerce_feature_values, coerce_integer_count
 from aberrant.base.readiness import Readiness
 from aberrant.base.transformer import BaseTransformer
@@ -67,7 +68,7 @@ class RandomProjection(BaseTransformer):
         return self._schema.feature_names
 
     def _create_random_matrix(self, n_dimensions: int) -> np.ndarray:
-        rng = np.random.default_rng(self.seed)
+        rng = Rng(self.seed)
         return np.asarray(
             np.sqrt(3.0 / self.n_components)
             * rng.choice(
