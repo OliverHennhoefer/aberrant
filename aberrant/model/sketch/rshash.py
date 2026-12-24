@@ -526,7 +526,12 @@ class RSHash(BaseModel):
             raise RuntimeError("Hash state is not initialized")
 
         sub_values = normalized[self._subspace_indices]
-        quantized = np.floor((sub_values + self._subspace_shifts) / self.bin_width)
+        with np.errstate(over="ignore"):
+            quantized = np.floor((sub_values + self._subspace_shifts) / self.bin_width)
+        # Make the historical int64 overflow sentinel explicit on every
+        # platform. The upper endpoint itself cannot be cast to int64.
+        valid = (quantized >= -(2.0**63)) & (quantized < 2.0**63)
+        quantized[~valid] = -(2.0**63)
         residues = np.remainder(quantized.astype(np.int64), _HASH_MODULUS)
         # Every coefficient and residue lies below the modulus 2**31 - 1, so
         # each product, and the sum of the reduced products, fits in int64.

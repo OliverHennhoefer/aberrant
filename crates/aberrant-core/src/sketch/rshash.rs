@@ -393,8 +393,15 @@ impl RSHash {
             let idx_row = &self.subspace_indices[member * sub_size..(member + 1) * sub_size];
             let shift_row = &self.subspace_shifts[member * sub_size..(member + 1) * sub_size];
             for j in 0..sub_size {
-                let quant =
-                    ((normalized[idx_row[j] as usize] + shift_row[j]) / bin_width).floor() as i64;
+                let value = ((normalized[idx_row[j] as usize] + shift_row[j]) / bin_width).floor();
+                // Python uses i64::MIN for every out-of-range coordinate.
+                // A direct Rust cast would saturate positive values to MAX.
+                let bound = -(i64::MIN as f64);
+                let quant = if (-bound..bound).contains(&value) {
+                    value as i64
+                } else {
+                    i64::MIN
+                };
                 residues[j] = quant.rem_euclid(HASH_MODULUS);
             }
             for table in 0..n_hashes {

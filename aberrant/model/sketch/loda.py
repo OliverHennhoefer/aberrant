@@ -367,7 +367,11 @@ class LODA(BaseModel):
     def _project(self, vector: np.ndarray) -> np.ndarray:
         if self._projection_matrix is None:
             raise RuntimeError("Projection matrix is not initialized")
-        return cast(np.ndarray, self._projection_matrix @ vector)
+        # Rust visits nonzero weights in feature order. A BLAS dot can
+        # reassociate the sum and move a point across an exact bin edge.
+        products = self._projection_matrix * vector
+        np.add.accumulate(products, axis=1, out=products)
+        return cast(np.ndarray, products[:, -1].copy())
 
     def _flat_bins(self, projected: np.ndarray, inner_edges: np.ndarray) -> np.ndarray:
         """Return each projection's bin as an index into the flattened histograms.

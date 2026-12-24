@@ -15,6 +15,24 @@ from tests import score_sequences
 aberrant_rs = pytest.importorskip("aberrant_rs")
 
 
+@pytest.mark.parametrize("x", [1e20, -1e20, 2.0**63, -(2.0**63)])
+def test_out_of_range_coordinates_share_the_same_hash_bucket(x):
+    params = {
+        "n_members": 1,
+        "n_hashes": 1,
+        "sketch_width": 8,
+        "warm_up": 1,
+        "decay": 0,
+        "seed": 4,
+    }
+    python = RSHash(**params, backend="python")
+    rust = RSHash(**params, backend="rust")
+    with np.errstate(invalid="raise"):
+        for model in (python, rust):
+            model.learn_one({"x": x})
+        assert rust.score_one({"x": x}) == python.score_one({"x": x}) == 0.0
+
+
 def _events(
     seed: int,
     n_events: int,

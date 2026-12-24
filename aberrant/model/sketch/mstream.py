@@ -600,7 +600,13 @@ class MStream(BaseModel):
         *,
         update: bool,
     ) -> np.ndarray:
-        transformed = np.sign(numeric) * np.log10(1.0 + np.abs(numeric))
+        # Use the same scalar log10 as Rust. A vector log can round to
+        # the opposite side of an integer before the histogram floor.
+        transformed = np.fromiter(
+            (math.copysign(math.log10(1.0 + abs(x)), x) for x in numeric.tolist()),
+            dtype=np.float64,
+            count=numeric.size,
+        )
         minimum = np.minimum(state.minimum, transformed)
         maximum = np.maximum(state.maximum, transformed)
         ranges = maximum - minimum

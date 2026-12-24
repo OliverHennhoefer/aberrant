@@ -16,6 +16,24 @@ from tests import score_sequences
 aberrant_rs = pytest.importorskip("aberrant_rs")
 
 
+def test_numeric_bin_boundary_survives_backend_change(monkeypatch):
+    model = MStream(seed=1)
+    # log10(11) / log10(1331) is exactly one third before rounding.
+    for x in (0, 1330, 10):
+        model.learn_one({"x": x})
+    assert model.active_backend == "rust"
+    checkpoint = pickle.dumps(model)
+    monkeypatch.setattr(backend_mod, "rust_module", lambda: None)
+    restored = pickle.loads(checkpoint)
+    assert restored.active_backend == "python"
+    for _ in range(2):
+        assert restored.score_one({"x": 10}) == pytest.approx(
+            model.score_one({"x": 10}), rel=1e-14
+        )
+        restored.learn_one({"x": 10})
+        model.learn_one({"x": 10})
+
+
 def _events(
     seed: int,
     n_events: int,

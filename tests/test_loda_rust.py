@@ -15,6 +15,24 @@ from tests import score_sequences
 aberrant_rs = pytest.importorskip("aberrant_rs")
 
 
+def test_projection_on_histogram_edge_survives_backend_change(monkeypatch):
+    model = LODA(n_projections=4, n_bins=2, sparsity=1.0, warm_up=2, seed=1)
+    for x in (0, 2, 1):
+        model.learn_one(dict.fromkeys("abcde", x))
+    assert model.active_backend == "rust"
+    checkpoint = pickle.dumps(model)
+    monkeypatch.setattr(backend_mod, "rust_module", lambda: None)
+    restored = pickle.loads(checkpoint)
+    assert restored.active_backend == "python"
+    query = dict.fromkeys("abcde", 1)
+    for _ in range(2):
+        assert restored.score_one(query) == pytest.approx(
+            model.score_one(query), rel=1e-14
+        )
+        restored.learn_one(query)
+        model.learn_one(query)
+
+
 def _events(
     seed: int,
     n_events: int,
