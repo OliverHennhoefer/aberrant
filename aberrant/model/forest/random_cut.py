@@ -823,11 +823,13 @@ class RandomCutForest(BaseModel):
             self._rust.learn_values(prepared.values.tolist())
             self._schema.commit(prepared)
             return
-        planned, self._planned = self._planned, None
         vector = prepared.values.copy()
+        shingle = self._score_shingle(vector)
+        if shingle is not None and self._id_window:
+            self._check_span(shingle)
+        planned, self._planned = self._planned, None
         self._history.append(vector)
 
-        shingle = self._current_shingle()
         if shingle is None:
             self._schema.commit(prepared)
             return
@@ -922,13 +924,23 @@ class RandomCutForest(BaseModel):
                 descents[index] = descent
         return descents
 
-    def _current_shingle(self) -> np.ndarray | None:
-        """Return current learn shingle from history."""
-        if len(self._history) < self.shingle_size:
-            return None
-        if self.shingle_size == 1:
-            return np.asarray(self._history[-1].copy(), dtype=np.float64)
-        return np.asarray(np.concatenate(list(self._history)), dtype=np.float64)
+    def _check_span(self, shingle: np.ndarray) -> None:
+        """Bound every possible split before touching history, trees or RNGs."""
+        tree = self._trees[0]  # All trees hold the same window.
+        assert tree.root is not None
+        box = np.minimum(tree.root.box, _point_box(shingle))
+        with np.errstate(over="ignore"):
+            if np.isfinite(np.add.accumulate(-box[1] - box[0])[-1]):
+                return
+            # Only an overflowing bound needs a second look. Evicting the
+            # oldest point may make the actual new window representable.
+            if len(self._id_window) == self.sample_size:
+                box = _point_box(shingle)
+                for point_id in list(self._id_window)[1:]:
+                    np.minimum(box, tree._id_to_leaf[point_id].box, out=box)
+                if np.isfinite(np.add.accumulate(-box[1] - box[0])[-1]):
+                    return
+        raise ValueError("The sum of the window spans overflows")
 
     def _score_shingle(self, vector: np.ndarray) -> np.ndarray | None:
         """Build score shingle without mutating state."""

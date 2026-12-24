@@ -379,15 +379,19 @@ def _bottom_rates(
     x = np.repeat(points, sizes, axis=0)
     lower = _stack([node.min for node in nodes], x.shape)
     upper = _stack([node.max for node in nodes], x.shape)
-    np.subtract(lower, x, out=lower)
+    # An infinite extension rate gives a zero waiting time. The split
+    # threshold itself is interpolated from the finite endpoints.
+    with np.errstate(over="ignore"):
+        np.subtract(lower, x, out=lower)
+        np.subtract(x, upper, out=upper)
     np.maximum(lower, 0.0, out=lower)
-    np.subtract(x, upper, out=upper)
     np.maximum(upper, 0.0, out=upper)
     below: list[bool] = (lower.max(axis=1) > 0.0).tolist()
     above: list[bool] = (upper.max(axis=1) > 0.0).tolist()
     weights = np.add(lower, upper, out=lower)
     # Sum left to right rather than pairwise so ports match bit for bit.
-    sums = np.add.accumulate(weights, axis=1)[:, -1]
+    with np.errstate(over="ignore"):
+        sums = np.add.accumulate(weights, axis=1)[:, -1]
     outside = np.concatenate(([0], np.cumsum(sums > 0.0))).tolist()
     sum_list = sums.tolist()
 

@@ -25,6 +25,25 @@ from tests import score_sequences
 aberrant_rs = pytest.importorskip("aberrant_rs")
 
 
+@pytest.mark.parametrize("backend_name", ["python", "rust"])
+def test_overflow_does_not_change_checkpoint_or_evict_points(backend_name):
+    model = RandomCutForest(
+        n_trees=3, sample_size=2, warm_up=1, seed=1, backend=backend_name
+    )
+    for _ in range(2):
+        model.learn_one({"x": -1e308})
+        before = model._export_state()
+        with pytest.raises(ValueError, match="overflow"):
+            model.learn_one({"x": 1e308})
+        assert model._export_state() == before
+        model = pickle.loads(pickle.dumps(model))
+
+    # Now the point that would cause overflow is the one being evicted.
+    model.learn_one({"x": 0.0})
+    model.learn_one({"x": 1e308})
+    assert pickle.loads(pickle.dumps(model)).readiness == model.readiness
+
+
 def _both(params: dict, events: list[dict[str, float]]) -> tuple[list, list]:
     """Score then learn ``events`` with both models; return both score lists."""
     python = RandomCutForest(**params, backend="python")

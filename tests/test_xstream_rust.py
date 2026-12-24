@@ -153,6 +153,28 @@ def test_evolving_features_and_lru_cache_match_python():
     np.testing.assert_allclose(rs_scores, py_scores, rtol=1e-14, atol=0)
 
 
+def test_late_overflow_does_not_corrupt_the_previous_score():
+    model = XStream(
+        k=1,
+        n_chains=2,
+        depth=6,
+        sketch_width=37,
+        n_hashes=2,
+        window_size=4,
+        warm_up=2,
+        density=1.0,
+        seed=1,
+        backend="rust",
+    )
+    for x in (0.0, 1.0, 0.2, 0.8):
+        model.learn_one({"x": x})
+    before = model.score_one({"x": 0.0})
+    for operation in (model.score_one, model.learn_one):
+        with pytest.raises(OverflowError):
+            operation({"x": 2e307})
+        assert model.score_one({"x": 0.0}) == before
+
+
 def test_overflowing_bins_raise_without_counting_in_rust():
     model = XStream(
         k=2,

@@ -38,9 +38,8 @@ jobs:
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
-
-      - name: Install Python
-        run: uv python install 3.12
+          python-version: "3.12"
+          cache-suffix: security-3.12
 
       - name: Install locked dependencies
         run: uv sync --locked --group security
