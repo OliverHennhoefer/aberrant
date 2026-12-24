@@ -6,6 +6,7 @@ from typing import Any
 
 import numpy as np
 
+from aberrant._utils.rng import Rng
 from aberrant.model.forest.asd import ASDIsolationForest, _ASDBranch, _ASDLeaf, _ASDNode
 from tests import score_sequences
 from tests.utils import DataGenerator
@@ -430,7 +431,7 @@ class TestASDIsolationForest(unittest.TestCase):
             forest.score_one({"x": 3.0})
 
 
-def _reference_tree(rng: np.random.Generator, data: np.ndarray) -> Any:
+def _reference_tree(rng: Rng, data: np.ndarray) -> Any:
     """Build a tree's shape with the recursive builder of aberrant 1.4.0."""
     max_height = math.ceil(math.log2(max(data.shape[0], 2)))
 
@@ -499,21 +500,19 @@ class TestASDIsolationForestExactness(unittest.TestCase):
         for name, data in datasets.items():
             with self.subTest(data=name):
                 forest = ASDIsolationForest(seed=2)
-                reference_rng = np.random.default_rng(2)
+                reference_rng = Rng(2)
 
                 tree = forest._build_tree(data)
 
                 self.assertEqual(_shape(tree), _reference_tree(reference_rng, data))
-                self.assertEqual(
-                    forest.rng.bit_generator.state, reference_rng.bit_generator.state
-                )
+                self.assertEqual(forest.rng.state, reference_rng.state)
 
     def test_points_equal_to_a_split_go_right(self):
         class SplitAtMinimum:
             """A generator whose uniform draws return their lower bound."""
 
             def __init__(self, seed: int) -> None:
-                self.generator = np.random.default_rng(seed)
+                self.generator = Rng(seed)
 
             def integers(self, low: int, high: int) -> int:
                 return int(self.generator.integers(low, high))
@@ -560,8 +559,8 @@ class TestASDIsolationForestExactness(unittest.TestCase):
             if options.size == 0:
                 continue
             seed = int(source.integers(0, 2**63))
-            choosing = np.random.default_rng(seed)
-            indexing = np.random.default_rng(seed)
+            choosing = Rng(seed)
+            indexing = Rng(seed)
             for _ in range(1 + trial % 5):
                 self.assertEqual(
                     int(choosing.choice(options)),
@@ -570,7 +569,7 @@ class TestASDIsolationForestExactness(unittest.TestCase):
                 self.assertEqual(
                     choosing.uniform(-1.0, 1.0), indexing.uniform(-1.0, 1.0)
                 )
-            self.assertEqual(choosing.bit_generator.state, indexing.bit_generator.state)
+            self.assertEqual(choosing.state, indexing.state)
 
 
 if __name__ == "__main__":

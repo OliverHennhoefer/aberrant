@@ -235,14 +235,14 @@ class TestMStream(unittest.TestCase):
         self,
     ) -> None:
         model = self.create_model()
-        rng_state = model._rng.bit_generator.state
+        rng_state = model._rng.state
 
         score = model.score_one({"t": 1.0, "x": 2.0, "category": 3.0})
 
         self.assertEqual(score, 0.0)
         self.assertIsNone(model._boundary.schema.names)
         self.assertIsNone(model._state)
-        self.assertEqual(model._rng.bit_generator.state, rng_state)
+        self.assertEqual(model._rng.state, rng_state)
 
     def test_score_is_zero_before_optional_warmup(self) -> None:
         model = self.create_model(warm_up=2)

@@ -6,6 +6,7 @@ from typing import Literal
 
 import numpy as np
 
+from aberrant._utils.rng import Rng
 from aberrant._utils.validation import (
     NumericEventBoundary,
     coerce_finite_number,
@@ -120,7 +121,7 @@ class SDOStream(BaseModel):
         self._reset_state()
 
     def _reset_state(self) -> None:
-        self._rng = np.random.default_rng(self.seed)
+        self._rng = Rng(self.seed)
 
         self._boundary = NumericEventBoundary(time_key=self.time_key)
         self._observers: np.ndarray | None = None

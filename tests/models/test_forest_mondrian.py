@@ -42,7 +42,7 @@ def _forest_shape(forest: MondrianForest) -> object:
     return (
         forest.n_samples,
         [
-            (tree.n_samples, tree.rng.bit_generator.state, _tree_shape(tree.root))
+            (tree.n_samples, tree.rng.state, _tree_shape(tree.root))
             for tree in forest.trees
         ],
     )
@@ -371,19 +371,6 @@ class TestMondrianForestExactness(unittest.TestCase):
                 # every bit.
                 np.testing.assert_allclose(scores, case["scores"], rtol=1e-12, atol=0)
 
-    def test_scaled_standard_exponential_matches_exponential(self):
-        rng = np.random.default_rng(3)
-        scales = rng.exponential(size=2000) * 10.0 ** rng.integers(-300, 300, 2000)
-        scales = [*scales.tolist(), 0.0, 5e-324, 1.7e308, math.inf]
-        drawn = np.random.default_rng(4)
-        scaled = np.random.default_rng(4)
-        for scale in scales:
-            self.assertEqual(
-                float(drawn.exponential(scale=scale)),
-                scale * scaled.standard_exponential(),
-            )
-        self.assertEqual(drawn.bit_generator.state, scaled.bit_generator.state)
-
     def test_stacked_rates_match_lone_blocks(self):
         rng = np.random.default_rng(5)
         for width in (1, 3, 8, 9, 17):
@@ -445,9 +432,7 @@ class TestMondrianForestExactness(unittest.TestCase):
 
         for alone, batched in zip(trees, forest.trees, strict=True):
             self.assertEqual(alone.n_samples, batched.n_samples)
-            self.assertEqual(
-                alone.rng.bit_generator.state, batched.rng.bit_generator.state
-            )
+            self.assertEqual(alone.rng.state, batched.rng.state)
             self.assertEqual(_tree_shape(alone.root), _tree_shape(batched.root))
 
     def test_blocks_nest_and_bound_their_points(self):
@@ -512,9 +497,7 @@ class TestMondrianForestExactness(unittest.TestCase):
         self.assertEqual(model.n_samples, 8)
         for alone, batched in zip(expected.trees, model.trees, strict=True):
             self.assertEqual(alone.n_samples, batched.n_samples)
-            self.assertEqual(
-                alone.rng.bit_generator.state, batched.rng.bit_generator.state
-            )
+            self.assertEqual(alone.rng.state, batched.rng.state)
             self.assertEqual(_tree_shape(alone.root), _tree_shape(batched.root))
 
     def test_rebuild_where_every_tree_fails_raises_the_first_error(self):
@@ -553,9 +536,7 @@ class TestMondrianForestExactness(unittest.TestCase):
 
         for alone, batched in zip(expected.trees, model.trees, strict=True):
             self.assertEqual(alone.n_samples, batched.n_samples)
-            self.assertEqual(
-                alone.rng.bit_generator.state, batched.rng.bit_generator.state
-            )
+            self.assertEqual(alone.rng.state, batched.rng.state)
             self.assertEqual(_tree_shape(alone.root), _tree_shape(batched.root))
 
     def test_pickles_leave_out_the_plan(self):

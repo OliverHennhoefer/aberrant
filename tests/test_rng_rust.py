@@ -1,0 +1,147 @@
+"""The Rust port of the random stream against the Python ``Rng``.
+
+``aberrant_rs`` is built from ``crates/aberrant-py`` by
+``uv sync --extra rust``; without it these tests are skipped. Both sides run
+the same random sequence of draws and must agree on every value and on the
+generator state after each draw.
+"""
+
+from __future__ import annotations
+
+import copy
+import math
+
+import numpy as np
+import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
+
+from aberrant._utils.rng import Rng
+
+aberrant_rs = pytest.importorskip("aberrant_rs")
+
+WORDS = st.integers(0, 2**64 - 1)
+KEYS = st.tuples(WORDS, st.lists(WORDS, max_size=3))
+FLOATS = st.floats(-1e6, 1e6, allow_nan=False)
+
+
+def _close(a: float, b: float) -> bool:
+    """Values through log or cos may differ in the last place."""
+    return abs(a - b) <= 2 * math.ulp(max(abs(a), abs(b)))
+
+
+def _int64_bounds() -> st.SearchStrategy[tuple[int, int]]:
+    edge = st.sampled_from([-(2**63), -1, 0, 1, 2**32, 2**62, 2**63 - 1])
+    value = st.one_of(edge, st.integers(-(2**63), 2**63 - 1))
+    return st.tuples(value, value).filter(lambda b: b[0] < b[1])
+
+
+OPERATIONS = st.one_of(
+    st.tuples(st.just("raw")),
+    st.tuples(st.just("random")),
+    st.tuples(st.just("uniform"), FLOATS, FLOATS),
+    st.tuples(st.just("integers"), _int64_bounds()),
+    st.tuples(st.just("full_span")),
+    st.tuples(st.just("sample"), st.integers(1, 2**40), st.integers(0, 12)),
+    st.tuples(
+        st.just("weighted"),
+        st.lists(st.floats(0.0, 1e3), min_size=1, max_size=8).filter(
+            lambda p: sum(p) > 0.0
+        ),
+    ),
+    st.tuples(st.just("normal")),
+    st.tuples(st.just("exponential")),
+    st.tuples(st.just("poisson"), st.floats(0.0, 2000.0)),
+    st.tuples(st.just("advance"), st.integers(-(10**6), 10**6)),
+)
+
+
+def _apply(op: tuple, py: Rng, rs: aberrant_rs.Rng) -> None:
+    name = op[0]
+    if name == "raw":
+        assert rs.raw() == py.raw()
+    elif name == "random":
+        assert rs.random() == py.random()
+    elif name == "uniform":
+        assert rs.uniform(op[1], op[2]) == py.uniform(op[1], op[2])
+    elif name == "integers":
+        low, high = op[1]
+        assert rs.integers(low, high) == int(py.integers(low, high))
+    elif name == "full_span":
+        assert rs.integers(0, 2**64) == int(py.integers(0, 2**64, dtype=np.uint64))
+    elif name == "sample":
+        n, size = op[1], min(op[2], op[1])
+        assert rs.sample(n, size) == py.choice(n, size, replace=False).tolist()
+    elif name == "weighted":
+        assert rs.weighted(op[1]) == py.choice(len(op[1]), p=op[1])
+    elif name == "normal":
+        assert _close(rs.standard_normal(), py.standard_normal())
+    elif name == "exponential":
+        assert _close(rs.standard_exponential(), py.standard_exponential())
+    elif name == "poisson":
+        assert rs.poisson(op[1]) == py.poisson(op[1])
+    else:
+        rs.advance(op[1])
+        py.advance(op[1])
+
+
+@settings(max_examples=300, deadline=None)
+@given(key=KEYS, operations=st.lists(OPERATIONS, min_size=1, max_size=20))
+def test_rust_matches_python_draw_for_draw(key, operations):
+    seed, path = key
+    py, rs = Rng(seed, path=path), aberrant_rs.Rng(seed, path=path)
+    assert rs.key == list(py.key)
+    assert rs.state == py.state
+    for op in operations:
+        _apply(op, py, rs)
+        assert rs.state == py.state, op
+
+
+@settings(max_examples=50, deadline=None)
+@given(key=KEYS, path=st.lists(WORDS, max_size=3))
+def test_children_match(key, path):
+    seed, root_path = key
+    py = Rng(seed, path=root_path).child(*path)
+    rs = aberrant_rs.Rng(seed, path=root_path).child(*path)
+    assert rs.key == list(py.key)
+    assert rs.state == py.state
+
+
+def test_bulk_draws_match():
+    py, rs = Rng(3), aberrant_rs.Rng(3)
+    assert rs.raw_many(1000) == py.raw(1000).tolist()
+    assert rs.random_many(1000) == py.random(1000).tolist()
+    assert rs.state == py.state
+
+
+def test_state_round_trips_and_copies_are_independent():
+    rs = aberrant_rs.Rng(5)
+    saved = rs.state
+    first = rs.random_many(4)
+    rs.state = saved
+    assert rs.random_many(4) == first
+    clone = copy.deepcopy(rs)
+    assert clone.random() == rs.random()
+    clone.random()
+    assert clone.state != rs.state
+    assert repr(aberrant_rs.Rng(7, path=[1])) == "Rng(key=(7, 1))"
+
+
+def test_unseeded_streams_differ():
+    assert aberrant_rs.Rng().key != aberrant_rs.Rng().key
+
+
+def test_invalid_arguments_raise_value_error():
+    rs = aberrant_rs.Rng(1)
+    for call in (
+        lambda: rs.integers(5, 5),
+        lambda: rs.integers(0, 2**64 + 1),
+        lambda: rs.sample(3, 4),
+        lambda: rs.sample(0, 0),
+        lambda: rs.weighted([0.0, 0.0]),
+        lambda: rs.weighted([1.0, float("nan")]),
+        lambda: rs.weighted([1.7e308, 1.7e308]),
+        lambda: rs.poisson(-1.0),
+    ):
+        with pytest.raises(ValueError):
+            call()

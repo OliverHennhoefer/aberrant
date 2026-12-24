@@ -9,6 +9,7 @@ from typing import Any
 
 import numpy as np
 
+from aberrant._utils.rng import Rng
 from aberrant._utils.validation import coerce_event_number, coerce_integer_count
 from aberrant.base.model import BaseModel
 from aberrant.base.readiness import Readiness
@@ -179,7 +180,7 @@ class XStream(BaseModel):
     _transient = ("_feature_cache",)
 
     def _reset_state(self) -> None:
-        self.rng = np.random.default_rng(self.seed)
+        self.rng = Rng(self.seed)
         self._state: _XStreamState | None = None
         self._init_buffer: deque[np.ndarray] = deque(maxlen=self.warm_up)
         self._feature_cache: OrderedDict[str, tuple[np.ndarray, np.ndarray]] = (
@@ -268,7 +269,7 @@ class XStream(BaseModel):
             return cached
 
         nnz = max(1, int(round(self.k * self.density)))
-        local_rng = np.random.default_rng(self._feature_seed(feature))
+        local_rng = Rng(self._feature_seed(feature))
         indices = local_rng.choice(self.k, size=nnz, replace=False).astype(np.int32)
         signs = local_rng.choice(
             np.array([-1.0, 1.0], dtype=np.float64),

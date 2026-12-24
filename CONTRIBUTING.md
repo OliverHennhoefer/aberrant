@@ -103,6 +103,45 @@ Timings are noisy on shared machines: run nothing else meanwhile, and treat
 functions, but cProfile inflates code that makes many small Python calls.
 The repository needs uv 0.12.18 or later.
 
+## Randomness
+
+Every seeded draw goes through `aberrant._utils.rng.Rng`, never through
+`np.random` or `random` directly. Its module docstring specifies the
+generator and each sampling algorithm exactly, so another implementation can
+reproduce a stream bit for bit; `tests/data/rng_vectors.json` holds known
+answers, written by `python tests/rng_vectors.py` from the scalar reference
+in `tests/rng_reference.py`. Give independent parts of a model their own
+stream with `rng.child(index)` rather than drawing seeds from a shared one.
+A new sampling method belongs in the specification, the reference and the
+vectors as well. NumPy's own generators are fine for test inputs.
+
+## Rust port
+
+`crates/` holds the optional Rust backend (`aberrant-rs`, installed by
+`aberrant[rust]`). `aberrant-core` is plain Rust and `aberrant-py` its Python
+bindings, built with maturin into the separate module `aberrant_rs`. Python
+stays the reference: a port must reproduce it, which
+`tests/data/rng_vectors.json` and `tests/test_rng_rust.py` check for the
+random stream and `tests/test_random_cut_rust.py` for `RandomCutForest`,
+whose scores must match bit for bit. Python code that a port mirrors therefore
+adds in a fixed order: left-to-right loops or `np.add.accumulate`, not
+`np.sum`, `np.mean` or `sum()`, whose pairwise or compensated sums are hard to
+reproduce. None of this is needed for Python-only changes; the tests that use
+`aberrant_rs` skip without it. With a Rust toolchain (`rustup`):
+
+```bash
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+uv sync --extra rust   # builds aberrant_rs; rebuilds when Rust files change
+uv run --extra rust python -m pytest tests/test_rng_rust.py tests/test_random_cut_rust.py -q
+```
+
+A plain `uv sync` removes `aberrant_rs` again. `aberrant-rs` is version-locked
+to `aberrant`, so a version bump updates `aberrant/__init__.py`,
+`[workspace.package].version` in `Cargo.toml`, and the `aberrant-rs==...` pin
+in `pyproject.toml` (followed by `cargo update -w` and `uv lock`).
+
 ## PR expectations
 
 - Keep changes scoped and reviewable.

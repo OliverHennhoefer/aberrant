@@ -495,11 +495,11 @@ class TestRandomProjections(unittest.TestCase):
         rp.learn_one(datapoint)
         expected_random_matrix = np.array(
             [
+                [1.0, 0.0, 0.0],
                 [0.0, 0.0, 1.0],
-                [0.0, -1.0, 1.0],
-                [0.0, 0.0, -1.0],
-                [0.0, 0.0, 1.0],
-                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [-1.0, 0.0, 1.0],
+                [0.0, 1.0, 0.0],
             ]
         )
         expected_random_matrix = np.round(expected_random_matrix, 7)

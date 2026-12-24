@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import copy
 import math
 from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from typing import Any
 
 import numpy as np
 
+from aberrant._utils.backend import Backend, resolve_backend
+from aberrant._utils.rng import Rng
 from aberrant._utils.validation import FeatureSchema, coerce_integer_count
+from aberrant.base._parameters import checked_state, versioned_state
 from aberrant.base.model import BaseModel
 from aberrant.base.readiness import Readiness
 
@@ -131,11 +136,16 @@ def _descend(
         expanded = np.minimum(boxes, point_box)
         low = expanded[:, 0]
         spans = np.negative(expanded[:, 1]) - low
-        totals = spans.sum(axis=1)
+        # Running sums of the spans, left to right, after a zero column. The
+        # total is the last of them rather than NumPy's pairwise sum, so that
+        # every implementation adds in the same order.
+        before = scratch[: len(active)]
+        np.add.accumulate(spans, axis=1, out=before[:, 1:])
+        totals = before[:, -1]
         # A box without span samples no cut and draws nothing.
         drawing = totals > 0.0
         randoms = _draw_uniforms(draws, active, drawing, skipped)
-        dims, cut_values = _place_cuts(low, spans, randoms * totals, scratch, rows)
+        dims, cut_values = _place_cuts(low, randoms * totals, before, rows)
         hits = (cut_values <= boxes[rows, 0, dims]) | (
             np.negative(cut_values) <= boxes[rows, 1, dims]
         )
@@ -185,20 +195,18 @@ def _draw_uniforms(
 
 def _place_cuts(
     low: np.ndarray,
-    spans: np.ndarray,
     offsets: np.ndarray,
-    scratch: np.ndarray,
+    before: np.ndarray,
     rows: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return the dimension and value of the cut at each row's offset.
 
     The offset runs along the spans laid end to end from the lower corner,
-    as in reference cut sampling. ``scratch`` has a row per box and a zero
-    first column, so that a dimension's column receives the spans before it.
+    as in reference cut sampling. ``before`` has a row per box: a zero, then
+    the running sums of its spans, so that a dimension's column holds the
+    spans before it.
     """
-    before = scratch[: len(offsets)]
-    np.add.accumulate(spans, axis=1, out=before[:, 1:])
-    dims = np.minimum(_search_right(before[:, 1:], offsets), spans.shape[1] - 1)
+    dims = np.minimum(_search_right(before[:, 1:], offsets), low.shape[1] - 1)
     return dims, low[rows, dims] + (offsets - before[rows, dims])
 
 
@@ -216,7 +224,7 @@ def _search_right(cumulative: np.ndarray, targets: np.ndarray) -> np.ndarray:
     return counts
 
 
-def _weighted_choice(rng: np.random.Generator, probs: np.ndarray) -> int:
+def _weighted_choice(rng: Rng, probs: np.ndarray) -> int:
     """Return ``rng.choice(probs.size, p=probs)`` for probabilities from spans.
 
     Probabilities from finite, non-negative spans over their finite total
@@ -231,7 +239,7 @@ def _weighted_choice(rng: np.random.Generator, probs: np.ndarray) -> int:
 class _RandomCutTree:
     """Internal Random Cut Tree implementation."""
 
-    def __init__(self, rng: np.random.Generator) -> None:
+    def __init__(self, rng: Rng) -> None:
         self.rng = rng
         self.root: _RCFLeaf | _RCFBranch | None = None
         self._id_to_leaf: dict[int, _RCFLeaf] = {}
@@ -395,7 +403,8 @@ class _RandomCutTree:
     ) -> _RCFBranch:
         """Create a separating branch between two non-identical leaves."""
         diffs = np.abs(existing_leaf.point - new_leaf.point)
-        total_diff = float(diffs.sum())
+        # Summed left to right, like every total here.
+        total_diff = float(np.add.accumulate(diffs)[-1])
 
         if total_diff <= 0.0:
             cut_dim = 0
@@ -449,12 +458,12 @@ class _RandomCutTree:
 
 def _plan(trees: list[_RandomCutTree], point: np.ndarray) -> list[_Descent]:
     """Walk ``point`` down every tree, leaving the generators where they were."""
-    states = [tree.rng.bit_generator.state for tree in trees]
+    states = [tree.rng.state for tree in trees]
     try:
         return _descend(trees, point)
     finally:
         for tree, state in zip(trees, states, strict=True):
-            tree.rng.bit_generator.state = state
+            tree.rng.state = state
 
 
 def _codisp(descent: _Descent, values: list[float]) -> float:
@@ -479,6 +488,135 @@ def _codisp(descent: _Descent, values: list[float]) -> float:
     return largest
 
 
+# Portable state ---------------------------------------------------------------
+#
+# Pickles hold the learned state in one layout that both implementations read
+# and write, so a pickle restores under either backend. A tree lists its nodes
+# in preorder, each branch followed by its left and then its right subtree, as
+# little-endian arrays: cut dimensions (-1 for leaves), cut values (0.0 for
+# leaves), sizes, lower and upper box corners, and the node of each window
+# entry, oldest first.
+
+
+def _export_tree(
+    tree: _RandomCutTree, dim: int, window_ids: Sequence[int]
+) -> dict[str, Any]:
+    """Return ``tree``, whose points hold ``dim`` values, in the portable layout."""
+    order: list[_RCFNode] = []
+    stack: list[_RCFNode] = [] if tree.root is None else [tree.root]
+    while stack:
+        node = stack.pop()
+        order.append(node)
+        if isinstance(node, _RCFBranch):
+            stack.append(node.right)
+            stack.append(node.left)
+    position = {id(node): index for index, node in enumerate(order)}
+    boxes = np.array([node.box for node in order]).reshape(len(order), 2, dim)
+    cut_dims = [node.cut_dim if isinstance(node, _RCFBranch) else -1 for node in order]
+    cuts = [node.cut_value if isinstance(node, _RCFBranch) else 0.0 for node in order]
+    leaves = [position[id(tree._id_to_leaf[point_id])] for point_id in window_ids]
+    return {
+        "rng": tree.rng.state,
+        "cut_dim": _int_bytes(cut_dims),
+        "cut": np.array(cuts, dtype="<f8").tobytes(),
+        "size": _int_bytes([node.size for node in order]),
+        "low": boxes[:, 0].astype("<f8").tobytes(),
+        "high": np.negative(boxes[:, 1]).astype("<f8").tobytes(),
+        "leaves": _int_bytes(leaves),
+    }
+
+
+def _import_tree(
+    tree: _RandomCutTree,
+    state: dict[str, Any],
+    dim: int,
+    window_ids: Sequence[int],
+    shared: dict[bytes, tuple[np.ndarray, np.ndarray]],
+) -> None:
+    """Replace the nodes and generator state of ``tree`` with ``state``.
+
+    Leaves take their point and box from ``shared`` by the point's bytes, and
+    add them there, so that trees share them as after learning.
+    """
+    generator_state, increment = state["rng"]
+    tree.rng.state = (int(generator_state), int(increment))
+    cut_dims = np.frombuffer(state["cut_dim"], dtype="<i8").tolist()
+    cuts = np.frombuffer(state["cut"], dtype="<f8").tolist()
+    sizes = np.frombuffer(state["size"], dtype="<i8").tolist()
+    tree.root = None
+    tree._id_to_leaf = {}
+    if not sizes:
+        if window_ids:
+            raise ValueError("Invalid forest state: a tree lacks the window")
+        return
+    if len(cut_dims) != len(sizes) or len(cuts) != len(sizes):
+        raise ValueError("Invalid forest state: node arrays differ in length")
+    low = np.frombuffer(state["low"], dtype="<f8").reshape(len(sizes), dim)
+    high = np.frombuffer(state["high"], dtype="<f8").reshape(len(sizes), dim)
+    # A reverse pass over the preorder meets each branch's subtrees first,
+    # right below left on the stack.
+    nodes: list[_RCFNode] = [None] * len(sizes)  # type: ignore[list-item]
+    stack: list[_RCFNode] = []
+    for index in reversed(range(len(sizes))):
+        node: _RCFNode
+        if cut_dims[index] < 0:
+            key = low[index].tobytes()
+            if key not in shared:
+                point = np.array(low[index], dtype=np.float64)
+                shared[key] = (point, _point_box(point))
+            point, box = shared[key]
+            node = _RCFLeaf(point=point, point_ids=[], box=box, size=sizes[index])
+        else:
+            if len(stack) < 2 or cut_dims[index] >= dim:
+                raise ValueError("Invalid forest state: a branch is malformed")
+            left = stack.pop()
+            right = stack.pop()
+            node = _RCFBranch(
+                left=left,
+                right=right,
+                cut_dim=cut_dims[index],
+                cut_value=cuts[index],
+            )
+            node.box = np.stack((low[index], np.negative(high[index])))
+            node.size = sizes[index]
+            left.parent = node
+            right.parent = node
+        stack.append(node)
+        nodes[index] = node
+    if len(stack) != 1:
+        raise ValueError("Invalid forest state: the nodes do not form one tree")
+    tree.root = stack[0]
+    leaves = np.frombuffer(state["leaves"], dtype="<i8").tolist()
+    _attach_window(tree, nodes, leaves, window_ids)
+
+
+def _attach_window(
+    tree: _RandomCutTree,
+    nodes: list[_RCFNode],
+    leaves: list[int],
+    window_ids: Sequence[int],
+) -> None:
+    """Link each window entry to its leaf and verify leaf sizes."""
+    if len(leaves) != len(window_ids):
+        raise ValueError("Invalid forest state: the window sizes differ")
+    for point_id, index in zip(window_ids, leaves, strict=True):
+        leaf = nodes[index] if 0 <= index < len(nodes) else None
+        if not isinstance(leaf, _RCFLeaf):
+            raise ValueError("Invalid forest state: a window entry is not a leaf")
+        leaf.point_ids.append(point_id)
+        tree._id_to_leaf[point_id] = leaf
+    if any(
+        isinstance(node, _RCFLeaf) and node.size != len(node.point_ids)
+        for node in nodes
+    ):
+        raise ValueError("Invalid forest state: a leaf size differs from its window")
+
+
+def _int_bytes(values: list[int]) -> bytes:
+    """Return ``values`` as little-endian ``int64`` bytes."""
+    return np.array(values, dtype="<i8").tobytes()
+
+
 class RandomCutForest(BaseModel):
     """
     Random Cut Forest for online anomaly detection.
@@ -497,6 +635,11 @@ class RandomCutForest(BaseModel):
     Optional exponential scaling is a monotonic presentation transform over
     raw CoDisp.
 
+    The optional ``aberrant-rs`` package, installed by ``aberrant[rust]``,
+    holds a Rust port of this model that returns the same scores, bit for
+    bit, many times faster. ``backend`` picks the implementation; pickles
+    restore under either one and continue exactly.
+
     Args:
         n_trees: Number of random cut trees.
         sample_size: Maximum number of stored shingled points.
@@ -504,6 +647,13 @@ class RandomCutForest(BaseModel):
         warm_up: Number of inserted shingles before non-zero scoring.
             If `None`, defaults to `sample_size`.
         seed: Random seed for reproducibility.
+        backend: ``"auto"`` uses the Rust port when the matching
+            ``aberrant-rs`` is installed and Python otherwise, ``"python"``
+            always uses Python, and ``"rust"`` requires the Rust port.
+
+    Raises:
+        ImportError: ``backend`` is ``"rust"`` and the matching
+            ``aberrant-rs`` is not installed.
 
     References:
         Guha, S., Mishra, N., Roy, G., & Schrijvers, O. (2016). Robust Random
@@ -522,6 +672,7 @@ class RandomCutForest(BaseModel):
         shingle_size: int = 1,
         warm_up: int | None = None,
         seed: int | None = None,
+        backend: Backend = "auto",
     ) -> None:
         n_trees = coerce_integer_count(n_trees, label="n_trees", minimum=1)
         sample_size = coerce_integer_count(sample_size, label="sample_size", minimum=2)
@@ -536,6 +687,7 @@ class RandomCutForest(BaseModel):
         self.shingle_size = shingle_size
         self.warm_up = sample_size if warm_up is None else warm_up
         self.seed = seed
+        self.backend = backend
 
         self._reset_state()
 
@@ -550,15 +702,35 @@ class RandomCutForest(BaseModel):
         # The walks planned while scoring a point, kept until the next learn.
         self._planned: tuple[bytes, list[_Descent]] | None = None
 
-        seed_sequence = np.random.SeedSequence(self.seed)
-        child_sequences = seed_sequence.spawn(self.n_trees)
-        self._trees = [
-            _RandomCutTree(np.random.default_rng(seq)) for seq in child_sequences
-        ]
+        root = Rng(self.seed)
+        rust = resolve_backend(self.backend)
+        # The Rust forest, which then holds all learned state but the schema.
+        self._rust: Any = None
+        if rust is not None:
+            # The drawn seed, when ``seed`` is None, so both derive the same
+            # tree streams from it.
+            self._rust = rust.RandomCutForest(
+                n_trees=self.n_trees,
+                sample_size=self.sample_size,
+                shingle_size=self.shingle_size,
+                warm_up=self.warm_up,
+                seed=root.key[0],
+            )
+            self._trees: list[_RandomCutTree] = []
+        else:
+            self._trees = [_RandomCutTree(root.child(i)) for i in range(self.n_trees)]
+
+    @property
+    def active_backend(self) -> str:
+        """Return ``"rust"`` or ``"python"``, whichever ``backend`` resolved to."""
+        return "python" if self._rust is None else "rust"
 
     @property
     def readiness(self) -> Readiness:
         """Ready once ``warm_up`` shingles have been inserted."""
+        if self._rust is not None:
+            ready, observed, required = self._rust.readiness
+            return Readiness(ready, observed, required)
         lag = self.shingle_size - 1
         observed = (
             self._inserted_shingles + lag
@@ -567,14 +739,97 @@ class RandomCutForest(BaseModel):
         )
         return Readiness(self._ready, observed, self.warm_up + lag)
 
+    def __getstate__(self) -> dict[str, Any]:
+        """Return the parameters, schema and forest in the portable layout."""
+        return versioned_state(
+            {
+                "params": self.get_params(),
+                "schema": self._schema,
+                "forest": self._export_state(),
+            }
+        )
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Restore a pickle from either backend into this one's ``backend``."""
+        state = checked_state(self, state)
+        self.__dict__.update(state["params"])
+        self._reset_state()
+        self._schema = state["schema"]
+        self._import_state(state["forest"])
+
+    def _export_state(self) -> dict[str, Any]:
+        """Return the learned state in the layout both backends read."""
+        if self._rust is not None:
+            return dict(self._rust.export_state())
+        names = self._schema.names
+        dim = None if names is None else len(names)
+        inserted = self._inserted_shingles
+        window = len(self._id_window)
+        ids = range(inserted - window, inserted)
+        point_dim = (dim or 0) * self.shingle_size
+        history = [row.astype("<f8").tobytes() for row in self._history]
+        return {
+            "dim": dim,
+            "history": b"".join(history),
+            "inserted": inserted,
+            "window": window,
+            "trees": [_export_tree(tree, point_dim, ids) for tree in self._trees],
+        }
+
+    def _import_state(self, state: dict[str, Any]) -> None:
+        """Replace the learned state with one from ``_export_state``.
+
+        Raises:
+            ValueError: ``state`` does not fit the parameters or is
+                inconsistent; the learned state is then unchanged.
+        """
+        if self._rust is not None:
+            self._rust.import_state(state)
+            return
+        dim = state["dim"]
+        inserted = int(state["inserted"])
+        window = int(state["window"])
+        values = np.frombuffer(state["history"], dtype="<f8")
+        rows = 0 if not dim else values.size // dim
+        if (
+            len(state["trees"]) != self.n_trees
+            or not 0 <= window <= min(inserted, self.sample_size)
+            or (dim is None and (values.size or inserted))
+            or (dim is not None and (dim <= 0 or values.size != rows * dim))
+            or rows > self.shingle_size
+            or (rows == self.shingle_size) != (inserted > 0)
+            or not np.isfinite(values).all()
+        ):
+            raise ValueError("Invalid forest state: it does not fit this forest")
+        ids = range(inserted - window, inserted)
+        point_dim = (dim or 0) * self.shingle_size
+        shared: dict[bytes, tuple[np.ndarray, np.ndarray]] = {}
+        trees = [_RandomCutTree(copy.copy(tree.rng)) for tree in self._trees]
+        for tree, tree_state in zip(trees, state["trees"], strict=True):
+            _import_tree(tree, tree_state, point_dim, ids, shared)
+        history = values.reshape(rows, dim or 0).astype(np.float64)
+        self._history = deque(history, maxlen=self.shingle_size)
+        self._id_window = deque(ids)
+        self._next_point_id = inserted
+        self._inserted_shingles = inserted
+        self._ready = inserted >= self.warm_up
+        self._planned = None
+        self._trees = trees
+
     def learn_one(self, x: dict[str, float]) -> None:
         """Update forest state with one sample."""
         prepared = self._schema.preview(x)
-        planned, self._planned = self._planned, None
+        if self._rust is not None:
+            self._rust.learn_values(prepared.values.tolist())
+            self._schema.commit(prepared)
+            return
         vector = prepared.values.copy()
+        shingle = self._score_shingle(vector)
+        if shingle is not None and self._id_window:
+            self._check_span(shingle)
+        planned, self._planned = self._planned, None
         self._history.append(vector)
 
-        shingle = self._current_shingle()
         if shingle is None:
             self._schema.commit(prepared)
             return
@@ -605,6 +860,8 @@ class RandomCutForest(BaseModel):
 
     def score_one(self, x: dict[str, float]) -> float:
         """Compute anomaly score for one sample."""
+        if self._rust is not None:
+            return float(self._rust.score_values(self._schema.preview_values(x)))
         prepared = self._schema.preview(x)
         if not self._ready or not self._id_window:
             return 0.0
@@ -616,7 +873,12 @@ class RandomCutForest(BaseModel):
         descents = _plan(self._trees, query)
         self._planned = (query.tobytes(), descents)
         values = query.tolist()
-        return float(np.mean([_codisp(descent, values) for descent in descents]))
+        # A plain left-to-right sum: NumPy sums pairwise and Python's sum()
+        # compensates, and either would be harder to reproduce exactly.
+        total = 0.0
+        for descent in descents:
+            total += _codisp(descent, values)
+        return total / len(descents)
 
     def _learn_descents(
         self,
@@ -643,13 +905,13 @@ class RandomCutForest(BaseModel):
             step = descent.first_changed(changed[index]) if changed else None
             if step is None:
                 if descent.draws:
-                    tree.rng.random(descent.draws)
+                    tree.rng.advance(descent.draws)
                 continue
             if descent.skipped:
                 # Steps without a draw make the count above ``step`` unknown.
                 step = 0
             elif step:
-                tree.rng.random(step)
+                tree.rng.advance(step)
             node: _RCFNode | None = tree.root
             if step:
                 parent, go_left, _ = descent.path[step - 1]
@@ -662,13 +924,23 @@ class RandomCutForest(BaseModel):
                 descents[index] = descent
         return descents
 
-    def _current_shingle(self) -> np.ndarray | None:
-        """Return current learn shingle from history."""
-        if len(self._history) < self.shingle_size:
-            return None
-        if self.shingle_size == 1:
-            return np.asarray(self._history[-1].copy(), dtype=np.float64)
-        return np.asarray(np.concatenate(list(self._history)), dtype=np.float64)
+    def _check_span(self, shingle: np.ndarray) -> None:
+        """Bound every possible split before touching history, trees or RNGs."""
+        tree = self._trees[0]  # All trees hold the same window.
+        assert tree.root is not None
+        box = np.minimum(tree.root.box, _point_box(shingle))
+        with np.errstate(over="ignore"):
+            if np.isfinite(np.add.accumulate(-box[1] - box[0])[-1]):
+                return
+            # Only an overflowing bound needs a second look. Evicting the
+            # oldest point may make the actual new window representable.
+            if len(self._id_window) == self.sample_size:
+                box = _point_box(shingle)
+                for point_id in list(self._id_window)[1:]:
+                    np.minimum(box, tree._id_to_leaf[point_id].box, out=box)
+                if np.isfinite(np.add.accumulate(-box[1] - box[0])[-1]):
+                    return
+        raise ValueError("The sum of the window spans overflows")
 
     def _score_shingle(self, vector: np.ndarray) -> np.ndarray | None:
         """Build score shingle without mutating state."""

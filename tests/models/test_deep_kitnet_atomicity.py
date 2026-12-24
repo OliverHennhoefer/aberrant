@@ -19,7 +19,8 @@ def test_later_child_overflow_does_not_publish_earlier_updates(adaptive: bool) -
         feature_map_warm_up=1,
         detector_warm_up=0 if adaptive else 1,
         adaptive_after_warm_up=adaptive,
-        seed=2,
+        # With these initial weights the second child's gradient overflows.
+        seed=0,
     )
     model.learn_one({"x": 0.0, "y": 0.0})
     control = deepcopy(model)

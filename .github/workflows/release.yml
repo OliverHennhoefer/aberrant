@@ -11,6 +11,7 @@ permissions:
 
 env:
   UV_VERSION: "0.12.18"
+  MATURIN_VERSION: "v1.17.0"
 
 jobs:
   build:
@@ -29,6 +30,33 @@ jobs:
 
       - name: Install dependencies
         run: uv sync --locked --extra faiss
+
+      - name: Validate Rust version lock
+        run: |
+          uv run --locked python - <<'PY'
+          import tomllib
+          from pathlib import Path
+
+          import aberrant
+
+          version = aberrant.__version__
+          cargo = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf-8"))
+          cargo_version = cargo["workspace"]["package"]["version"]
+          if cargo_version != version:
+              raise SystemExit(
+                  f"Cargo.toml workspace version {cargo_version!r} does not "
+                  f"match aberrant {version!r}."
+              )
+
+          pyproject = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
+          rust_extra = pyproject["project"]["optional-dependencies"]["rust"]
+          expected_pin = [f"aberrant-rs=={version}"]
+          if rust_extra != expected_pin:
+              raise SystemExit(
+                  f"pyproject.toml rust extra {rust_extra!r} does not match "
+                  f"expected pin {expected_pin!r}."
+              )
+          PY
 
       - name: Validate release version
         if: startsWith(github.ref, 'refs/tags/')
@@ -93,8 +121,98 @@ jobs:
           name: dist
           path: dist/*
 
+  build-rust-wheels:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            manylinux: "2_28"
+          - name: linux-aarch64
+            os: ubuntu-latest
+            target: aarch64-unknown-linux-gnu
+            manylinux: "2_28"
+          - name: macos-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            manylinux: ""
+          - name: macos-x86_64
+            os: macos-latest
+            target: x86_64-apple-darwin
+            manylinux: ""
+          - name: windows-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            manylinux: ""
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Build aberrant-rs wheel
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          maturin-version: ${{ env.MATURIN_VERSION }}
+          working-directory: crates/aberrant-py
+          target: ${{ matrix.target }}
+          manylinux: ${{ matrix.manylinux }}
+          args: --release --locked --compatibility pypi --out dist
+
+      - name: Upload aberrant-rs wheel
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: dist-rust-${{ matrix.name }}
+          path: crates/aberrant-py/dist/*.whl
+
+  build-rust-sdist:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Build aberrant-rs sdist
+        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
+        with:
+          maturin-version: ${{ env.MATURIN_VERSION }}
+          command: sdist
+          working-directory: crates/aberrant-py
+          args: --out dist
+
+      - name: Upload aberrant-rs sdist
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: dist-rust-sdist
+          path: crates/aberrant-py/dist/*.tar.gz
+
+  publish-aberrant-rs:
+    needs: [build, build-rust-wheels, build-rust-sdist]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    environment:
+      name: pypi-aberrant-rs
+      url: https://pypi.org/p/aberrant-rs
+    permissions:
+      # Trusted publishing to PyPI.
+      id-token: write
+    steps:
+      - name: Download aberrant-rs artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: dist-rust-*
+          merge-multiple: true
+          path: dist-rust
+
+      - name: Publish aberrant-rs to PyPI
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
+        with:
+          packages-dir: dist-rust
+          attestations: true
+          skip-existing: true
+
   publish-pypi:
-    needs: build
+    needs: [build, publish-aberrant-rs]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
     environment:
@@ -116,6 +234,13 @@ jobs:
         with:
           name: dist
           path: dist
+
+      - name: Download aberrant-rs artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: dist-rust-*
+          merge-multiple: true
+          path: dist-rust
 
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
@@ -150,7 +275,9 @@ jobs:
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             echo "Release $GITHUB_REF_NAME already exists; leaving it unchanged."
           else
-            gh release create "$GITHUB_REF_NAME" dist/*.whl dist/*.tar.gz \
+            gh release create "$GITHUB_REF_NAME" \
+              dist/*.whl dist/*.tar.gz \
+              dist-rust/*.whl dist-rust/*.tar.gz \
               --title "$GITHUB_REF_NAME" \
               --notes-file release-notes.md \
               --verify-tag

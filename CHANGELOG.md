@@ -5,6 +5,63 @@ All notable changes to this project will be documented in this file.
 The format is based on Keep a Changelog and the project aims to follow
 Semantic Versioning.
 
+## [Unreleased]
+
+### Added
+
+- Optional Rust backend via `pip install "aberrant[rust]"`, which installs
+  the companion `aberrant-rs` package pinned to `aberrant`'s exact version
+  (`aberrant` itself stays pure Python).
+- `RandomCutForest(..., backend="auto" | "python" | "rust")` (default
+  `"auto"`) and `RandomCutForest.active_backend`. `"auto"` uses the Rust port
+  whenever a matching `aberrant-rs` is installed and falls back to Python
+  otherwise; `"rust"` requires it. Both backends return the same scores bit
+  for bit.
+- Portable pickles for `RandomCutForest`: pickles store a backend-neutral
+  state layout, so models pickled under Python or Rust restore under either
+  backend (with `backend="auto"`) and continue with identical scores.
+
+### Changed
+
+- **Breaking for seeded results:** every seeded draw now comes from one
+  random stream that aberrant specifies itself instead of NumPy's samplers.
+  The generator is PCG64-DXSM, seeded through a SplitMix64 hash of the seed;
+  bounded integers use Lemire's method, sampling without replacement a
+  partial Fisher-Yates shuffle, normals Box-Muller and Poisson counts table
+  inversion. A NumPy release can no longer change a seeded result, and
+  another implementation can reproduce a stream bit for bit from the
+  specification in `aberrant/_utils/rng.py` and the known answers in
+  `tests/data/rng_vectors.json`, as the Rust port in `crates/` does. For the
+  same seed, the scores of every randomized detector, `RandomProjection`'s
+  matrix, KSWIN's samples and the streams of `aberrant.datasets.synthetic`
+  differ from 2.0.0. Detection quality does not: over 200 seeds, attribution
+  accuracy of `HalfSpaceTrees` and `LODA` moved by less than its standard
+  error.
+  Forests give each tree its own stream, named by the forest's seed and the
+  tree's index. Seeds must be integers in `[0, 2**64)` or `None`; KSWIN no
+  longer accepts other hashable seeds. `Autoencoder` still seeds PyTorch's
+  generator.
+- `RandomCutForest` adds the spans of a box, the distances between two points
+  and the scores of its trees left to right instead of with NumPy's pairwise
+  sums, so that another implementation can add in the same order. Seeded
+  scores can move in the last bit; the trees are unchanged for points with
+  fewer than eight values.
+- `RandomCutForest` rejects a window whose total span overflows before it
+  evicts points or changes the checkpoint. Uniform draws between finite
+  bounds now stay finite even when the width overflows.
+
+### Development
+
+- A Cargo workspace under `crates/` holds the optional Rust backend:
+  `aberrant-core` implements the random stream and `RandomCutForest`, and
+  `aberrant-py` builds the `aberrant-rs` (`aberrant_rs`) abi3 extension with
+  maturin via `uv sync --extra rust`. The `aberrant` distribution stays pure
+  Python and leaves `crates/` out of its sdist. CI checks the crates with
+  rustfmt, clippy, cargo tests, and Python parity tests; the release workflow
+  verifies the version lock across `aberrant/__init__.py`, `Cargo.toml`, and
+  `pyproject.toml`, builds `aberrant-rs` abi3 wheels (Linux, macOS, Windows)
+  and sdist, and publishes `aberrant-rs` to PyPI ahead of `aberrant`.
+
 ## [2.0.0] - 2026-12-07
 
 ### Added

@@ -35,6 +35,7 @@ from typing import IO, Literal
 
 import numpy as np
 
+from aberrant._utils.rng import Rng
 from aberrant._utils.validation import coerce_finite_number, coerce_integer_count
 
 RELEASE_URL = (
@@ -572,7 +573,7 @@ def synthetic(
             "n_anomalies anomalies of this length"
         )
 
-    rng = np.random.default_rng(seed)
+    rng = Rng(seed)
     shared = _shared_signal(rng, n_samples, season_length)
     offsets = rng.uniform(-1.0, 1.0, n_features)
     weights = rng.uniform(0.5, 1.5, n_features) * rng.choice([-1.0, 1.0], n_features)
@@ -610,9 +611,7 @@ def _kinds(anomalies: Sequence[Anomaly], n_features: int) -> tuple[Anomaly, ...]
     return kinds
 
 
-def _shared_signal(
-    rng: np.random.Generator, n_samples: int, season_length: int | None
-) -> np.ndarray:
+def _shared_signal(rng: Rng, n_samples: int, season_length: int | None) -> np.ndarray:
     """A slow mean-reverting random walk, plus a seasonal cycle if asked."""
     walk = np.empty(n_samples)
     level = 0.0
@@ -625,9 +624,7 @@ def _shared_signal(
     return walk + np.sin(2 * np.pi * np.arange(n_samples) / season)
 
 
-def _distort(
-    window: np.ndarray, kind: Anomaly, scale: float, rng: np.random.Generator
-) -> None:
+def _distort(window: np.ndarray, kind: Anomaly, scale: float, rng: Rng) -> None:
     sign = float(rng.choice([-1.0, 1.0]))
     if kind == "spike":
         window += sign * 6 * scale

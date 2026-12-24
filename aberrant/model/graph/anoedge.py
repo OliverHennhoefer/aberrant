@@ -7,6 +7,7 @@ from collections.abc import Callable
 
 import numpy as np
 
+from aberrant._utils.rng import Rng
 from aberrant._utils.validation import EdgeEventBoundary, coerce_integer_count
 from aberrant.base.model import BaseModel
 from aberrant.base.readiness import Readiness
@@ -263,7 +264,7 @@ class AnoEdgeL(BaseModel):
             destination_key=self.destination_key,
             time_key=self.time_key,
         )
-        self._rng = np.random.default_rng(self.seed)
+        self._rng = Rng(self.seed)
         hash_modulus = max(self.sketch_rows, self.sketch_cols)
         self._hash_a = self._rng.integers(
             1,

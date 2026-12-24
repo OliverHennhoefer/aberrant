@@ -1,10 +1,15 @@
 """Unit tests for Random Cut Forest anomaly detection model."""
 
+import copy
 import pickle
+import types
 import unittest
+from unittest import mock
 
 import numpy as np
 
+from aberrant._utils import backend
+from aberrant._utils.rng import Rng
 from aberrant.model.forest.random_cut import (
     RandomCutForest,
     _RandomCutTree,
@@ -35,9 +40,7 @@ def _tree_shape(node: _RCFNode | None) -> object:
 
 def _forest_shape(model: RandomCutForest) -> list[object]:
     """Return every tree's shape with its generator state."""
-    return [
-        (_tree_shape(tree.root), tree.rng.bit_generator.state) for tree in model._trees
-    ]
+    return [(_tree_shape(tree.root), tree.rng.state) for tree in model._trees]
 
 
 def _leaf_points(node: _RCFNode) -> list[np.ndarray]:
@@ -66,7 +69,8 @@ class TestRandomCutForest(unittest.TestCase):
         self.assertEqual(model.sample_size, 256)
         self.assertEqual(model.shingle_size, 1)
         self.assertEqual(model.warm_up, 256)
-        self.assertFalse(model._ready)
+        self.assertFalse(model.readiness.ready)
+        self.assertEqual(model.backend, "auto")
 
     def test_invalid_parameters(self):
         """Test parameter validation."""
@@ -136,6 +140,7 @@ class TestRandomCutForest(unittest.TestCase):
             sample_size=20,
             warm_up=10,
             seed=7,
+            backend="python",
         )
         for i in range(200):
             model.learn_one({"x": float(i), "y": float(i * 2)})
@@ -172,8 +177,8 @@ class TestRandomCutForest(unittest.TestCase):
             np.asarray([0.0, 0.1]),
             np.asarray([3.0, 3.0]),
         ]
-        preview_tree = _RandomCutTree(np.random.default_rng(42))
-        reference_tree = _RandomCutTree(np.random.default_rng(42))
+        preview_tree = _RandomCutTree(Rng(42))
+        reference_tree = _RandomCutTree(Rng(42))
         for point_id, point in enumerate(points):
             preview_tree.insert(point_id, point)
             reference_tree.insert(point_id, point)
@@ -189,8 +194,8 @@ class TestRandomCutForest(unittest.TestCase):
 
     def test_tree_score_preview_restores_rng_state(self):
         """Scoring must not change the random cuts used by future inserts."""
-        scored_tree = _RandomCutTree(np.random.default_rng(7))
-        control_tree = _RandomCutTree(np.random.default_rng(7))
+        scored_tree = _RandomCutTree(Rng(7))
+        control_tree = _RandomCutTree(Rng(7))
         for point_id in range(8):
             point = np.asarray([float(point_id), float(point_id % 3)])
             scored_tree.insert(point_id, point)
@@ -240,9 +245,9 @@ class TestRandomCutForest(unittest.TestCase):
         for i in range(40):
             model.learn_one({"x": float(i), "y": float(i + 1)})
 
-        self.assertTrue(model._ready)
+        self.assertTrue(model.readiness.ready)
         model.reset()
-        self.assertFalse(model._ready)
+        self.assertFalse(model.readiness.ready)
         self.assertEqual(model.score_one({"x": 1.0, "y": 2.0}), 0.0)
 
     def test_repr_contains_key_config(self):
@@ -291,7 +296,7 @@ class TestRandomCutForestExactness(unittest.TestCase):
             expected = int(np.searchsorted(values, target, side="right"))
             self.assertEqual(found[row], expected, msg=f"row {row}")
 
-    def test_weighted_choice_matches_generator_choice(self):
+    def test_weighted_choice_matches_rng_choice(self):
         source = np.random.default_rng(6)
         for trial in range(300):
             first = source.normal(size=1 + trial % 9)
@@ -305,16 +310,14 @@ class TestRandomCutForestExactness(unittest.TestCase):
             if total <= 0.0:
                 continue
             seed = int(source.integers(2**32))
-            reference = np.random.default_rng(seed)
-            emulated = np.random.default_rng(seed)
+            reference = Rng(seed)
+            emulated = Rng(seed)
 
             expected = int(reference.choice(diffs.size, p=diffs / total))
             chosen = _weighted_choice(emulated, diffs / total)
 
             self.assertEqual(chosen, expected)
-            self.assertEqual(
-                emulated.bit_generator.state, reference.bit_generator.state
-            )
+            self.assertEqual(emulated.state, reference.state)
 
     def test_learning_a_scored_point_matches_learning_it_directly(self):
         for kind in ("gaussian", "grid"):
@@ -322,7 +325,12 @@ class TestRandomCutForestExactness(unittest.TestCase):
                 events = score_sequences.make_stream(
                     seed=7, n_events=260, n_features=3, kind=kind
                 )
-                params = {"n_trees": 6, "sample_size": 24, "warm_up": 4}
+                params = {
+                    "n_trees": 6,
+                    "sample_size": 24,
+                    "warm_up": 4,
+                    "backend": "python",
+                }
                 scored = RandomCutForest(**params, seed=8)
                 learned = RandomCutForest(**params, seed=8)
                 scored_elsewhere = RandomCutForest(**params, seed=8)
@@ -341,7 +349,9 @@ class TestRandomCutForestExactness(unittest.TestCase):
 
     def test_branch_boxes_bound_their_points(self):
         events = score_sequences.make_stream(seed=11, n_events=400, n_features=3)
-        model = RandomCutForest(n_trees=3, sample_size=30, warm_up=5, seed=12)
+        model = RandomCutForest(
+            n_trees=3, sample_size=30, warm_up=5, seed=12, backend="python"
+        )
         for event in events:
             model.score_one(event)
             model.learn_one(event)
@@ -358,7 +368,9 @@ class TestRandomCutForestExactness(unittest.TestCase):
 
     def test_pickles_leave_out_the_plan(self):
         events = score_sequences.make_stream(seed=9, n_events=80, n_features=2)
-        model = RandomCutForest(n_trees=4, sample_size=20, warm_up=5, seed=10)
+        model = RandomCutForest(
+            n_trees=4, sample_size=20, warm_up=5, seed=10, backend="python"
+        )
         for event in events[:60]:
             model.learn_one(event)
         before = pickle.dumps(model)
@@ -372,6 +384,106 @@ class TestRandomCutForestExactness(unittest.TestCase):
         model.learn_one(events[60])
         restored.learn_one(events[60])
         self.assertEqual(_forest_shape(restored), _forest_shape(model))
+
+
+class TestRandomCutForestBackend(unittest.TestCase):
+    """Backend selection, and the portable state that pickles hold."""
+
+    params = {"n_trees": 5, "sample_size": 24, "warm_up": 6, "seed": 3}
+
+    def test_invalid_backend_is_rejected(self):
+        for value in ("Rust", "numba", None, 1):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                RandomCutForest(backend=value)  # type: ignore[arg-type]
+
+    def test_rust_without_aberrant_rs_raises_and_auto_falls_back(self):
+        with mock.patch.object(backend, "rust_module", return_value=None):
+            with self.assertRaisesRegex(ImportError, r"aberrant\[rust\]"):
+                RandomCutForest(backend="rust")
+            self.assertEqual(RandomCutForest().active_backend, "python")
+        self.assertEqual(RandomCutForest(backend="python").active_backend, "python")
+
+    def test_other_aberrant_rs_versions_warn_and_are_not_used(self):
+        stale = types.SimpleNamespace(__version__="0.0.1")
+        with (
+            mock.patch.object(backend.importlib, "import_module", return_value=stale),
+            self.assertWarnsRegex(RuntimeWarning, "does not match"),
+        ):
+            self.assertIsNone(backend.rust_module.__wrapped__())
+        with mock.patch.object(
+            backend.importlib, "import_module", side_effect=ImportError
+        ):
+            self.assertIsNone(backend.rust_module.__wrapped__())
+
+    def test_repr_shows_backend_only_when_chosen(self):
+        self.assertNotIn("backend", repr(RandomCutForest()))
+        self.assertIn("backend='python'", repr(RandomCutForest(backend="python")))
+
+    def test_portable_state_round_trip_continues_exactly(self):
+        for shingle in (1, 3):
+            events = score_sequences.make_stream(seed=4, n_events=120, n_features=2)
+            params = {**self.params, "shingle_size": shingle, "backend": "python"}
+            # Restore after nothing, a partial shingle, warm-up and eviction.
+            for stop in (0, 1, 2, 10, 60):
+                with self.subTest(shingle=shingle, stop=stop):
+                    model = RandomCutForest(**params)
+                    for event in events[:stop]:
+                        model.learn_one(event)
+                    restored = RandomCutForest(**params)
+                    restored._schema = copy.deepcopy(model._schema)
+                    restored._import_state(model._export_state())
+                    self.assertEqual(_forest_shape(restored), _forest_shape(model))
+                    for event in events[stop:]:
+                        self.assertEqual(
+                            restored.score_one(event), model.score_one(event)
+                        )
+                        self.assertEqual(restored.readiness, model.readiness)
+                        model.learn_one(event)
+                        restored.learn_one(event)
+                    self.assertEqual(_forest_shape(restored), _forest_shape(model))
+
+    def test_unseeded_pickles_continue_exactly(self):
+        events = score_sequences.make_stream(seed=6, n_events=90, n_features=3)
+        model = RandomCutForest(n_trees=4, sample_size=20, warm_up=5)
+        for event in events[:40]:
+            model.learn_one(event)
+        restored = pickle.loads(pickle.dumps(model))
+        for event in events[40:]:
+            self.assertEqual(restored.score_one(event), model.score_one(event))
+            model.learn_one(event)
+            restored.learn_one(event)
+
+    def test_inconsistent_state_is_rejected(self):
+        events = score_sequences.make_stream(seed=5, n_events=40, n_features=2)
+        model = RandomCutForest(**self.params, backend="python")
+        for event in events:
+            model.learn_one(event)
+        state = model._export_state()
+
+        def tree_edit(key, value):
+            def edit(s):
+                s["trees"][1][key] = value
+
+            return edit
+
+        edits = {
+            "trees": lambda s: s["trees"].pop(),
+            "window": lambda s: s.update(window=25),
+            "history": lambda s: s.update(history=s["history"][:-8]),
+            "not finite": lambda s: s.update(history=np.full(2, np.nan).tobytes()),
+            "leaves": tree_edit("leaves", np.zeros(24, dtype="<i8").tobytes()),
+            "sizes": tree_edit("size", np.ones(1, dtype="<i8").tobytes()),
+            "out of range": tree_edit("leaves", np.full(24, -1, dtype="<i8").tobytes()),
+        }
+        for name, edit in edits.items():
+            with self.subTest(edit=name):
+                broken = copy.deepcopy(state)
+                edit(broken)
+                target = RandomCutForest(**self.params, backend="python")
+                before = _forest_shape(target)
+                with self.assertRaises(ValueError):
+                    target._import_state(broken)
+                self.assertEqual(_forest_shape(target), before)
 
 
 if __name__ == "__main__":

@@ -8,6 +8,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from aberrant._utils.rng import Rng
 from aberrant._utils.validation import FeatureSchema, coerce_integer_count
 from aberrant.base.model import BaseModel
 from aberrant.base.readiness import Readiness
@@ -50,7 +51,7 @@ class _NumpyAutoencoder:
     input_dim: int
     hidden_dim: int
     learning_rate: float
-    rng: np.random.Generator
+    rng: Rng
 
     def __post_init__(self) -> None:
         if self.input_dim <= 0:
@@ -212,7 +213,7 @@ class OnlineAutoencoderEnsemble(BaseModel):
 
     def _reset_state(self) -> None:
         """Reset learned state while preserving hyperparameters."""
-        self.rng = np.random.default_rng(self.seed)
+        self.rng = Rng(self.seed)
         self._schema = FeatureSchema()
         self._phase = _PHASE_FEATURE_MAP
 
@@ -313,13 +314,13 @@ class OnlineAutoencoderEnsemble(BaseModel):
         return compressed
 
     @staticmethod
-    def _spawn_rng(parent: np.random.Generator) -> np.random.Generator:
+    def _spawn_rng(parent: Rng) -> Rng:
         """Spawn a deterministic child RNG from model RNG state."""
         seed = int(parent.integers(0, np.iinfo(np.int32).max))
-        return np.random.default_rng(seed)
+        return Rng(seed)
 
     def _create_detector(
-        self, groups: list[np.ndarray], rng: np.random.Generator
+        self, groups: list[np.ndarray], rng: Rng
     ) -> tuple[list[_NumpyAutoencoder], _NumpyAutoencoder]:
         """Create the ensemble and output autoencoders after feature mapping."""
         ensemble = []

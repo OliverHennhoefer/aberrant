@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from aberrant._utils.rng import Rng
 from aberrant._utils.validation import (
     NumericEventBoundary,
     PreparedFeatures,
@@ -137,7 +138,7 @@ class MStream(BaseModel):
         self._reset_state()
 
     def _reset_state(self) -> None:
-        self._rng = np.random.default_rng(self.seed)
+        self._rng = Rng(self.seed)
         self._row_index = np.arange(self.n_hashes, dtype=np.intp)
         n_record_bits = math.ceil(math.log2(self.sketch_width))
         self._bit_weights = np.left_shift(

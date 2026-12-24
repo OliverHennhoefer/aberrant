@@ -9,6 +9,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from aberrant._utils.rng import Rng
 from aberrant._utils.validation import FeatureSchema, coerce_integer_count
 from aberrant.base.model import BaseModel
 from aberrant.base.readiness import Readiness
@@ -135,9 +136,7 @@ class MondrianTree:
     with exponential clocks over block extensions.
     """
 
-    def __init__(
-        self, selected_indices: np.ndarray, lifetime: float, rng: np.random.Generator
-    ) -> None:
+    def __init__(self, selected_indices: np.ndarray, lifetime: float, rng: Rng) -> None:
         self.selected_indices = selected_indices
         self.lifetime = lifetime
         self.rng = rng
@@ -464,7 +463,7 @@ class MondrianIsolationForest(BaseModel):
         self.seed = seed
         self.window_size = window_size
 
-        self.rng = np.random.default_rng(seed)
+        self.rng = Rng(seed)
         self.trees: list[MondrianTree] = []
         self._selected_indices: np.ndarray | None = None
         self.n_samples = 0
@@ -506,10 +505,7 @@ class MondrianIsolationForest(BaseModel):
         tree that fails stops there, and the trees after the first failing one
         keep their previous state, as they would after a tree-by-tree rebuild.
         """
-        kept = [
-            (tree.root, tree.n_samples, tree.rng.bit_generator.state)
-            for tree in self.trees
-        ]
+        kept = [(tree.root, tree.n_samples, tree.rng.state) for tree in self.trees]
         for tree in self.trees:
             tree.root = None
             tree.n_samples = 0
@@ -545,7 +541,7 @@ class MondrianIsolationForest(BaseModel):
             ):
                 tree.root = root
                 tree.n_samples = n_samples
-                tree.rng.bit_generator.state = rng_state
+                tree.rng.state = rng_state
             raise failures[first]
 
     def score_one(self, x: dict[str, float]) -> float:
@@ -586,7 +582,7 @@ class MondrianIsolationForest(BaseModel):
                 dtype=np.int64,
             )
             tree_seed = int(self.rng.integers(0, max_seed))
-            tree_rng = np.random.default_rng(tree_seed)
+            tree_rng = Rng(tree_seed)
             self.trees.append(MondrianTree(selected_indices, self.lifetime, tree_rng))
         self._selected_indices = np.array(
             [tree.selected_indices for tree in self.trees]

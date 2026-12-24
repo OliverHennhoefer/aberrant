@@ -1,0 +1,66 @@
+"""The optional Rust backend: ``aberrant_rs``, from the ``aberrant-rs`` package.
+
+Models with a Rust port take a ``backend`` parameter. ``"auto"`` uses Rust
+when ``aberrant_rs`` is installed in this aberrant's version and Python
+otherwise, ``"python"`` always uses Python and ``"rust"`` requires Rust. Both
+implementations return the same scores, bit for bit, so the choice changes
+speed only.
+"""
+
+from __future__ import annotations
+
+import functools
+import importlib
+import warnings
+from types import ModuleType
+from typing import Literal
+
+from aberrant import __version__
+
+Backend = Literal["auto", "python", "rust"]
+BACKENDS: tuple[Backend, ...] = ("auto", "python", "rust")
+
+
+@functools.cache
+def rust_module() -> ModuleType | None:
+    """Return ``aberrant_rs`` if it is installed in this aberrant's version.
+
+    A port must reproduce its Python model exactly, which only the matching
+    release promises, so another version warns once and is not used.
+    """
+    try:
+        module = importlib.import_module("aberrant_rs")
+    except ImportError:
+        return None
+    version = getattr(module, "__version__", None)
+    if version != __version__:
+        warnings.warn(
+            f"aberrant-rs {version} does not match aberrant {__version__}, so "
+            "models use their Python implementation; install "
+            "'aberrant[rust]' to get the matching version.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return None
+    return module
+
+
+def resolve_backend(backend: object) -> ModuleType | None:
+    """Return the Rust module a model with ``backend`` uses, or ``None``.
+
+    Raises:
+        ValueError: ``backend`` is not ``"auto"``, ``"python"`` or ``"rust"``.
+        ImportError: ``backend`` is ``"rust"`` and no matching
+            ``aberrant_rs`` is installed.
+    """
+    if not isinstance(backend, str) or backend not in BACKENDS:
+        raise ValueError(f"backend must be 'auto', 'python' or 'rust', got {backend!r}")
+    if backend == "python":
+        return None
+    module = rust_module()
+    if module is None and backend == "rust":
+        raise ImportError(
+            "backend='rust' needs aberrant-rs in the version of aberrant: "
+            "pip install 'aberrant[rust]'"
+        )
+    return module

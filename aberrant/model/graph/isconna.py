@@ -8,6 +8,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from aberrant._utils.rng import Rng
 from aberrant._utils.validation import EdgeEventBoundary, coerce_integer_count
 from aberrant.base.model import BaseModel
 from aberrant.base.readiness import Readiness
@@ -246,7 +247,7 @@ class ISCONNA(BaseModel):
             destination_key=self.destination_key,
             time_key=self.time_key,
         )
-        self._rng = np.random.default_rng(self.seed)
+        self._rng = Rng(self.seed)
         max_uint32 = np.iinfo(np.uint32).max
         self._hash_multipliers = self._rng.integers(
             1,

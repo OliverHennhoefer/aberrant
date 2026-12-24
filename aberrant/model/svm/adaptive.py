@@ -2,6 +2,7 @@ from collections import deque
 
 import numpy as np
 
+from aberrant._utils.rng import Rng
 from aberrant._utils.validation import (
     FeatureSchema,
     PreparedFeatures,
@@ -98,7 +99,7 @@ class AdaptiveOneClassSVM(BaseModel):
         self._feature_m2: np.ndarray | None = None
         self._stats_count = 0
 
-        self.rng = np.random.default_rng(seed)
+        self.rng = Rng(seed)
 
     def _prepare_raw_features(self, x: dict[str, float]) -> PreparedFeatures:
         """Validate and vectorize a raw feature dictionary without committing it."""

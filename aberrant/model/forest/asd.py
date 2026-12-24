@@ -8,6 +8,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from aberrant._utils.rng import Rng
 from aberrant._utils.validation import FeatureSchema, coerce_integer_count
 from aberrant.base.model import BaseModel
 from aberrant.base.readiness import Readiness
@@ -184,7 +185,7 @@ class ASDIsolationForest(BaseModel):
         self._samples_since_retrain = 0
         self._fits_completed = 0
         self._last_fit_window: np.ndarray | None = None
-        self.rng = np.random.default_rng(seed)
+        self.rng = Rng(seed)
 
     @staticmethod
     def _compute_c(n: int) -> float:
@@ -271,7 +272,7 @@ class ASDIsolationForest(BaseModel):
         if len(variable_features) == 0:
             return self._leaf(n_samples, current_height, nodes)
 
-        # Generator.choice draws one uniform index into the array.
+        # As choice(variable_features): one bounded index into the array.
         feature_index = int(
             variable_features[self.rng.integers(0, len(variable_features))]
         )
