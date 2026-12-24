@@ -122,19 +122,20 @@ vectors as well. NumPy's own generators are fine for test inputs.
 bindings, built with maturin into the separate module `aberrant_rs`. Python
 stays the reference: a port must reproduce it, which
 `tests/data/rng_vectors.json` and `tests/test_rng_rust.py` check for the
-random stream and `tests/test_random_cut_rust.py` for `RandomCutForest`,
-whose scores must match bit for bit. Python code that a port mirrors therefore
-adds in a fixed order: left-to-right loops or `np.add.accumulate`, not
-`np.sum`, `np.mean` or `sum()`, whose pairwise or compensated sums are hard to
-reproduce. None of this is needed for Python-only changes; the tests that use
-`aberrant_rs` skip without it. With a Rust toolchain (`rustup`):
+random stream and `tests/test_*_rust.py` check for `RandomCutForest`,
+`MondrianIsolationForest`, `OnlineIsolationForest`, and `XStream`. Python code
+that a port mirrors therefore adds in a fixed order: left-to-right loops or
+`np.add.accumulate`, not `np.sum`, `np.mean` or `sum()`, whose pairwise or
+compensated sums are hard to reproduce. None of this is needed for Python-only
+changes; the tests that use `aberrant_rs` skip without it. With a Rust
+toolchain (`rustup`):
 
 ```bash
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 uv sync --extra rust   # builds aberrant_rs; rebuilds when Rust files change
-uv run --extra rust python -m pytest tests/test_rng_rust.py tests/test_random_cut_rust.py -q
+uv run --extra rust python -m pytest tests/test_*_rust.py -q
 ```
 
 A plain `uv sync` removes `aberrant_rs` again. `aberrant-rs` is version-locked

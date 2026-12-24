@@ -193,7 +193,7 @@ class TestMondrianForest(unittest.TestCase):
 
     def test_feature_initialization_and_no_double_learn(self):
         """First sample should initialize features and be learned once per tree."""
-        forest = MondrianForest(n_trees=5, subspace_size=2, seed=42)
+        forest = MondrianForest(n_trees=5, subspace_size=2, seed=42, backend="python")
         first_point = {"c": 3.0, "a": 1.0, "b": 2.0}
 
         forest.learn_one(first_point)
@@ -205,14 +205,14 @@ class TestMondrianForest(unittest.TestCase):
 
     def test_subspace_size_adapts_to_feature_count(self):
         """Requested subspace should be clipped by feature dimensionality."""
-        forest = MondrianForest(n_trees=3, subspace_size=10, seed=42)
+        forest = MondrianForest(n_trees=3, subspace_size=10, seed=42, backend="python")
         forest.learn_one({"x": 1.0, "y": 2.0})
         self.assertTrue(all(len(tree.selected_indices) == 2 for tree in forest.trees))
         self.assertEqual(forest.subspace_size, 10)
 
     def test_reset_forgets_the_feature_count(self):
         """A reset forest samples its subspaces from the next stream's features."""
-        forest = MondrianForest(n_trees=3, subspace_size=10, seed=42)
+        forest = MondrianForest(n_trees=3, subspace_size=10, seed=42, backend="python")
         forest.learn_one({"x": 1.0, "y": 2.0})
         forest.reset()
         forest.learn_one(dict.fromkeys("abcdef", 1.0))
@@ -395,13 +395,20 @@ class TestMondrianForestExactness(unittest.TestCase):
                         )
                         row = level + rates.offset
                         self.assertEqual(rates.weights[row].tolist(), weights.tolist())
-                        self.assertEqual(rates.sums[row], float(np.sum(weights)))
+                        self.assertEqual(
+                            rates.sums[row], float(np.add.accumulate(weights)[-1])
+                        )
 
     def test_learning_a_scored_point_matches_learning_it_directly(self):
         for window_size in (None, 24):
             with self.subTest(window_size=window_size):
                 events = score_sequences.make_stream(seed=7, n_events=260, n_features=4)
-                params = {"n_trees": 6, "subspace_size": 3, "seed": 8}
+                params = {
+                    "n_trees": 6,
+                    "subspace_size": 3,
+                    "seed": 8,
+                    "backend": "python",
+                }
                 scored = MondrianForest(**params, window_size=window_size)
                 learned = MondrianForest(**params, window_size=window_size)
                 scored_elsewhere = MondrianForest(**params, window_size=window_size)
@@ -420,7 +427,9 @@ class TestMondrianForestExactness(unittest.TestCase):
 
     def test_forest_matches_lone_tree_insertions(self):
         events = score_sequences.make_stream(seed=9, n_events=200, n_features=3)
-        forest = MondrianForest(n_trees=5, subspace_size=2, lifetime=4.0, seed=10)
+        forest = MondrianForest(
+            n_trees=5, subspace_size=2, lifetime=4.0, seed=10, backend="python"
+        )
         forest.learn_one(events[0])
         trees = copy.deepcopy(forest.trees)
         for event in events[1:]:
@@ -437,7 +446,9 @@ class TestMondrianForestExactness(unittest.TestCase):
 
     def test_blocks_nest_and_bound_their_points(self):
         events = score_sequences.make_stream(seed=11, n_events=300, n_features=3)
-        model = MondrianForest(n_trees=3, subspace_size=3, lifetime=5.0, seed=12)
+        model = MondrianForest(
+            n_trees=3, subspace_size=3, lifetime=5.0, seed=12, backend="python"
+        )
         for event in events:
             model.score_one(event)
             model.learn_one(event)
@@ -462,7 +473,9 @@ class TestMondrianForestExactness(unittest.TestCase):
 
     def test_failed_rebuild_keeps_the_trees_after_the_failing_one(self):
         events = score_sequences.make_stream(seed=13, n_events=8, n_features=2)
-        model = MondrianForest(n_trees=4, subspace_size=2, window_size=4, seed=14)
+        model = MondrianForest(
+            n_trees=4, subspace_size=2, window_size=4, seed=14, backend="python"
+        )
         for event in events[:7]:
             model.learn_one(event)
         expected = copy.deepcopy(model)
@@ -502,7 +515,9 @@ class TestMondrianForestExactness(unittest.TestCase):
 
     def test_rebuild_where_every_tree_fails_raises_the_first_error(self):
         events = score_sequences.make_stream(seed=17, n_events=8, n_features=2)
-        model = MondrianForest(n_trees=3, subspace_size=2, window_size=4, seed=18)
+        model = MondrianForest(
+            n_trees=3, subspace_size=2, window_size=4, seed=18, backend="python"
+        )
         for event in events[:7]:
             model.learn_one(event)
         expected = copy.deepcopy(model)
@@ -541,7 +556,7 @@ class TestMondrianForestExactness(unittest.TestCase):
 
     def test_pickles_leave_out_the_plan(self):
         events = score_sequences.make_stream(seed=15, n_events=60, n_features=3)
-        model = MondrianForest(n_trees=3, subspace_size=2, seed=16)
+        model = MondrianForest(n_trees=3, subspace_size=2, seed=16, backend="python")
         for event in events:
             model.learn_one(event)
         before = pickle.dumps(model)

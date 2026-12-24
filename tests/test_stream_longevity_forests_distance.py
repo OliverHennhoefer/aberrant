@@ -61,7 +61,12 @@ def _mondrian_children(node):
 def test_mondrian_bounded_mode_replaces_history_and_population(pattern):
     window = 16
     model = MondrianIsolationForest(
-        n_trees=2, subspace_size=2, lifetime=8.0, seed=7, window_size=window
+        n_trees=2,
+        subspace_size=2,
+        lifetime=8.0,
+        seed=7,
+        window_size=window,
+        backend="python",
     )
     recent = deque(maxlen=window)
     for i in range(1600):
@@ -98,7 +103,9 @@ def test_mondrian_bounded_mode_replaces_history_and_population(pattern):
 
 
 def test_mondrian_lifetime_mode_remains_explicitly_unbounded():
-    model = MondrianIsolationForest(n_trees=1, subspace_size=1, lifetime=8, seed=1)
+    model = MondrianIsolationForest(
+        n_trees=1, subspace_size=1, lifetime=8, seed=1, backend="python"
+    )
     for i in range(512):
         model.learn_one({"x": float(i * 10)})
     assert model.window_size is None
@@ -162,6 +169,7 @@ def test_online_forest_long_turnover_has_bounded_membership_and_tree(
         subsample=subsample,
         window_size=24,
         seed=5,
+        backend="python",
     )
     for i in range(2000):
         point = {"x": float((i * 17) % 43), "y": float(i // 100)}
@@ -283,6 +291,7 @@ def test_xstream_key_churn_keeps_projection_cache_and_sketches_bounded():
         warm_up=7,
         max_feature_cache_size=5,
         seed=3,
+        backend="python",
     )
     for i in range(1500):
         model.learn_one({f"feature_{i}": float(i % 13)})
@@ -317,6 +326,7 @@ def test_xstream_large_window_counters_do_not_wrap_at_int32_limit():
         window_size=limit + 2,
         warm_up=1,
         seed=2,
+        backend="python",
     )
     model.learn_one({"x": 1.0})
     state = model._state
