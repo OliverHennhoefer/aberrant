@@ -1,12 +1,16 @@
 """Local Outlier Factor (LOF) anomaly detection model."""
 
+from __future__ import annotations
+
 import bisect
 import math
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 
+from aberrant._utils.backend import Backend, resolve_backend
 from aberrant._utils.validation import FeatureSchema, coerce_integer_count
+from aberrant.base._parameters import checked_state, versioned_state
 from aberrant.base.model import BaseModel
 from aberrant.base.readiness import Readiness
 
@@ -21,6 +25,11 @@ class LocalOutlierFactor(BaseModel):
 
     This implementation maintains a sliding window of observations and
     computes LOF scores on demand.
+
+    The optional ``aberrant-rs`` package, installed by ``aberrant[rust]``,
+    holds a Rust port of this model that runs many times faster and matches the
+    Python reference. ``backend`` picks the implementation; pickles restore
+    under either one.
 
     Note:
         Learning keeps a sorted list of up to ``2 * k`` nearest other window
@@ -38,6 +47,13 @@ class LocalOutlierFactor(BaseModel):
             Default is 1000.
         distance: Distance metric to use. Either "euclidean" or "manhattan".
             Default is "euclidean".
+        backend: ``"auto"`` uses the Rust port when the matching
+            ``aberrant-rs`` is installed and Python otherwise, ``"python"``
+            always uses Python, and ``"rust"`` requires the Rust port.
+
+    Raises:
+        ImportError: ``backend`` is ``"rust"`` and the matching
+            ``aberrant-rs`` is not installed.
 
     Examples:
         ```python
@@ -76,6 +92,7 @@ class LocalOutlierFactor(BaseModel):
         k: int = 10,
         window_size: int = 1000,
         distance: Literal["euclidean", "manhattan"] = "euclidean",
+        backend: Backend = "auto",
     ) -> None:
         k = coerce_integer_count(k, label="k", minimum=1)
         window_size = coerce_integer_count(window_size, label="window_size", minimum=1)
@@ -87,6 +104,7 @@ class LocalOutlierFactor(BaseModel):
         self.k = k
         self.window_size = window_size
         self.distance = distance
+        self.backend = backend
 
         self._reset_state()
 
@@ -117,15 +135,110 @@ class LocalOutlierFactor(BaseModel):
         # Per slot, the last listed distance, which new points must undercut
         # to enter an incomplete list.
         self._last = np.empty(0)
+        rust = resolve_backend(self.backend)
+        self._rust: Any = None
+        if rust is not None:
+            self._rust = rust.LocalOutlierFactor(
+                k=self.k,
+                window_size=self.window_size,
+                distance=self.distance,
+            )
+
+    @property
+    def active_backend(self) -> str:
+        """Return ``"rust"`` or ``"python"``, whichever ``backend`` resolved to."""
+        return "python" if self._rust is None else "rust"
+
+    def __getstate__(self) -> dict[str, Any]:
+        """Return parameters and portable state usable by either backend."""
+        return versioned_state(
+            {
+                "params": self.get_params(),
+                "schema": self._schema.names,
+                "lof": self._export_state(),
+            }
+        )
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Restore a pickle from either backend into this one's ``backend``."""
+        state = checked_state(self, state)
+        self.__dict__.update(state["params"])
+        self._reset_state()
+        schema = state["schema"]
+        if schema is not None:
+            self._schema._names = tuple(schema)
+        self._import_state(state["lof"])
+
+    def _export_state(self) -> dict[str, Any]:
+        """Return learned state in the portable layout both backends read."""
+        if self._rust is not None:
+            return dict(self._rust.export_state())
+        if self._n_points == 0:
+            dim = None if self._schema.names is None else len(self._schema.names)
+            return {"dim": dim, "window": b""}
+        order = (self._oldest + np.arange(self._n_points)) % self._n_points
+        rows = np.ascontiguousarray(self._window[:, order].T, dtype="<f8")
+        return {"dim": int(self._window.shape[0]), "window": rows.tobytes()}
+
+    def _import_state(self, state: dict[str, Any]) -> None:
+        """Replace learned state with one from ``_export_state``."""
+        if self._rust is not None:
+            self._rust.import_state(state)
+            return
+        for key in ("dim", "window"):
+            if key not in state:
+                raise ValueError(f"Invalid LOF state: missing '{key}'")
+        dim = state["dim"]
+        raw = np.frombuffer(state["window"], dtype="<f8")
+        if dim is None:
+            if raw.size:
+                raise ValueError(
+                    "Invalid LOF state: uninitialized LOF cannot hold window points"
+                )
+            self._n_points = 0
+            self._oldest = 0
+            self._window = np.empty((0, 0))
+            self._near = []
+            self._near_slots = []
+            self._holders = []
+            self._k_distances = []
+            self._complete = np.empty(0, dtype=bool)
+            self._last = np.empty(0)
+            return
+        d = int(dim)
+        if d <= 0 or raw.size % d != 0 or not np.isfinite(raw).all():
+            raise ValueError(
+                "Invalid LOF state: window does not hold finite d-wide points"
+            )
+        rows = raw.size // d
+        if rows > self.window_size:
+            raise ValueError("Invalid LOF state: window exceeds window_size")
+        self._n_points = rows
+        self._oldest = 0
+        self._window = np.ascontiguousarray(raw.reshape(rows, d).T, dtype=np.float64)
+        self._near = [[] for _ in range(rows)]
+        self._near_slots = [[] for _ in range(rows)]
+        self._holders = [set() for _ in range(rows)]
+        self._k_distances = [math.inf] * rows
+        self._complete = np.zeros(rows, dtype=bool)
+        self._last = np.full(rows, math.inf, dtype=np.float64)
+        with np.errstate(over="ignore"):
+            for slot in range(rows):
+                self._set_list(slot, self._distances(self._window[:, slot]))
 
     @property
     def n_points(self) -> int:
         """Number of points currently in the window."""
+        if self._rust is not None:
+            return int(self._rust.n_points)
         return self._n_points
 
     @property
     def readiness(self) -> Readiness:
         """Ready once the window holds ``k + 1`` events."""
+        if self._rust is not None:
+            ready, observed, required = self._rust.readiness
+            return Readiness(ready, observed, required)
         return Readiness.after(self._n_points, self.k + 1)
 
     def learn_one(self, x: dict[str, float]) -> None:
@@ -135,6 +248,14 @@ class LocalOutlierFactor(BaseModel):
         Args:
             x: Feature dictionary with string keys and float values.
         """
+        if self._rust is not None:
+            if self._schema.is_established:
+                self._rust.learn_values(self._schema.preview_values(x))
+                return
+            prepared = self._schema.preview(x)
+            self._rust.learn_values(prepared.values.tolist())
+            self._schema.commit(prepared)
+            return
         prepared = self._schema.preview(x)
         if self._n_points == self.window_size:
             slot = self._oldest
@@ -251,6 +372,9 @@ class LocalOutlierFactor(BaseModel):
         Returns:
             LOF score. Higher values indicate more anomalous points.
         """
+        if self._rust is not None:
+            values = self._schema.preview_values(x)
+            return float(self._rust.score_values(values))
         prepared = self._schema.preview(x)
 
         if not self.readiness.ready:

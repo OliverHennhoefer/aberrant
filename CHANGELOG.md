@@ -15,15 +15,17 @@ Semantic Versioning.
 - `backend="auto" | "python" | "rust"` (default `"auto"`) and
   `.active_backend` on all seven forest detectors (`ASDIsolationForest`,
   `HalfSpaceTrees`, `MondrianIsolationForest`, `OnlineIsolationForest`, `RHF`,
-  `RandomCutForest`, and `XStream`). `"auto"` uses the Rust port whenever a
-  matching `aberrant-rs` is installed and falls back to Python otherwise;
-  `"rust"` requires it. Both backends produce the same structures and scores
-  (bit for bit on `RandomCutForest` and `HalfSpaceTrees`, including
-  `HalfSpaceTrees.attribute_one`, and up to last-bit `log`/`pow` rounding on
-  the others).
-- Portable pickles for all seven forest detectors: pickles store a
-  backend-neutral state layout, so models pickled under Python or Rust restore
-  under either backend (with `backend="auto"`) and continue identically.
+  `RandomCutForest`, and `XStream`) and three distance detectors
+  (`CellNeighborhoodDetector`, `LocalOutlierFactor`, and `SDOStream`). `"auto"`
+  uses the Rust port whenever a matching `aberrant-rs` is installed and falls
+  back to Python otherwise; `"rust"` requires it. Both backends produce the
+  same structures and scores (bit for bit on `RandomCutForest`,
+  `HalfSpaceTrees` including `attribute_one`, and `CellNeighborhoodDetector`,
+  and up to last-bit `log`/`pow`/tie-order rounding on the others).
+- Portable pickles for all seven forest detectors and the three Rust-backed
+  distance detectors: pickles store a backend-neutral state layout, so models
+  pickled under Python or Rust restore under either backend (with
+  `backend="auto"`) and continue identically.
 
 ### Changed
 

@@ -30,7 +30,7 @@ benchmark datasets.
 | `eval` | The evaluation examples and scikit-learn metrics | `scikit-learn` |
 | `dl` | The user-supplied PyTorch `Autoencoder` | `torch` |
 | `faiss` | the FAISS backend of `KNN` | `faiss-cpu` |
-| `rust` | Optional Rust acceleration for all forest detectors (`ASDIsolationForest`, `HalfSpaceTrees`, `MondrianIsolationForest`, `OnlineIsolationForest`, `RHF`, `RandomCutForest`, `XStream`) | `aberrant-rs` |
+| `rust` | Optional Rust acceleration for all forest detectors (`ASDIsolationForest`, `HalfSpaceTrees`, `MondrianIsolationForest`, `OnlineIsolationForest`, `RHF`, `RandomCutForest`, `XStream`) and distance detectors (`CellNeighborhoodDetector`, `LocalOutlierFactor`, `SDOStream`) | `aberrant-rs` |
 | `all` | `eval`, `dl` and `faiss` together | `scikit-learn`, `torch`, `faiss-cpu` |
 
 Extras can be combined in one installation:
@@ -55,7 +55,9 @@ Extras can be combined in one installation:
     extra. `KNN(backend="faiss")` requires the `faiss` extra. Every detector in
     `aberrant.model.forest` (`ASDIsolationForest`, `HalfSpaceTrees`,
     `MondrianIsolationForest`, `OnlineIsolationForest`, `RHF`,
-    `RandomCutForest`, and `XStream`) defaults to `backend="auto"`, using
+    `RandomCutForest`, and `XStream`) and the non-FAISS detectors in
+    `aberrant.model.distance` (`CellNeighborhoodDetector`,
+    `LocalOutlierFactor`, and `SDOStream`) default to `backend="auto"`, using
     `aberrant-rs` when installed and falling back to Python otherwise;
     `backend="rust"` requires the `rust` extra. Core package imports do not
     import any optional dependency.

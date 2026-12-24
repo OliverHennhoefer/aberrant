@@ -129,6 +129,12 @@ paper's window-level outlier set; see the
 observer and exponential-fading structure described in the
 [SDOstream paper](https://www.esann.org/sites/default/files/proceedings/2020/ES2020-143.pdf).
 
+`CellNeighborhoodDetector`, `LocalOutlierFactor`, and `SDOStream` accept
+`backend="auto"` (default), `"python"`, or `"rust"`. With `aberrant[rust]`
+installed, `"auto"` delegates to `aberrant-rs` and reproduces the Python model;
+without it, `"auto"` uses Python and `"rust"` raises `ImportError`. Pickles
+store a portable state layout and restore under either backend.
+
 ### Sketch detectors
 
 | Class | Default score | Built-in warm-up | State policy |

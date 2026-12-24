@@ -167,11 +167,17 @@ jobs:
             tests/test_rng.py \
             tests/test_asd_rust.py \
             tests/test_halfspace_rust.py \
+            tests/test_lof_rust.py \
             tests/test_mondrian_rust.py \
+            tests/test_nets_rust.py \
             tests/test_online_rust.py \
             tests/test_random_cut_rust.py \
             tests/test_rhf_rust.py \
+            tests/test_sdostream_rust.py \
             tests/test_xstream_rust.py \
+            tests/models/test_distance_lof.py \
+            tests/models/test_distance_nets.py \
+            tests/models/test_distance_sdostream.py \
             tests/models/test_forest_asd.py \
             tests/models/test_forest_halfspace.py \
             tests/models/test_forest_mondrian.py \

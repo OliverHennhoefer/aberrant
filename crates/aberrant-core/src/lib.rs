@@ -5,5 +5,6 @@
 //! with the seeded random stream in [`rng`] and the Random Cut Forest in
 //! [`forest::random_cut`].
 
+pub mod distance;
 pub mod forest;
 pub mod rng;
