@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 from collections import OrderedDict, deque
-from dataclasses import dataclass, fields
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 
+from aberrant._utils.backend import Backend, resolve_backend
 from aberrant._utils.rng import Rng
 from aberrant._utils.validation import coerce_event_number, coerce_integer_count
+from aberrant.base._parameters import checked_state, versioned_state
 from aberrant.base.model import BaseModel
 from aberrant.base.readiness import Readiness
 from aberrant.exceptions import ValidationError
@@ -86,12 +89,6 @@ class _XStreamState:
         return self.completed_windows > 0
 
 
-# What a pickle leaves out of the state: what the chain parameters give, and
-# the sketches where the window points give them.
-_DERIVED = ("levels", "last_point", "last_cells")
-_SKETCHES = ("cms_current", "cms_reference")
-
-
 class XStream(BaseModel):
     """StreamHash and half-space-chain detector for evolving feature streams.
 
@@ -110,6 +107,11 @@ class XStream(BaseModel):
     points instead of the counters and counts the sketches again on loading.
     With the defaults that is 0.4 MB instead of 25 MB.
 
+    The optional ``aberrant-rs`` package, installed by ``aberrant[rust]``,
+    holds a Rust port of this model that produces the same sketches and scores
+    (up to last-bit ``log2`` and ``pow`` rounding) faster.
+    ``backend`` picks the implementation; pickles restore under either one.
+
     Args:
         k: Dimension of the StreamHash feature projection.
         n_chains: Number of independently sampled half-space chains.
@@ -127,6 +129,13 @@ class XStream(BaseModel):
             least-recently-used eviction. ``None`` disables this bound.
         seed: Seed for chain, shift, and sketch-hash generation. Feature-name
             projections are also derived deterministically from this seed.
+        backend: ``"auto"`` uses the Rust port when the matching
+            ``aberrant-rs`` is installed and Python otherwise, ``"python"``
+            always uses Python, and ``"rust"`` requires the Rust port.
+
+    Raises:
+        ImportError: ``backend`` is ``"rust"`` and the matching
+            ``aberrant-rs`` is not installed.
 
     References:
         Manzoor, E., Lamba, H., & Akoglu, L. (2018). xStream: Outlier
@@ -147,6 +156,7 @@ class XStream(BaseModel):
         density: float = 1.0 / 3.0,
         max_feature_cache_size: int | None = 10_000,
         seed: int | None = None,
+        backend: Backend = "auto",
     ) -> None:
         k = coerce_integer_count(k, label="k", minimum=1)
         n_chains = coerce_integer_count(n_chains, label="n_chains", minimum=1)
@@ -174,6 +184,7 @@ class XStream(BaseModel):
         self.density = density
         self.max_feature_cache_size = max_feature_cache_size
         self.seed = seed
+        self.backend = backend
 
         self._reset_state()
 
@@ -186,59 +197,257 @@ class XStream(BaseModel):
         self._feature_cache: OrderedDict[str, tuple[np.ndarray, np.ndarray]] = (
             OrderedDict()
         )
+        rust = resolve_backend(self.backend)
+        self._rust: Any = None
+        if rust is not None:
+            self._rust = rust.XStream(
+                k=self.k,
+                n_chains=self.n_chains,
+                depth=self.depth,
+                sketch_width=self.sketch_width,
+                n_hashes=self.n_hashes,
+                window_size=self.window_size,
+                warm_up=self.warm_up,
+                density=float(self.density),
+                max_feature_cache_size=self.max_feature_cache_size,
+                seed=self.seed,
+                rng_seed=self.rng.key[0],
+            )
+
+    @property
+    def active_backend(self) -> str:
+        """Return ``"rust"`` or ``"python"``, whichever ``backend`` resolved to."""
+        return "python" if self._rust is None else "rust"
 
     def __getstate__(self) -> dict[str, Any]:
-        """The state without sketches, which the window points reproduce."""
-        state = super().__getstate__()
-        if self._state is not None:
-            left_out: tuple[str, ...] = _DERIVED
-            if self._state.current_points is not None:
-                left_out += _SKETCHES
-            state["_state"] = None
-            state["_saved_state"] = {
-                field.name: getattr(self._state, field.name)
-                for field in fields(self._state)
-                if field.name not in left_out
+        """Return parameters and portable state without redundant sketches."""
+        return versioned_state(
+            {
+                "params": self.get_params(),
+                "xstream": self._export_state(),
             }
-        return state
+        )
 
     def __setstate__(self, state: dict[str, Any]) -> None:
-        """Restore the state and count both windows into fresh sketches."""
-        super().__setstate__(state)
-        self._feature_cache = OrderedDict()
-        saved = self.__dict__.pop("_saved_state", None)
-        if saved is not None:
-            self._state = self._restored(saved)
+        """Restore a pickle from either backend into this one's ``backend``."""
+        state = checked_state(self, state)
+        self.__dict__.update(state["params"])
+        self._reset_state()
+        self._import_state(state["xstream"])
 
-    def _restored(self, saved: dict[str, Any]) -> _XStreamState:
-        counted = saved["current_points"] is not None
-        if counted:
-            saved["cms_current"] = self._sketch()
-            saved["cms_reference"] = self._sketch()
-        state = _XStreamState(
-            levels=self._chain_levels(
-                saved["chain_dims"],
-                saved["shift"],
-                saved["deltamax"],
-                saved["hash_coeffs_mod"],
-                saved["hash_offsets_mod"],
-            ),
-            **saved,
+    def _export_state(self) -> dict[str, Any]:
+        """Return learned state in the portable layout both backends read."""
+        if self._rust is not None:
+            return dict(self._rust.export_state())
+        init_buffer = b"".join(row.astype("<f8").tobytes() for row in self._init_buffer)
+        inner: dict[str, Any] | None = None
+        if self._state is not None:
+            s = self._state
+            if s.current_points is not None and s.reference_points is not None:
+                cur_pts: bytes | None = (
+                    s.current_points[: s.samples_in_window].astype("<f8").tobytes()
+                )
+                ref_pts: bytes | None = (
+                    s.reference_points.astype("<f8").tobytes()
+                    if s.completed_windows > 0
+                    else b""
+                )
+                cms_cur: bytes | None = None
+                cms_ref: bytes | None = None
+            else:
+                cur_pts = None
+                ref_pts = None
+                cms_cur = s.cms_current.astype("<i8").tobytes()
+                cms_ref = s.cms_reference.astype("<i8").tobytes()
+            inner = {
+                "deltamax": s.deltamax.astype("<f8").tobytes(),
+                "chain_dims": s.chain_dims.astype("<i8").tobytes(),
+                "shift": s.shift.astype("<f8").tobytes(),
+                "hash_coeffs_mod": s.hash_coeffs_mod.astype("<i8").tobytes(),
+                "hash_offsets_mod": s.hash_offsets_mod.astype("<i8").tobytes(),
+                "current_points": cur_pts,
+                "reference_points": ref_pts,
+                "cms_current": cms_cur,
+                "cms_reference": cms_ref,
+                "samples_seen": s.samples_seen,
+                "samples_in_window": s.samples_in_window,
+                "completed_windows": s.completed_windows,
+            }
+        return {
+            "rng": self.rng.state,
+            "init_buffer": init_buffer,
+            "state": inner,
+        }
+
+    def _import_state(self, state: dict[str, Any]) -> None:
+        """Replace learned state with one from ``_export_state``."""
+        if self._rust is not None:
+            self._rust.import_state(state)
+            return
+        for key in ("rng", "init_buffer", "state"):
+            if key not in state:
+                raise ValueError(f"Invalid forest state: missing '{key}'")
+        init_values = np.frombuffer(state["init_buffer"], dtype="<f8")
+        if init_values.size % self.k != 0 or not np.isfinite(init_values).all():
+            raise ValueError("Invalid forest state: invalid init_buffer")
+        init_rows = init_values.size // self.k
+        if init_rows > self.warm_up:
+            raise ValueError("Invalid forest state: init_buffer exceeds warm_up")
+        inner = state["state"]
+        restored: _XStreamState | None = None
+        if inner is not None:
+            if init_rows != 0:
+                raise ValueError("Invalid forest state: non-empty init_buffer")
+            restored = self._import_chain_state(inner)
+        rng = copy.copy(self.rng)
+        gen_state, inc = state["rng"]
+        rng.state = (int(gen_state), int(inc))
+        self.rng = rng
+        self._init_buffer = deque(
+            init_values.reshape(init_rows, self.k).astype(np.float64),
+            maxlen=self.warm_up,
         )
-        if counted:
-            assert state.current_points is not None
-            assert state.reference_points is not None
-            windows = [
-                (state.cms_current, state.current_points[: state.samples_in_window])
-            ]
-            if state.reference_ready:
-                windows.append((state.cms_reference, state.reference_points))
-            for sketch, points in windows:
+        self._state = restored
+        self._feature_cache = OrderedDict()
+
+    def _import_chain_state(self, inner: dict[str, Any]) -> _XStreamState:
+        for key in (
+            "deltamax",
+            "chain_dims",
+            "shift",
+            "hash_coeffs_mod",
+            "hash_offsets_mod",
+            "current_points",
+            "reference_points",
+            "cms_current",
+            "cms_reference",
+            "samples_seen",
+            "samples_in_window",
+            "completed_windows",
+        ):
+            if key not in inner:
+                raise ValueError(f"Invalid forest state: missing '{key}'")
+        deltamax = np.frombuffer(inner["deltamax"], dtype="<f8").astype(np.float64)
+        chain_dims = np.frombuffer(inner["chain_dims"], dtype="<i8").astype(np.int32)
+        shift = np.frombuffer(inner["shift"], dtype="<f8").astype(np.float64)
+        hash_coeffs_mod = np.frombuffer(inner["hash_coeffs_mod"], dtype="<i8").astype(
+            np.int64
+        )
+        hash_offsets_mod = np.frombuffer(inner["hash_offsets_mod"], dtype="<i8").astype(
+            np.int64
+        )
+        samples_seen = int(inner["samples_seen"])
+        samples_in_window = int(inner["samples_in_window"])
+        completed_windows = int(inner["completed_windows"])
+        if (
+            deltamax.size != self.k
+            or not np.isfinite(deltamax).all()
+            or (deltamax <= 0.0).any()
+            or chain_dims.size != self.n_chains * self.depth
+            or (chain_dims < 0).any()
+            or (chain_dims >= self.k).any()
+            or shift.size != self.n_chains * self.k
+            or not np.isfinite(shift).all()
+            or hash_coeffs_mod.size != self.n_hashes * self.k
+            or (hash_coeffs_mod < 0).any()
+            or (hash_coeffs_mod >= self.sketch_width).any()
+            or hash_offsets_mod.size != self.n_chains * self.depth * self.n_hashes
+            or (hash_offsets_mod < 0).any()
+            or (hash_offsets_mod >= self.sketch_width).any()
+            or not 0 <= samples_in_window < self.window_size
+        ):
+            raise ValueError("Invalid forest state: initialized parameters mismatch")
+        chain_dims_2d = chain_dims.reshape(self.n_chains, self.depth)
+        shift_2d = shift.reshape(self.n_chains, self.k)
+        hash_coeffs_2d = hash_coeffs_mod.reshape(self.n_hashes, self.k)
+        hash_offsets_3d = hash_offsets_mod.reshape(
+            self.n_chains, self.depth, self.n_hashes
+        )
+        levels = self._chain_levels(
+            chain_dims_2d, shift_2d, deltamax, hash_coeffs_2d, hash_offsets_3d
+        )
+        cms_current = self._sketch()
+        cms_reference = self._sketch()
+        if (
+            inner["current_points"] is not None
+            and inner["reference_points"] is not None
+        ):
+            cur_vals = np.frombuffer(inner["current_points"], dtype="<f8")
+            ref_vals = np.frombuffer(inner["reference_points"], dtype="<f8")
+            expected_ref = self.window_size * self.k if completed_windows > 0 else 0
+            if (
+                cur_vals.size != samples_in_window * self.k
+                or ref_vals.size != expected_ref
+                or not np.isfinite(cur_vals).all()
+                or not np.isfinite(ref_vals).all()
+            ):
+                raise ValueError("Invalid forest state: window points mismatch")
+            keeps = self.window_size * self.k * 8 <= cms_current.nbytes
+            cur_pts = np.zeros((self.window_size, self.k)) if keeps else None
+            ref_pts = np.zeros((self.window_size, self.k)) if keeps else None
+            cur_rows = cur_vals.reshape(samples_in_window, self.k).astype(np.float64)
+            ref_rows = (
+                ref_vals.reshape(self.window_size, self.k).astype(np.float64)
+                if completed_windows > 0
+                else np.empty((0, self.k))
+            )
+            if cur_pts is not None and ref_pts is not None:
+                cur_pts[:samples_in_window] = cur_rows
+                if completed_windows > 0:
+                    ref_pts[:] = ref_rows
+            restored = _XStreamState(
+                deltamax=deltamax,
+                chain_dims=chain_dims_2d,
+                shift=shift_2d,
+                cms_current=cms_current,
+                cms_reference=cms_reference,
+                hash_coeffs_mod=hash_coeffs_2d,
+                hash_offsets_mod=hash_offsets_3d,
+                levels=levels,
+                current_points=cur_pts,
+                reference_points=ref_pts,
+                samples_seen=samples_seen,
+                samples_in_window=samples_in_window,
+                completed_windows=completed_windows,
+            )
+            for sketch, rows in (
+                (restored.cms_current, cur_rows),
+                (restored.cms_reference, ref_rows),
+            ):
                 flat = sketch.reshape(-1)
-                for point in points:
-                    flat[self._sketch_cells(state, point)] += 1
-            state.last_cells = None
-        return state
+                for point in rows:
+                    flat[self._sketch_cells(restored, point)] += 1
+            restored.last_cells = None
+            return restored
+        if inner["cms_current"] is not None and inner["cms_reference"] is not None:
+            cc = np.frombuffer(inner["cms_current"], dtype="<i8")
+            cr = np.frombuffer(inner["cms_reference"], dtype="<i8")
+            if (
+                cc.size != cms_current.size
+                or cr.size != cms_reference.size
+                or (cc < 0).any()
+                or (cc > self.window_size).any()
+                or (cr < 0).any()
+                or (cr > self.window_size).any()
+            ):
+                raise ValueError("Invalid forest state: invalid sketch counters")
+            dtype = _counter_dtype(self.window_size)
+            return _XStreamState(
+                deltamax=deltamax,
+                chain_dims=chain_dims_2d,
+                shift=shift_2d,
+                cms_current=cc.astype(dtype).reshape(cms_current.shape),
+                cms_reference=cr.astype(dtype).reshape(cms_reference.shape),
+                hash_coeffs_mod=hash_coeffs_2d,
+                hash_offsets_mod=hash_offsets_3d,
+                levels=levels,
+                current_points=None,
+                reference_points=None,
+                samples_seen=samples_seen,
+                samples_in_window=samples_in_window,
+                completed_windows=completed_windows,
+            )
+        raise ValueError("Invalid forest state: lacks both window points and sketches")
 
     def _sketch(self) -> np.ndarray:
         """Empty counters for one window."""
@@ -255,6 +464,17 @@ class XStream(BaseModel):
             if not isinstance(key, str):
                 raise ValidationError("All feature keys must be strings")
             coerce_event_number(value, label=f"Feature '{key}'")
+
+    @staticmethod
+    def _validate_items(x: dict[str, float]) -> list[tuple[str, float]]:
+        if not x:
+            raise ValidationError("Input dictionary cannot be empty")
+        items: list[tuple[str, float]] = []
+        for key, value in x.items():
+            if not isinstance(key, str):
+                raise ValidationError("All feature keys must be strings")
+            items.append((key, coerce_event_number(value, label=f"Feature '{key}'")))
+        return items
 
     def _feature_seed(self, feature: str) -> int:
         seed_prefix = "none" if self.seed is None else str(self.seed)
@@ -486,6 +706,9 @@ class XStream(BaseModel):
     @property
     def readiness(self) -> Readiness:
         """Ready once a complete reference window exists."""
+        if self._rust is not None:
+            ready, observed, required = self._rust.readiness
+            return Readiness(ready, observed, required)
         state = self._state
         if state is None:
             return Readiness(
@@ -499,6 +722,9 @@ class XStream(BaseModel):
 
     def learn_one(self, x: dict[str, float]) -> None:
         """Update model state with one sample."""
+        if self._rust is not None:
+            self._rust.learn_items(self._validate_items(x))
+            return
         self._validate_input(x)
         y = self._project_one(x)
         state = self._state
@@ -518,11 +744,17 @@ class XStream(BaseModel):
         else:
             best = level_scores.argmin(axis=0)
             chain_scores = levels.chain_scores[best, minimum[best, levels.chains]]
-        score = float(np.mean(chain_scores))
+        # Sum left to right so the Rust port adds in the same order.
+        total = 0.0
+        for value in chain_scores.tolist():
+            total += value
+        score = total / len(chain_scores)
         return min(max(score, 0.0), 1.0)
 
     def score_one(self, x: dict[str, float]) -> float:
         """Return an anomaly score in ``[0, 1]`` without learning."""
+        if self._rust is not None:
+            return float(self._rust.score_items(self._validate_items(x)))
         self._validate_input(x)
         state = self._state
         if state is None or not state.reference_ready:

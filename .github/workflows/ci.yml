@@ -166,7 +166,13 @@ jobs:
             tests/test_rng_rust.py \
             tests/test_rng.py \
             tests/test_random_cut_rust.py \
+            tests/test_mondrian_rust.py \
+            tests/test_online_rust.py \
+            tests/test_xstream_rust.py \
             tests/models/test_forest_random_cut.py \
+            tests/models/test_forest_mondrian.py \
+            tests/models/test_forest_online.py \
+            tests/models/test_forest_xstream.py \
             tests/test_persistence.py \
             -q
 

@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import copy
 import math
 from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 
+from aberrant._utils.backend import Backend, resolve_backend
 from aberrant._utils.rng import Rng
 from aberrant._utils.validation import FeatureSchema, coerce_integer_count
+from aberrant.base._parameters import checked_state, versioned_state
 from aberrant.base.model import BaseModel
 from aberrant.base.readiness import Readiness
 
@@ -382,7 +386,8 @@ def _bottom_rates(
     below: list[bool] = (lower.max(axis=1) > 0.0).tolist()
     above: list[bool] = (upper.max(axis=1) > 0.0).tolist()
     weights = np.add(lower, upper, out=lower)
-    sums = weights.sum(axis=1)
+    # Sum left to right rather than pairwise so ports match bit for bit.
+    sums = np.add.accumulate(weights, axis=1)[:, -1]
     outside = np.concatenate(([0], np.cumsum(sums > 0.0))).tolist()
     sum_list = sums.tolist()
 
@@ -405,6 +410,153 @@ class _Plan:
     paths: list[list[MondrianNode]]
 
 
+# Portable state ---------------------------------------------------------------
+#
+# Pickles hold learned state in one layout that both implementations read and
+# write, so a pickle restores under either backend. Each tree lists its blocks
+# in preorder (branch, left subtree, right subtree) as little-endian arrays.
+
+
+def _int_bytes(values: Sequence[int]) -> bytes:
+    """Return ``values`` as little-endian ``int64`` bytes."""
+    return np.array(values, dtype="<i8").tobytes()
+
+
+def _export_tree(tree: MondrianTree, sub: int) -> dict[str, Any]:
+    """Return ``tree`` in the portable layout."""
+    order: list[MondrianNode] = []
+    stack: list[MondrianNode] = [] if tree.root is None else [tree.root]
+    while stack:
+        node = stack.pop()
+        order.append(node)
+        if isinstance(node, MondrianBranch):
+            stack.append(node.right_child)
+            stack.append(node.left_child)
+    split_features = [
+        node.split_feature if isinstance(node, MondrianBranch) else -1 for node in order
+    ]
+    split_thresholds = [
+        node.split_threshold if isinstance(node, MondrianBranch) else 0.0
+        for node in order
+    ]
+    split_times = [node.split_time for node in order]
+    counts = [node.count for node in order]
+    mins = (
+        np.array([node.min for node in order], dtype="<f8").reshape(len(order), sub)
+        if order
+        else np.empty((0, sub), dtype="<f8")
+    )
+    maxs = (
+        np.array([node.max for node in order], dtype="<f8").reshape(len(order), sub)
+        if order
+        else np.empty((0, sub), dtype="<f8")
+    )
+    return {
+        "rng": tree.rng.state,
+        "selected_indices": np.asarray(tree.selected_indices, dtype="<i8").tobytes(),
+        "n_samples": tree.n_samples,
+        "split_feature": _int_bytes(split_features),
+        "split_threshold": np.array(split_thresholds, dtype="<f8").tobytes(),
+        "split_time": np.array(split_times, dtype="<f8").tobytes(),
+        "count": _int_bytes(counts),
+        "min": mins.tobytes(),
+        "max": maxs.tobytes(),
+    }
+
+
+def _import_tree(
+    state: dict[str, Any], dim: int, sub: int, lifetime: float
+) -> MondrianTree:
+    """Build a ``MondrianTree`` from a portable state dict."""
+    selected = np.frombuffer(state["selected_indices"], dtype="<i8").astype(np.int64)
+    if selected.size != sub or (selected < 0).any() or (selected >= dim).any():
+        raise ValueError("Invalid forest state: selected_indices do not fit dim")
+    rng = Rng(0)
+    gen_state, inc = state["rng"]
+    rng.state = (int(gen_state), int(inc))
+    tree = MondrianTree(selected.copy(), lifetime, rng)
+    n_samples = int(state["n_samples"])
+    split_features = np.frombuffer(state["split_feature"], dtype="<i8").tolist()
+    split_thresholds = np.frombuffer(state["split_threshold"], dtype="<f8").tolist()
+    split_times = np.frombuffer(state["split_time"], dtype="<f8").tolist()
+    counts = np.frombuffer(state["count"], dtype="<i8").tolist()
+    n = len(counts)
+    if len(split_features) != n or len(split_thresholds) != n or len(split_times) != n:
+        raise ValueError("Invalid forest state: tree arrays differ in length")
+    if n == 0:
+        if n_samples != 0:
+            raise ValueError("Invalid forest state: empty tree with non-zero count")
+        return tree
+    mins = np.frombuffer(state["min"], dtype="<f8").reshape(n, sub)
+    maxs = np.frombuffer(state["max"], dtype="<f8").reshape(n, sub)
+    if not np.isfinite(mins).all() or not np.isfinite(maxs).all():
+        raise ValueError("Invalid forest state: tree bounds are not finite")
+    if any(math.isnan(t) for t in split_times):
+        raise ValueError("Invalid forest state: split_time holds NaN")
+    tree.root = _rebuild_mondrian_nodes(
+        split_features=split_features,
+        split_thresholds=split_thresholds,
+        split_times=split_times,
+        counts=counts,
+        mins=mins,
+        maxs=maxs,
+        sub=sub,
+    )
+    if tree.root.count != n_samples:
+        raise ValueError("Invalid forest state: root count differs from tree n_samples")
+    tree.n_samples = n_samples
+    return tree
+
+
+def _rebuild_mondrian_nodes(
+    *,
+    split_features: list[int],
+    split_thresholds: list[float],
+    split_times: list[float],
+    counts: list[int],
+    mins: np.ndarray,
+    maxs: np.ndarray,
+    sub: int,
+) -> MondrianNode:
+    """Reconstruct a Mondrian tree iteratively from reverse preorder."""
+    stack: list[MondrianNode] = []
+    for index in reversed(range(len(counts))):
+        count = counts[index]
+        if count <= 0:
+            raise ValueError("Invalid forest state: a node has count <= 0")
+        feature = split_features[index]
+        low = np.array(mins[index], dtype=np.float64)
+        high = np.array(maxs[index], dtype=np.float64)
+        node: MondrianNode
+        if feature < 0:
+            node = MondrianLeaf(low, high, count, split_times[index])
+        else:
+            if (
+                len(stack) < 2
+                or feature >= sub
+                or not math.isfinite(split_thresholds[index])
+            ):
+                raise ValueError("Invalid forest state: a branch is malformed")
+            left = stack.pop()
+            right = stack.pop()
+            if count != left.count + right.count:
+                raise ValueError("Invalid forest state: branch count mismatch")
+            node = MondrianBranch(
+                low,
+                high,
+                count,
+                split_times[index],
+                feature,
+                split_thresholds[index],
+                left,
+                right,
+            )
+        stack.append(node)
+    if len(stack) != 1:
+        raise ValueError("Invalid forest state: nodes do not form one tree")
+    return stack[0]
+
+
 class MondrianIsolationForest(BaseModel):
     """
     Online isolation forest built from Mondrian trees.
@@ -413,6 +565,11 @@ class MondrianIsolationForest(BaseModel):
     anomaly scoring uses Isolation Forest path-length normalization. The
     original Mondrian Forest is a supervised classification model and does not
     define this anomaly score, so this class is a custom hybrid.
+
+    The optional ``aberrant-rs`` package, installed by ``aberrant[rust]``,
+    holds a Rust port of this model that builds the same trees and scores
+    (up to last-bit ``log`` and ``pow`` rounding) many times faster.
+    ``backend`` picks the implementation; pickles restore under either one.
 
     Args:
         n_trees: Number of trees in the forest.
@@ -426,6 +583,13 @@ class MondrianIsolationForest(BaseModel):
             each tree contains at most ``2 * window_size - 1`` observations.
             ``None`` preserves lifetime learning, whose tree memory can grow
             without bound on expanding streams.
+        backend: ``"auto"`` uses the Rust port when the matching
+            ``aberrant-rs`` is installed and Python otherwise, ``"python"``
+            always uses Python, and ``"rust"`` requires the Rust port.
+
+    Raises:
+        ImportError: ``backend`` is ``"rust"`` and the matching
+            ``aberrant-rs`` is not installed.
 
     References:
         Lakshminarayanan, B., Roy, D. M., & Teh, Y. W. (2014). Mondrian
@@ -443,6 +607,7 @@ class MondrianIsolationForest(BaseModel):
         lifetime: float = 1.0,
         seed: int | None = None,
         window_size: int | None = None,
+        backend: Backend = "auto",
     ) -> None:
         n_trees = coerce_integer_count(n_trees, label="n_trees", minimum=1)
         subspace_size = coerce_integer_count(
@@ -450,7 +615,7 @@ class MondrianIsolationForest(BaseModel):
         )
         super().__init__()
 
-        if lifetime <= 0:
+        if lifetime <= 0 or math.isnan(lifetime):
             raise ValueError("lifetime must be positive")
         if window_size is not None:
             window_size = coerce_integer_count(
@@ -462,23 +627,141 @@ class MondrianIsolationForest(BaseModel):
         self.lifetime = lifetime
         self.seed = seed
         self.window_size = window_size
+        self.backend = backend
 
-        self.rng = Rng(seed)
+        self._reset_state()
+
+    def _reset_state(self) -> None:
+        """Initialize or clear learned state."""
+        self.rng = Rng(self.seed)
         self.trees: list[MondrianTree] = []
         self._selected_indices: np.ndarray | None = None
         self.n_samples = 0
         self._schema = FeatureSchema()
-        self._window: deque[np.ndarray] = deque(maxlen=window_size)
+        self._window: deque[np.ndarray] = deque(maxlen=self.window_size)
         self._planned: _Plan | None = None
+
+        rust = resolve_backend(self.backend)
+        self._rust: Any = None
+        if rust is not None:
+            self._rust = rust.MondrianIsolationForest(
+                n_trees=self.n_trees,
+                subspace_size=self.subspace_size,
+                lifetime=float(self.lifetime),
+                seed=self.rng.key[0],
+                window_size=self.window_size,
+            )
+
+    @property
+    def active_backend(self) -> str:
+        """Return ``"rust"`` or ``"python"``, whichever ``backend`` resolved to."""
+        return "python" if self._rust is None else "rust"
 
     @property
     def readiness(self) -> Readiness:
         """Ready once two events have been learned."""
+        if self._rust is not None:
+            ready, observed, required = self._rust.readiness
+            return Readiness(ready, observed, required)
         return Readiness(self.n_samples > 1 and bool(self.trees), self.n_samples, 2)
+
+    def __getstate__(self) -> dict[str, Any]:
+        """Return the parameters, schema and forest in the portable layout."""
+        return versioned_state(
+            {
+                "params": self.get_params(),
+                "schema": self._schema,
+                "forest": self._export_state(),
+            }
+        )
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Restore a pickle from either backend into this one's ``backend``."""
+        state = checked_state(self, state)
+        self.__dict__.update(state["params"])
+        self._reset_state()
+        self._schema = state["schema"]
+        self._import_state(state["forest"])
+
+    def _export_state(self) -> dict[str, Any]:
+        """Return learned state in the layout both backends read."""
+        if self._rust is not None:
+            return dict(self._rust.export_state())
+        names = self._schema.names
+        dim = None if names is None else len(names)
+        sub = 0 if dim is None else min(self.subspace_size, dim)
+        window = [row.astype("<f8").tobytes() for row in self._window]
+        return {
+            "dim": dim,
+            "rng": self.rng.state,
+            "n_samples": self.n_samples,
+            "window": b"".join(window),
+            "trees": [_export_tree(tree, sub) for tree in self.trees],
+        }
+
+    def _import_state(self, state: dict[str, Any]) -> None:
+        """Replace learned state with one from ``_export_state``."""
+        if self._rust is not None:
+            self._rust.import_state(state)
+            self.n_samples = int(self._rust.n_samples)
+            return
+        for key in ("dim", "rng", "n_samples", "window", "trees"):
+            if key not in state:
+                raise ValueError(f"Invalid forest state: missing '{key}'")
+        dim = state["dim"]
+        n_samples = int(state["n_samples"])
+        window_values = np.frombuffer(state["window"], dtype="<f8")
+        if dim is None:
+            if n_samples != 0 or state["trees"] or window_values.size:
+                raise ValueError("Invalid forest state: learned state without dim")
+            trees: list[MondrianTree] = []
+            window: deque[np.ndarray] = deque(maxlen=self.window_size)
+            selected_indices: np.ndarray | None = None
+        else:
+            dim = int(dim)
+            if dim <= 0 or len(state["trees"]) != self.n_trees:
+                raise ValueError("Invalid forest state: dim or tree count mismatch")
+            if self.window_size is None:
+                if window_values.size:
+                    raise ValueError("Invalid forest state: unexpected window data")
+                window = deque(maxlen=None)
+            else:
+                if (
+                    window_values.size % dim != 0
+                    or not np.isfinite(window_values).all()
+                ):
+                    raise ValueError("Invalid forest state: invalid window points")
+                rows = window_values.size // dim
+                if rows > self.window_size:
+                    raise ValueError("Invalid forest state: window exceeds window_size")
+                window = deque(
+                    window_values.reshape(rows, dim).astype(np.float64),
+                    maxlen=self.window_size,
+                )
+            sub = min(self.subspace_size, dim)
+            trees = [
+                _import_tree(tree_state, dim, sub, float(self.lifetime))
+                for tree_state in state["trees"]
+            ]
+            selected_indices = np.array([tree.selected_indices for tree in trees])
+        rng = copy.copy(self.rng)
+        gen_state, inc = state["rng"]
+        rng.state = (int(gen_state), int(inc))
+        self.rng = rng
+        self.n_samples = n_samples
+        self.trees = trees
+        self._selected_indices = selected_indices
+        self._window = window
+        self._planned = None
 
     def learn_one(self, x: dict[str, float]) -> None:
         """Update all trees with one feature dictionary."""
         prepared = self._schema.preview(x)
+        if self._rust is not None:
+            self._rust.learn_values(prepared.values.tolist())
+            self.n_samples += 1
+            self._schema.commit(prepared)
+            return
         planned, self._planned = self._planned, None
         if not self._schema.is_established:
             self._initialize_features(len(prepared.names))
@@ -546,6 +829,8 @@ class MondrianIsolationForest(BaseModel):
 
     def score_one(self, x: dict[str, float]) -> float:
         """Compute normalized anomaly score in [0, 1]."""
+        if self._rust is not None:
+            return float(self._rust.score_values(self._schema.preview_values(x)))
         prepared = self._schema.preview(x)
         if not self._schema.is_established or self.n_samples <= 1:
             return 0.0

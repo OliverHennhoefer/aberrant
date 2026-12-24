@@ -8,9 +8,12 @@ use pyo3::pymodule;
 /// Rust implementations of aberrant components, for testing and benchmarks.
 #[pymodule]
 mod aberrant_rs {
+    use aberrant_core::forest::mondrian;
+    use aberrant_core::forest::online;
     use aberrant_core::forest::random_cut as rcf;
+    use aberrant_core::forest::xstream;
     use aberrant_core::rng as core;
-    use pyo3::exceptions::PyValueError;
+    use pyo3::exceptions::{PyOverflowError, PyValueError};
     use pyo3::prelude::*;
     use pyo3::types::{PyBytes, PyDict, PyList, PyString};
     use std::borrow::Cow;
@@ -491,6 +494,604 @@ mod aberrant_rs {
                 self.inner.sample_size(),
                 self.inner.shingle_size(),
                 self.inner.warm_up(),
+            )
+        }
+    }
+
+    fn indices(item: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
+        ints(item)?
+            .into_iter()
+            .map(|value| {
+                usize::try_from(value)
+                    .map_err(|_| PyValueError::new_err("forest state indices must not be negative"))
+            })
+            .collect()
+    }
+
+    fn index_bytes(values: &[usize]) -> Vec<u8> {
+        values
+            .iter()
+            .flat_map(|&value| {
+                i64::try_from(value)
+                    .expect("indices fit in int64")
+                    .to_le_bytes()
+            })
+            .collect()
+    }
+
+    fn mondrian_error(error: mondrian::MondrianError) -> PyErr {
+        PyValueError::new_err(error.to_string())
+    }
+
+    /// The Rust port of `aberrant`'s `MondrianIsolationForest`.
+    #[pyclass(module = "aberrant_rs", name = "MondrianIsolationForest")]
+    struct MondrianIsolationForest {
+        inner: mondrian::MondrianIsolationForest,
+        seed: Option<u64>,
+    }
+
+    #[pymethods]
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "PyO3 converts Python sequences into owned vectors"
+    )]
+    impl MondrianIsolationForest {
+        #[new]
+        #[pyo3(signature = (*, n_trees = 100, subspace_size = 256, lifetime = 1.0, seed = None, window_size = None))]
+        fn new(
+            py: Python<'_>,
+            n_trees: usize,
+            subspace_size: usize,
+            lifetime: f64,
+            seed: Option<u64>,
+            window_size: Option<usize>,
+        ) -> PyResult<Self> {
+            let stream_seed = match seed {
+                Some(seed) => seed,
+                None => py
+                    .import("secrets")?
+                    .call_method1("randbits", (64,))?
+                    .extract()?,
+            };
+            let inner = mondrian::MondrianIsolationForest::new(
+                n_trees,
+                subspace_size,
+                lifetime,
+                stream_seed,
+                window_size,
+            )
+            .map_err(mondrian_error)?;
+            Ok(Self { inner, seed })
+        }
+
+        /// Update all trees with one event's values in feature order.
+        fn learn_values(&mut self, values: Vec<f64>) -> PyResult<()> {
+            self.inner.learn(&values).map_err(mondrian_error)
+        }
+
+        /// Compute anomaly score for one event's values in feature order.
+        fn score_values(&self, values: Vec<f64>) -> PyResult<f64> {
+            self.inner.score(&values).map_err(mondrian_error)
+        }
+
+        /// Export learned state in the portable layout shared with Python.
+        fn export_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+            let state = self.inner.export();
+            let trees = PyList::empty(py);
+            for tree in &state.trees {
+                let item = PyDict::new(py);
+                item.set_item("rng", tree.rng)?;
+                item.set_item(
+                    "selected_indices",
+                    PyBytes::new(py, &index_bytes(&tree.selected_indices)),
+                )?;
+                item.set_item("n_samples", tree.n_samples)?;
+                item.set_item(
+                    "split_feature",
+                    PyBytes::new(py, &int_bytes(&tree.split_feature)),
+                )?;
+                item.set_item(
+                    "split_threshold",
+                    PyBytes::new(py, &float_bytes(&tree.split_threshold)),
+                )?;
+                item.set_item(
+                    "split_time",
+                    PyBytes::new(py, &float_bytes(&tree.split_time)),
+                )?;
+                item.set_item("count", PyBytes::new(py, &count_bytes(&tree.count)))?;
+                item.set_item("min", PyBytes::new(py, &float_bytes(&tree.min)))?;
+                item.set_item("max", PyBytes::new(py, &float_bytes(&tree.max)))?;
+                trees.append(item)?;
+            }
+            let out = PyDict::new(py);
+            out.set_item("dim", state.dim)?;
+            out.set_item("rng", state.rng)?;
+            out.set_item("n_samples", state.n_samples)?;
+            out.set_item("window", PyBytes::new(py, &float_bytes(&state.window)))?;
+            out.set_item("trees", trees)?;
+            Ok(out)
+        }
+
+        /// Replace learned state with one from `export_state` or Python.
+        fn import_state(&mut self, state: &Bound<'_, PyDict>) -> PyResult<()> {
+            let trees = required(state, "trees")?
+                .cast::<PyList>()
+                .map_err(|_| PyValueError::new_err("forest state 'trees' must be a list"))?
+                .iter()
+                .map(|tree| {
+                    let tree = tree
+                        .cast::<PyDict>()
+                        .map_err(|_| PyValueError::new_err("forest state trees must be dicts"))?;
+                    Ok(mondrian::TreeState {
+                        rng: required(tree, "rng")?.extract()?,
+                        selected_indices: indices(&required(tree, "selected_indices")?)?,
+                        n_samples: required(tree, "n_samples")?.extract()?,
+                        split_feature: ints(&required(tree, "split_feature")?)?,
+                        split_threshold: floats(&required(tree, "split_threshold")?)?,
+                        split_time: floats(&required(tree, "split_time")?)?,
+                        count: counts(&required(tree, "count")?)?,
+                        min: floats(&required(tree, "min")?)?,
+                        max: floats(&required(tree, "max")?)?,
+                    })
+                })
+                .collect::<PyResult<Vec<_>>>()?;
+            let state = mondrian::ForestState {
+                dim: required(state, "dim")?.extract()?,
+                rng: required(state, "rng")?.extract()?,
+                n_samples: required(state, "n_samples")?.extract()?,
+                window: floats(&required(state, "window")?)?,
+                trees,
+            };
+            self.inner.import(&state).map_err(mondrian_error)
+        }
+
+        #[getter]
+        fn ready(&self) -> bool {
+            self.inner.ready()
+        }
+
+        #[getter]
+        fn readiness(&self) -> (bool, u64, u64) {
+            self.inner.readiness()
+        }
+
+        #[getter]
+        fn n_samples(&self) -> u64 {
+            self.inner.n_samples()
+        }
+
+        fn __repr__(&self) -> String {
+            let seed = self
+                .seed
+                .map_or_else(|| "None".to_owned(), |seed| seed.to_string());
+            let window = self
+                .inner
+                .window_size()
+                .map_or_else(|| "None".to_owned(), |w| w.to_string());
+            format!(
+                "MondrianIsolationForest(n_trees={}, subspace_size={}, lifetime={}, seed={seed}, window_size={window})",
+                self.inner.n_trees(),
+                self.inner.subspace_size(),
+                self.inner.lifetime(),
+            )
+        }
+    }
+
+    fn raw_bytes(item: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
+        let bytes: Cow<'_, [u8]> = item.extract()?;
+        Ok(bytes.into_owned())
+    }
+
+    fn online_error(error: online::OnlineError) -> PyErr {
+        PyValueError::new_err(error.to_string())
+    }
+
+    /// The Rust port of `aberrant`'s `OnlineIsolationForest`.
+    #[pyclass(module = "aberrant_rs", name = "OnlineIsolationForest")]
+    struct OnlineIsolationForest {
+        inner: online::OnlineIsolationForest,
+        seed: Option<u64>,
+    }
+
+    #[pymethods]
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "PyO3 converts Python sequences into owned vectors"
+    )]
+    impl OnlineIsolationForest {
+        #[new]
+        #[pyo3(signature = (*, n_trees = 100, max_leaf_samples = 32, tree_type = "adaptive", subsample = 1.0, window_size = 2048, branching_factor = 2, seed = None))]
+        #[allow(
+            clippy::too_many_arguments,
+            reason = "matches Python OnlineIsolationForest constructor"
+        )]
+        fn new(
+            py: Python<'_>,
+            n_trees: usize,
+            max_leaf_samples: usize,
+            tree_type: &str,
+            subsample: f64,
+            window_size: usize,
+            branching_factor: usize,
+            seed: Option<u64>,
+        ) -> PyResult<Self> {
+            let parsed_type = match tree_type {
+                "fixed" => online::TreeType::Fixed,
+                "adaptive" => online::TreeType::Adaptive,
+                _ => {
+                    return Err(PyValueError::new_err(
+                        "tree_type must be 'fixed' or 'adaptive'",
+                    ));
+                }
+            };
+            let stream_seed = match seed {
+                Some(seed) => seed,
+                None => py
+                    .import("secrets")?
+                    .call_method1("randbits", (64,))?
+                    .extract()?,
+            };
+            let inner = online::OnlineIsolationForest::new(
+                n_trees,
+                max_leaf_samples,
+                parsed_type,
+                subsample,
+                window_size,
+                branching_factor,
+                stream_seed,
+            )
+            .map_err(online_error)?;
+            Ok(Self { inner, seed })
+        }
+
+        /// Learn one event's values in feature order.
+        fn learn_values(&mut self, values: Vec<f64>) -> PyResult<()> {
+            self.inner.learn(&values).map_err(online_error)
+        }
+
+        /// Score one event's values in feature order.
+        fn score_values(&self, values: Vec<f64>) -> PyResult<f64> {
+            self.inner.score(&values).map_err(online_error)
+        }
+
+        /// Export learned state in the portable layout shared with Python.
+        fn export_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+            let state = self.inner.export();
+            let trees = PyList::empty(py);
+            for tree in &state.trees {
+                let item = PyDict::new(py);
+                item.set_item("rng", tree.rng)?;
+                item.set_item("data_size", tree.data_size)?;
+                item.set_item("depth_limit_population", tree.depth_limit_population)?;
+                item.set_item("next_node_index", tree.next_node_index)?;
+                item.set_item(
+                    "sample_membership",
+                    PyBytes::new(py, &tree.sample_membership),
+                )?;
+                item.set_item("kind", PyBytes::new(py, &tree.kind))?;
+                item.set_item("node_size", PyBytes::new(py, &index_bytes(&tree.node_size)))?;
+                item.set_item("depth", PyBytes::new(py, &index_bytes(&tree.depth)))?;
+                item.set_item(
+                    "node_index",
+                    PyBytes::new(py, &index_bytes(&tree.node_index)),
+                )?;
+                item.set_item("feature", PyBytes::new(py, &int_bytes(&tree.feature)))?;
+                item.set_item(
+                    "split_values",
+                    PyBytes::new(py, &float_bytes(&tree.split_values)),
+                )?;
+                item.set_item("has_bounds", PyBytes::new(py, &tree.has_bounds))?;
+                item.set_item(
+                    "bounds_min",
+                    PyBytes::new(py, &float_bytes(&tree.bounds_min)),
+                )?;
+                item.set_item(
+                    "bounds_max",
+                    PyBytes::new(py, &float_bytes(&tree.bounds_max)),
+                )?;
+                trees.append(item)?;
+            }
+            let out = PyDict::new(py);
+            out.set_item("dim", state.dim)?;
+            out.set_item("data_size", state.data_size)?;
+            out.set_item("normalization_factor", state.normalization_factor)?;
+            out.set_item("window", PyBytes::new(py, &float_bytes(&state.window)))?;
+            out.set_item("trees", trees)?;
+            Ok(out)
+        }
+
+        /// Replace learned state with one from `export_state` or Python.
+        fn import_state(&mut self, state: &Bound<'_, PyDict>) -> PyResult<()> {
+            let trees = required(state, "trees")?
+                .cast::<PyList>()
+                .map_err(|_| PyValueError::new_err("forest state 'trees' must be a list"))?
+                .iter()
+                .map(|tree| {
+                    let tree = tree
+                        .cast::<PyDict>()
+                        .map_err(|_| PyValueError::new_err("forest state trees must be dicts"))?;
+                    Ok(online::TreeState {
+                        rng: required(tree, "rng")?.extract()?,
+                        data_size: required(tree, "data_size")?.extract()?,
+                        depth_limit_population: required(tree, "depth_limit_population")?
+                            .extract()?,
+                        next_node_index: required(tree, "next_node_index")?.extract()?,
+                        sample_membership: raw_bytes(&required(tree, "sample_membership")?)?,
+                        kind: raw_bytes(&required(tree, "kind")?)?,
+                        node_size: indices(&required(tree, "node_size")?)?,
+                        depth: indices(&required(tree, "depth")?)?,
+                        node_index: indices(&required(tree, "node_index")?)?,
+                        feature: ints(&required(tree, "feature")?)?,
+                        split_values: floats(&required(tree, "split_values")?)?,
+                        has_bounds: raw_bytes(&required(tree, "has_bounds")?)?,
+                        bounds_min: floats(&required(tree, "bounds_min")?)?,
+                        bounds_max: floats(&required(tree, "bounds_max")?)?,
+                    })
+                })
+                .collect::<PyResult<Vec<_>>>()?;
+            let state = online::ForestState {
+                dim: required(state, "dim")?.extract()?,
+                data_size: required(state, "data_size")?.extract()?,
+                normalization_factor: required(state, "normalization_factor")?.extract()?,
+                window: floats(&required(state, "window")?)?,
+                trees,
+            };
+            self.inner.import(&state).map_err(online_error)
+        }
+
+        #[getter]
+        fn ready(&self) -> bool {
+            self.inner.ready()
+        }
+
+        #[getter]
+        fn readiness(&self) -> (bool, usize, usize) {
+            self.inner.readiness()
+        }
+
+        #[getter]
+        fn data_size(&self) -> usize {
+            self.inner.data_size()
+        }
+
+        #[getter]
+        fn normalization_factor(&self) -> f64 {
+            self.inner.normalization_factor()
+        }
+
+        fn __repr__(&self) -> String {
+            let seed = self
+                .seed
+                .map_or_else(|| "None".to_owned(), |seed| seed.to_string());
+            let tree_type = match self.inner.tree_type() {
+                online::TreeType::Fixed => "'fixed'",
+                online::TreeType::Adaptive => "'adaptive'",
+            };
+            format!(
+                "OnlineIsolationForest(n_trees={}, max_leaf_samples={}, tree_type={tree_type}, subsample={}, window_size={}, branching_factor={}, seed={seed})",
+                self.inner.n_trees(),
+                self.inner.max_leaf_samples(),
+                self.inner.subsample(),
+                self.inner.window_size(),
+                self.inner.branching_factor(),
+            )
+        }
+    }
+
+    fn xstream_error(error: xstream::XStreamError) -> PyErr {
+        match error {
+            xstream::XStreamError::Overflow => PyOverflowError::new_err(error.to_string()),
+            _ => PyValueError::new_err(error.to_string()),
+        }
+    }
+
+    fn optional_floats(state: &Bound<'_, PyDict>, key: &str) -> PyResult<Option<Vec<f64>>> {
+        let item = required(state, key)?;
+        if item.is_none() {
+            Ok(None)
+        } else {
+            Ok(Some(floats(&item)?))
+        }
+    }
+
+    fn optional_ints(state: &Bound<'_, PyDict>, key: &str) -> PyResult<Option<Vec<i64>>> {
+        let item = required(state, key)?;
+        if item.is_none() {
+            Ok(None)
+        } else {
+            Ok(Some(ints(&item)?))
+        }
+    }
+
+    /// The Rust port of `aberrant`'s `XStream`.
+    #[pyclass(module = "aberrant_rs", name = "XStream")]
+    struct XStream {
+        inner: xstream::XStream,
+        seed: Option<u64>,
+    }
+
+    #[pymethods]
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "PyO3 converts Python sequences into owned vectors"
+    )]
+    impl XStream {
+        #[new]
+        #[pyo3(signature = (*, k = 100, n_chains = 100, depth = 15, sketch_width = 1024, n_hashes = 4, window_size = 256, warm_up = 256, density = 1.0 / 3.0, max_feature_cache_size = Some(10_000), seed = None, rng_seed = None))]
+        #[allow(
+            clippy::too_many_arguments,
+            reason = "matches Python XStream constructor"
+        )]
+        fn new(
+            py: Python<'_>,
+            k: usize,
+            n_chains: usize,
+            depth: usize,
+            sketch_width: usize,
+            n_hashes: usize,
+            window_size: usize,
+            warm_up: usize,
+            density: f64,
+            max_feature_cache_size: Option<usize>,
+            seed: Option<u64>,
+            rng_seed: Option<u64>,
+        ) -> PyResult<Self> {
+            let stream_seed = match rng_seed.or(seed) {
+                Some(s) => s,
+                None => py
+                    .import("secrets")?
+                    .call_method1("randbits", (64,))?
+                    .extract()?,
+            };
+            let inner = xstream::XStream::new(
+                k,
+                n_chains,
+                depth,
+                sketch_width,
+                n_hashes,
+                window_size,
+                warm_up,
+                density,
+                max_feature_cache_size,
+                seed,
+                stream_seed,
+            )
+            .map_err(xstream_error)?;
+            Ok(Self { inner, seed })
+        }
+
+        /// Update detector state with one event's validated `(feature, value)` pairs.
+        fn learn_items(
+            &mut self,
+            items: Vec<(Bound<'_, pyo3::types::PyString>, f64)>,
+        ) -> PyResult<()> {
+            let mut refs = Vec::with_capacity(items.len());
+            for (k, v) in &items {
+                refs.push((k.to_str()?, *v));
+            }
+            self.inner.learn(&refs).map_err(xstream_error)
+        }
+
+        /// Score one event's validated `(feature, value)` pairs.
+        fn score_items(
+            &mut self,
+            items: Vec<(Bound<'_, pyo3::types::PyString>, f64)>,
+        ) -> PyResult<f64> {
+            let mut refs = Vec::with_capacity(items.len());
+            for (k, v) in &items {
+                refs.push((k.to_str()?, *v));
+            }
+            self.inner.score(&refs).map_err(xstream_error)
+        }
+
+        /// Export learned state in the portable layout shared with Python.
+        fn export_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+            let exported = self.inner.export();
+            let out = PyDict::new(py);
+            out.set_item("rng", exported.rng)?;
+            out.set_item(
+                "init_buffer",
+                PyBytes::new(py, &float_bytes(&exported.init_buffer)),
+            )?;
+            if let Some(s) = &exported.state {
+                let inner = PyDict::new(py);
+                inner.set_item("deltamax", PyBytes::new(py, &float_bytes(&s.deltamax)))?;
+                inner.set_item("chain_dims", PyBytes::new(py, &index_bytes(&s.chain_dims)))?;
+                inner.set_item("shift", PyBytes::new(py, &float_bytes(&s.shift)))?;
+                inner.set_item(
+                    "hash_coeffs_mod",
+                    PyBytes::new(py, &int_bytes(&s.hash_coeffs_mod)),
+                )?;
+                inner.set_item(
+                    "hash_offsets_mod",
+                    PyBytes::new(py, &int_bytes(&s.hash_offsets_mod)),
+                )?;
+                match &s.current_points {
+                    Some(v) => {
+                        inner.set_item("current_points", PyBytes::new(py, &float_bytes(v)))?;
+                    }
+                    None => inner.set_item("current_points", py.None())?,
+                }
+                match &s.reference_points {
+                    Some(v) => {
+                        inner.set_item("reference_points", PyBytes::new(py, &float_bytes(v)))?;
+                    }
+                    None => inner.set_item("reference_points", py.None())?,
+                }
+                match &s.cms_current {
+                    Some(v) => inner.set_item("cms_current", PyBytes::new(py, &int_bytes(v)))?,
+                    None => inner.set_item("cms_current", py.None())?,
+                }
+                match &s.cms_reference {
+                    Some(v) => inner.set_item("cms_reference", PyBytes::new(py, &int_bytes(v)))?,
+                    None => inner.set_item("cms_reference", py.None())?,
+                }
+                inner.set_item("samples_seen", s.samples_seen)?;
+                inner.set_item("samples_in_window", s.samples_in_window)?;
+                inner.set_item("completed_windows", s.completed_windows)?;
+                out.set_item("state", inner)?;
+            } else {
+                out.set_item("state", py.None())?;
+            }
+            Ok(out)
+        }
+
+        /// Replace learned state with one from `export_state` or Python.
+        fn import_state(&mut self, state: &Bound<'_, PyDict>) -> PyResult<()> {
+            let inner_obj = required(state, "state")?;
+            let inner_state = if inner_obj.is_none() {
+                None
+            } else {
+                let s = inner_obj
+                    .cast::<PyDict>()
+                    .map_err(|_| PyValueError::new_err("xstream 'state' must be a dict or None"))?;
+                Some(xstream::InitializedState {
+                    deltamax: floats(&required(s, "deltamax")?)?,
+                    chain_dims: indices(&required(s, "chain_dims")?)?,
+                    shift: floats(&required(s, "shift")?)?,
+                    hash_coeffs_mod: ints(&required(s, "hash_coeffs_mod")?)?,
+                    hash_offsets_mod: ints(&required(s, "hash_offsets_mod")?)?,
+                    current_points: optional_floats(s, "current_points")?,
+                    reference_points: optional_floats(s, "reference_points")?,
+                    cms_current: optional_ints(s, "cms_current")?,
+                    cms_reference: optional_ints(s, "cms_reference")?,
+                    samples_seen: required(s, "samples_seen")?.extract()?,
+                    samples_in_window: required(s, "samples_in_window")?.extract()?,
+                    completed_windows: required(s, "completed_windows")?.extract()?,
+                })
+            };
+            let exported = xstream::XStreamState {
+                rng: required(state, "rng")?.extract()?,
+                init_buffer: floats(&required(state, "init_buffer")?)?,
+                state: inner_state,
+            };
+            self.inner.import(&exported).map_err(xstream_error)
+        }
+
+        #[getter]
+        fn ready(&self) -> bool {
+            self.inner.ready()
+        }
+
+        #[getter]
+        fn readiness(&self) -> (bool, usize, usize) {
+            self.inner.readiness()
+        }
+
+        fn __repr__(&self) -> String {
+            let seed = self
+                .seed
+                .map_or_else(|| "None".to_owned(), |seed| seed.to_string());
+            format!(
+                "XStream(k={}, n_chains={}, depth={}, sketch_width={}, n_hashes={}, window_size={}, warm_up={}, density={}, seed={seed})",
+                self.inner.k(),
+                self.inner.n_chains(),
+                self.inner.depth(),
+                self.inner.sketch_width(),
+                self.inner.n_hashes(),
+                self.inner.window_size(),
+                self.inner.warm_up(),
+                self.inner.density(),
             )
         }
     }

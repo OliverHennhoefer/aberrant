@@ -204,6 +204,7 @@ class TestXStream(unittest.TestCase):
             warm_up=8,
             density=0.5,
             seed=7,
+            backend="python",
         )
         for i in range(8):
             model.learn_one({"x": float(i), "y": float(i + 1)})
@@ -236,9 +237,9 @@ class TestXStream(unittest.TestCase):
         for i in range(50):
             model.learn_one({"x": float(i), "y": float(i * 2)})
 
-        self.assertIsNotNone(model._state)
+        self.assertTrue(model.readiness.ready)
         model.reset()
-        self.assertIsNone(model._state)
+        self.assertFalse(model.readiness.ready)
         self.assertEqual(model.score_one({"x": 1.0, "y": 2.0}), 0.0)
 
     def test_repr_contains_key_config(self):
@@ -277,7 +278,14 @@ class TestXStreamExactness(unittest.TestCase):
         ]
         rng = np.random.default_rng(5)
         for params in configurations:
-            model = XStream(n_hashes=3, window_size=10, warm_up=10, seed=2, **params)
+            model = XStream(
+                n_hashes=3,
+                window_size=10,
+                warm_up=10,
+                seed=2,
+                backend="python",
+                **params,
+            )
             for row in rng.normal(size=(10, 3)):
                 model.learn_one({"a": row[0], "b": row[1], "c": row[2]})
             state = model._state
@@ -294,7 +302,9 @@ class TestXStreamExactness(unittest.TestCase):
                     )
 
     def test_reduced_hash_terms_give_the_same_cells(self):
-        model = XStream(k=8, n_chains=6, depth=10, sketch_width=97, seed=3)
+        model = XStream(
+            k=8, n_chains=6, depth=10, sketch_width=97, seed=3, backend="python"
+        )
         events = score_sequences.make_stream(seed=4, n_events=300, n_features=3)
         for event in events:
             model.learn_one(event)
@@ -312,8 +322,24 @@ class TestXStreamExactness(unittest.TestCase):
 
     def test_chain_score_table_gives_the_same_scores(self):
         events = score_sequences.make_stream(seed=7, n_events=200, n_features=4)
-        tabled = XStream(k=8, n_chains=6, depth=5, window_size=20, warm_up=20, seed=1)
-        computed = XStream(k=8, n_chains=6, depth=5, window_size=20, warm_up=20, seed=1)
+        tabled = XStream(
+            k=8,
+            n_chains=6,
+            depth=5,
+            window_size=20,
+            warm_up=20,
+            seed=1,
+            backend="python",
+        )
+        computed = XStream(
+            k=8,
+            n_chains=6,
+            depth=5,
+            window_size=20,
+            warm_up=20,
+            seed=1,
+            backend="python",
+        )
         tabled_scores = []
         computed_scores = []
         for event in events:
@@ -330,8 +356,12 @@ class TestXStreamExactness(unittest.TestCase):
 
     def test_learning_after_scoring_another_point_counts_the_learned_point(self):
         events = score_sequences.make_stream(seed=5, n_events=80, n_features=3)
-        scored_first = self.create_model()
-        learned_only = self.create_model()
+        scored_first = XStream(
+            **self.create_model().get_params() | {"backend": "python"}
+        )
+        learned_only = XStream(
+            **self.create_model().get_params() | {"backend": "python"}
+        )
         for event in events[:40]:
             scored_first.learn_one(event)
             learned_only.learn_one(event)
@@ -358,6 +388,7 @@ class TestXStreamExactness(unittest.TestCase):
             warm_up=4,
             density=1.0,
             seed=1,
+            backend="python",
         )
         for i in range(6):
             model.learn_one({"x": 0.01 * i})
@@ -392,6 +423,7 @@ class TestXStreamExactness(unittest.TestCase):
                     window_size=window_size,
                     warm_up=1,
                     seed=1,
+                    backend="python",
                 )
                 model.learn_one({"x": 1.0})
                 assert model._state is not None
@@ -406,7 +438,9 @@ class TestXStreamExactness(unittest.TestCase):
         ]
         for learned in (5, 16, 40, 85):
             with self.subTest(learned=learned):
-                model = self.create_model()
+                model = XStream(
+                    **self.create_model().get_params() | {"backend": "python"}
+                )
                 for event in events[:learned]:
                     model.learn_one(event)
                 restored = pickle.loads(pickle.dumps(model))
@@ -434,6 +468,7 @@ class TestXStreamExactness(unittest.TestCase):
             window_size=64,
             warm_up=16,
             seed=4,
+            backend="python",
         )
         rng = np.random.default_rng(7)
         events = [{"a": float(a), "b": float(b)} for a, b in rng.normal(size=(200, 2))]
@@ -453,7 +488,7 @@ class TestXStreamExactness(unittest.TestCase):
             model.learn_one(event)
 
     def test_pickle_is_far_smaller_than_the_sketches(self):
-        model = XStream(seed=3)
+        model = XStream(seed=3, backend="python")
         rng = np.random.default_rng(6)
         for row in rng.normal(size=(600, 10)):
             model.learn_one({f"f{index}": float(v) for index, v in enumerate(row)})
