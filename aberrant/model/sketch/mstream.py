@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import copy
 import math
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 
+from aberrant._utils.backend import Backend, resolve_backend
 from aberrant._utils.rng import Rng
 from aberrant._utils.validation import (
     NumericEventBoundary,
     PreparedFeatures,
     coerce_integer_count,
 )
+from aberrant.base._parameters import checked_state, versioned_state
 from aberrant.base.model import BaseModel
 from aberrant.base.readiness import Readiness, ReadinessUnit
 
@@ -80,6 +84,11 @@ class MStream(BaseModel):
     Names in ``categorical_features`` must contain integer-like values. Scoring
     previews rollover, normalization, and insertion without mutating state.
 
+    The optional ``aberrant-rs`` package, installed by ``aberrant[rust]``,
+    holds a Rust port of this model that runs many times faster and reproduces
+    the Python reference. ``backend`` picks the implementation; pickles restore
+    under either one.
+
     Args:
         n_hashes: Number of independent hash rows for categorical attributes and
             complete-record counts.
@@ -95,6 +104,13 @@ class MStream(BaseModel):
             learned bucket before scoring begins. With explicit time, skipped
             bucket numbers count towards this span.
         seed: Seed for model-local categorical and record hash generation.
+        backend: ``"auto"`` uses the Rust port when the matching
+            ``aberrant-rs`` is installed and Python otherwise, ``"python"``
+            always uses Python, and ``"rust"`` requires the Rust port.
+
+    Raises:
+        ImportError: ``backend`` is ``"rust"`` and the matching
+            ``aberrant-rs`` is not installed.
 
     References:
         Bhatia, S., Jain, A., Li, P., Kumar, R., & Hooi, B. (2021). MStream:
@@ -112,6 +128,7 @@ class MStream(BaseModel):
         categorical_features: tuple[str, ...] = (),
         warm_up: int = 0,
         seed: int | None = None,
+        backend: Backend = "auto",
     ) -> None:
         n_hashes = coerce_integer_count(n_hashes, label="n_hashes", minimum=1)
         sketch_width = coerce_integer_count(
@@ -134,6 +151,7 @@ class MStream(BaseModel):
         self.categorical_features = tuple(categorical_features)
         self.warm_up = warm_up
         self.seed = seed
+        self.backend = backend
 
         self._reset_state()
 
@@ -151,10 +169,288 @@ class MStream(BaseModel):
         )
         self._state: _MStreamState | None = None
         self._samples_seen = 0
+        self._first_bucket: int | None = None
+        self._current_bucket: int | None = None
+        rust = resolve_backend(self.backend)
+        self._rust: Any = None
+        if rust is not None:
+            self._rust = rust.MStream(
+                n_hashes=self.n_hashes,
+                sketch_width=self.sketch_width,
+                alpha=self.alpha,
+                seed=self._rng.key[0],
+            )
+
+    @property
+    def active_backend(self) -> str:
+        """Return ``"rust"`` or ``"python"``, whichever ``backend`` resolved to."""
+        return "python" if self._rust is None else "rust"
+
+    def __getstate__(self) -> dict[str, Any]:
+        """Return parameters and portable state usable by either backend."""
+        first_bucket = (
+            self._first_bucket
+            if self._rust is not None
+            else (None if self._state is None else self._state.first_bucket)
+        )
+        current_bucket = (
+            self._current_bucket
+            if self._rust is not None
+            else (None if self._state is None else self._state.current_bucket)
+        )
+        return versioned_state(
+            {
+                "params": self.get_params(),
+                "schema": self._boundary.schema.names,
+                "clock": {
+                    "arrival_index": self._boundary.clock.arrival_index,
+                    "max_time": self._boundary.clock.max_time,
+                },
+                "first_bucket": first_bucket,
+                "current_bucket": current_bucket,
+                "mstream": self._export_state(),
+            }
+        )
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Restore a pickle from either backend into this one's ``backend``."""
+        state = checked_state(self, state)
+        self.__dict__.update(state["params"])
+        self._reset_state()
+        schema = state["schema"]
+        if schema is not None:
+            self._boundary.schema._names = tuple(schema)
+        clock = state["clock"]
+        self._boundary.clock._arrival_index = clock["arrival_index"]
+        self._boundary.clock._max_time = clock["max_time"]
+        self._first_bucket = state["first_bucket"]
+        self._current_bucket = state["current_bucket"]
+        self._import_state(state["mstream"])
+
+    def _set_rng_state(self, rng_state: tuple[int, int]) -> None:
+        rng = copy.copy(self._rng)
+        gen_state, inc = rng_state
+        rng.state = (int(gen_state), int(inc))
+        self._rng = rng
+
+    def _export_state(self) -> dict[str, Any]:
+        """Return learned state in the portable layout both backends read."""
+        if self._rust is not None:
+            return dict(self._rust.export_state())
+        st = self._state
+        if st is None:
+            return {
+                "initialized": False,
+                "dim": None,
+                "rng": self._rng.state,
+                "samples_seen": 0,
+                "numeric_indices": b"",
+                "categorical_indices": b"",
+                "numeric_min": b"",
+                "numeric_max": b"",
+                "numeric_current": b"",
+                "numeric_total": b"",
+                "cat_hash_a": b"",
+                "cat_hash_b": b"",
+                "cat_current": b"",
+                "cat_total": b"",
+                "rec_planes": b"",
+                "rec_cat_weights": b"",
+                "rec_current": b"",
+                "rec_total": b"",
+            }
+        dim = int(st.numeric.indices.size + st.categorical.indices.size)
+        return {
+            "initialized": True,
+            "dim": dim,
+            "rng": self._rng.state,
+            "samples_seen": self._samples_seen,
+            "numeric_indices": np.ascontiguousarray(
+                st.numeric.indices, dtype="<i8"
+            ).tobytes(),
+            "categorical_indices": np.ascontiguousarray(
+                st.categorical.indices, dtype="<i8"
+            ).tobytes(),
+            "numeric_min": np.ascontiguousarray(
+                st.numeric.minimum, dtype="<f8"
+            ).tobytes(),
+            "numeric_max": np.ascontiguousarray(
+                st.numeric.maximum, dtype="<f8"
+            ).tobytes(),
+            "numeric_current": np.ascontiguousarray(
+                st.numeric.counts.current, dtype="<f8"
+            ).tobytes(),
+            "numeric_total": np.ascontiguousarray(
+                st.numeric.counts.total, dtype="<f8"
+            ).tobytes(),
+            "cat_hash_a": np.ascontiguousarray(
+                st.categorical.hash_a, dtype="<i8"
+            ).tobytes(),
+            "cat_hash_b": np.ascontiguousarray(
+                st.categorical.hash_b, dtype="<i8"
+            ).tobytes(),
+            "cat_current": np.ascontiguousarray(
+                st.categorical.counts.current, dtype="<f8"
+            ).tobytes(),
+            "cat_total": np.ascontiguousarray(
+                st.categorical.counts.total, dtype="<f8"
+            ).tobytes(),
+            "rec_planes": np.ascontiguousarray(
+                st.record.numeric_planes, dtype="<f8"
+            ).tobytes(),
+            "rec_cat_weights": np.ascontiguousarray(
+                st.record.categorical_weights, dtype="<i8"
+            ).tobytes(),
+            "rec_current": np.ascontiguousarray(
+                st.record.counts.current, dtype="<f8"
+            ).tobytes(),
+            "rec_total": np.ascontiguousarray(
+                st.record.counts.total, dtype="<f8"
+            ).tobytes(),
+        }
+
+    def _import_state(self, state: dict[str, Any]) -> None:
+        """Replace learned state with one from ``_export_state``."""
+        if self._rust is not None:
+            self._rust.import_state(state)
+            return
+        required = (
+            "initialized",
+            "dim",
+            "rng",
+            "samples_seen",
+            "numeric_indices",
+            "categorical_indices",
+            "numeric_min",
+            "numeric_max",
+            "numeric_current",
+            "numeric_total",
+            "cat_hash_a",
+            "cat_hash_b",
+            "cat_current",
+            "cat_total",
+            "rec_planes",
+            "rec_cat_weights",
+            "rec_current",
+            "rec_total",
+        )
+        for key in required:
+            if key not in state:
+                raise ValueError(f"Invalid MStream state: missing '{key}'")
+        if not bool(state["initialized"]):
+            if state["dim"] is not None or int(state["samples_seen"]) != 0:
+                raise ValueError(
+                    "Invalid MStream state: uninitialized MStream cannot hold sketch data"
+                )
+            self._state = None
+            self._samples_seen = 0
+            self._set_rng_state(state["rng"])
+            return
+        self._import_initialized_state(state)
+
+    def _import_initialized_state(self, state: dict[str, Any]) -> None:
+        dim = state["dim"]
+        if dim is None or int(dim) <= 0:
+            raise ValueError("Invalid MStream state: initialized MStream requires dim")
+        d = int(dim)
+        num_idx = np.frombuffer(state["numeric_indices"], dtype="<i8").astype(
+            np.intp, copy=True
+        )
+        cat_idx = np.frombuffer(state["categorical_indices"], dtype="<i8").astype(
+            np.intp, copy=True
+        )
+        n_num, n_cat = num_idx.size, cat_idx.size
+        if (
+            n_num + n_cat != d
+            or bool(((num_idx < 0) | (num_idx >= d)).any())
+            or bool(((cat_idx < 0) | (cat_idx >= d)).any())
+        ):
+            raise ValueError("Invalid MStream state: invalid feature index partition")
+        w, h = self.sketch_width, self.n_hashes
+        bits = math.ceil(math.log2(w))
+        num_min = np.frombuffer(state["numeric_min"], dtype="<f8")
+        num_max = np.frombuffer(state["numeric_max"], dtype="<f8")
+        num_cur = np.frombuffer(state["numeric_current"], dtype="<f8")
+        num_tot = np.frombuffer(state["numeric_total"], dtype="<f8")
+        cat_a = np.frombuffer(state["cat_hash_a"], dtype="<i8")
+        cat_b = np.frombuffer(state["cat_hash_b"], dtype="<i8")
+        cat_cur = np.frombuffer(state["cat_current"], dtype="<f8")
+        cat_tot = np.frombuffer(state["cat_total"], dtype="<f8")
+        rec_p = np.frombuffer(state["rec_planes"], dtype="<f8")
+        rec_w = np.frombuffer(state["rec_cat_weights"], dtype="<i8")
+        rec_cur = np.frombuffer(state["rec_current"], dtype="<f8")
+        rec_tot = np.frombuffer(state["rec_total"], dtype="<f8")
+        if (
+            num_min.size != n_num
+            or num_max.size != n_num
+            or num_cur.size != n_num * w
+            or num_tot.size != n_num * w
+            or cat_a.size != n_cat * h
+            or cat_b.size != n_cat * h
+            or cat_cur.size != n_cat * h * w
+            or cat_tot.size != n_cat * h * w
+            or rec_p.size != h * bits * n_num
+            or rec_w.size != h * n_cat
+            or rec_cur.size != h * w
+            or rec_tot.size != h * w
+        ):
+            raise ValueError("Invalid MStream state: sketch array lengths mismatch")
+        if (
+            np.isnan(num_min).any()
+            or np.isnan(num_max).any()
+            or not np.isfinite(rec_p).all()
+            or any(
+                not np.isfinite(a).all() or bool((a < 0.0).any())
+                for a in (num_cur, num_tot, cat_cur, cat_tot, rec_cur, rec_tot)
+            )
+        ):
+            raise ValueError(
+                "Invalid MStream state: sketch arrays contain non-finite or negative values"
+            )
+        first_b = 1 if self._first_bucket is None else int(self._first_bucket)
+        curr_b = first_b if self._current_bucket is None else int(self._current_bucket)
+        self._state = _MStreamState(
+            numeric=_NumericState(
+                indices=num_idx,
+                feature_index=np.arange(n_num, dtype=np.intp),
+                minimum=num_min.astype(np.float64, copy=True),
+                maximum=num_max.astype(np.float64, copy=True),
+                counts=_CountState(
+                    current=num_cur.reshape(n_num, w).astype(np.float64, copy=True),
+                    total=num_tot.reshape(n_num, w).astype(np.float64, copy=True),
+                ),
+            ),
+            categorical=_CategoricalState(
+                indices=cat_idx,
+                feature_index=np.arange(n_cat, dtype=np.intp)[:, np.newaxis],
+                hash_a=cat_a.reshape(n_cat, h).astype(np.int64, copy=True),
+                hash_b=cat_b.reshape(n_cat, h).astype(np.int64, copy=True),
+                counts=_CountState(
+                    current=cat_cur.reshape(n_cat, h, w).astype(np.float64, copy=True),
+                    total=cat_tot.reshape(n_cat, h, w).astype(np.float64, copy=True),
+                ),
+            ),
+            record=_RecordState(
+                numeric_planes=rec_p.reshape(h, bits, n_num).astype(
+                    np.float64, copy=True
+                ),
+                categorical_weights=rec_w.reshape(h, n_cat).astype(np.int64, copy=True),
+                counts=_CountState(
+                    current=rec_cur.reshape(h, w).astype(np.float64, copy=True),
+                    total=rec_tot.reshape(h, w).astype(np.float64, copy=True),
+                ),
+            ),
+            current_bucket=curr_b,
+            first_bucket=first_b,
+        )
+        self._samples_seen = int(state["samples_seen"])
+        self._set_rng_state(state["rng"])
 
     @property
     def n_samples_seen(self) -> int:
         """Number of observed samples processed via learn_one."""
+        if self._rust is not None:
+            return int(self._rust.n_samples_seen)
         return self._samples_seen
 
     def _schema_indices(
@@ -470,6 +766,16 @@ class MStream(BaseModel):
     @property
     def readiness(self) -> Readiness:
         """Ready once learned events span ``warm_up`` buckets past the first."""
+        if self._rust is not None:
+            if self._first_bucket is None or self._current_bucket is None:
+                return Readiness(False, 0, self.warm_up, ReadinessUnit.BUCKETS)
+            span = self._current_bucket - self._first_bucket
+            return Readiness(
+                span >= self.warm_up,
+                span,
+                self.warm_up,
+                ReadinessUnit.BUCKETS,
+            )
         state = self._state
         span = 0 if state is None else state.current_bucket - state.first_bucket
         return Readiness(
@@ -481,6 +787,31 @@ class MStream(BaseModel):
 
     def learn_one(self, x: dict[str, float]) -> None:
         """Update model state with a single sample."""
+        if self._rust is not None:
+            if self._rust.initialized:
+                timestamp, values = self._boundary.preview_values(x)
+                bucket = int(timestamp.value)
+                assert self._current_bucket is not None
+                rollover = bucket > self._current_bucket
+                self._rust.learn_values(values, rollover)
+                if rollover:
+                    self._current_bucket = bucket
+                self._boundary.clock.commit(timestamp)
+                return
+            event = self._boundary.preview(x)
+            bucket = int(event.timestamp.value)
+            numeric_indices, categorical_indices = self._schema_indices(event.features)
+            self._rust.learn_values(
+                event.features.values.tolist(),
+                False,
+                numeric_indices.tolist(),
+                categorical_indices.tolist(),
+            )
+            self._first_bucket = bucket
+            self._current_bucket = bucket
+            self._boundary.commit(event)
+            return
+
         event = self._boundary.preview(x)
         bucket = int(event.timestamp.value)
 
@@ -526,6 +857,35 @@ class MStream(BaseModel):
 
     def score_one(self, x: dict[str, float]) -> float:
         """Compute the candidate-inclusive anomaly score without mutation."""
+        if self._rust is not None:
+            if not self._rust.initialized:
+                event = self._boundary.preview(x)
+                numeric_indices, categorical_indices = self._schema_indices(
+                    event.features
+                )
+                self._split_values(
+                    event.features.values,
+                    numeric_indices,
+                    categorical_indices,
+                )
+                return 0.0
+            timestamp, values = self._boundary.preview_values(x)
+            bucket = int(timestamp.value)
+            assert self._first_bucket is not None and self._current_bucket is not None
+            rollover = bucket > self._current_bucket
+            time_index = bucket - self._first_bucket + 1
+            inv_time = 1 / time_index
+            log_time = math.log(time_index)
+            log1p_term = math.log1p(1 / max(1, time_index - 1))
+            score = float(
+                self._rust.score_values(
+                    values, rollover, inv_time, log_time, log1p_term
+                )
+            )
+            if not self.readiness.ready:
+                return 0.0
+            return score
+
         event = self._boundary.preview(x)
         state = self._state
         if state is None:

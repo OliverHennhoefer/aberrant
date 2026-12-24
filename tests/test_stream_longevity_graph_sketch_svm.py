@@ -274,7 +274,9 @@ def test_isconna_pattern_counters_never_wrap_negative():
 
 
 def test_rshash_sample_normalization_accepts_counters_beyond_uint64():
-    model = RSHash(n_members=2, n_hashes=2, sketch_width=8, warm_up=1, seed=3)
+    model = RSHash(
+        n_members=2, n_hashes=2, sketch_width=8, warm_up=1, seed=3, backend="python"
+    )
     model.learn_one({"x": 1.0})
     model._samples_seen = 2**64
     assert math.isfinite(model.score_one({"x": 1.0}))
@@ -292,6 +294,7 @@ def test_rshash_large_elapsed_time_forgets_old_counts_without_overflow(decay):
         time_key="t",
         decay=decay,
         seed=3,
+        backend="python",
     )
     model.learn_one({"x": 1.0, "t": 0})
     assert math.isfinite(model.score_one({"x": 1.0, "t": 10**400}))

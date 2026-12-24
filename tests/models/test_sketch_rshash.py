@@ -136,7 +136,7 @@ class TestRSHash(unittest.TestCase):
             model.learn_one({"t": 1.0, "a": 1.0, "b": 2.0})
 
     def test_large_time_gap_forgets_counts_without_poisoning_state(self) -> None:
-        model = self.create_model(warm_up=1)
+        model = self.create_model(warm_up=1, backend="python")
         model.learn_one({"t": 0.0, "a": 1.0, "b": 2.0})
         counts_before = model._counts.copy()
         query = {"t": 100_000.0, "a": 1.0, "b": 2.0}
@@ -171,8 +171,8 @@ class TestRSHash(unittest.TestCase):
             model.learn_one({"t": float(t), **point})
 
     def test_failed_hashing_does_not_apply_decay_or_advance_time(self) -> None:
-        model = self.create_model()
-        control = self.create_model()
+        model = self.create_model(backend="python")
+        control = self.create_model(backend="python")
         initial = {"t": 0.0, "a": 1.0, "b": 2.0}
         model.learn_one(initial)
         control.learn_one(initial)
@@ -267,6 +267,7 @@ class TestRSHash(unittest.TestCase):
             n_hashes=3,
             sketch_width=64,
             subspace_size=2,
+            backend="python",
         )
         model.learn_one({"t": 0.0, "a": 1.0, "b": 2.0, "c": 3.0})
 
@@ -317,7 +318,7 @@ class TestRSHashExactness(unittest.TestCase):
     )
 
     def _learned(self, config: dict[str, object], n_features: int) -> RSHash:
-        model = RSHash(**{"warm_up": 1, "seed": 2, **config})
+        model = RSHash(**{"warm_up": 1, "seed": 2, "backend": "python", **config})
         events = score_sequences.make_stream(
             seed=3, n_events=200, n_features=n_features
         )
@@ -376,8 +377,8 @@ class TestRSHashExactness(unittest.TestCase):
 
     def test_learning_a_scored_point_reuses_its_buckets(self) -> None:
         events = score_sequences.make_stream(seed=6, n_events=60, n_features=4)
-        model = RSHash(warm_up=4, seed=7)
-        reference = RSHash(warm_up=4, seed=7)
+        model = RSHash(warm_up=4, seed=7, backend="python")
+        reference = RSHash(warm_up=4, seed=7, backend="python")
         for event in events[:20]:
             model.learn_one(event)
             reference.learn_one(event)
@@ -407,7 +408,7 @@ class TestRSHashExactness(unittest.TestCase):
         self.assertEqual(model.score_one(events[43]), reference.score_one(events[43]))
 
         model.reset()
-        fresh = RSHash(warm_up=4, seed=7)
+        fresh = RSHash(warm_up=4, seed=7, backend="python")
         for event in events[43:]:
             model.learn_one(event)
             fresh.learn_one(event)

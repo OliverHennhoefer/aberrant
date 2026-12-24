@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
-from typing import cast
+import copy
+from typing import Any, cast
 
 import numpy as np
 
+from aberrant._utils.backend import Backend, resolve_backend
 from aberrant._utils.rng import Rng
 from aberrant._utils.validation import NumericEventBoundary, coerce_integer_count
+from aberrant.base._parameters import checked_state, versioned_state
 from aberrant.base.model import BaseModel
 from aberrant.base.readiness import Readiness
 
@@ -30,6 +33,11 @@ class LODA(BaseModel):
     of the features. It uses a fixed number of projections and fixed warm-up
     bin edges, so it is a bounded streaming adaptation rather than an exact
     reproduction of the paper's model-selection procedure.
+
+    The optional ``aberrant-rs`` package, installed by ``aberrant[rust]``,
+    holds a Rust port of this model that runs many times faster and reproduces
+    the Python reference for both ``score_one`` and ``attribute_one``.
+    ``backend`` picks the implementation; pickles restore under either one.
 
     Notes:
     - Scores are continuous and non-negative.
@@ -54,6 +62,13 @@ class LODA(BaseModel):
             non-decreasing. Time deltas do not alter ``decay``.
         pseudocount: Positive additive smoothing count for each bin.
         seed: Seed for model-local sparse projection generation.
+        backend: ``"auto"`` uses the Rust port when the matching
+            ``aberrant-rs`` is installed and Python otherwise, ``"python"``
+            always uses Python, and ``"rust"`` requires the Rust port.
+
+    Raises:
+        ImportError: ``backend`` is ``"rust"`` and the matching
+            ``aberrant-rs`` is not installed.
 
     References:
         Pevny, T. (2016). Loda: Lightweight on-line detector of anomalies.
@@ -72,6 +87,7 @@ class LODA(BaseModel):
         time_key: str | None = None,
         pseudocount: float = 1.0,
         seed: int | None = None,
+        backend: Backend = "auto",
     ) -> None:
         n_projections = coerce_integer_count(
             n_projections, label="n_projections", minimum=1
@@ -95,6 +111,7 @@ class LODA(BaseModel):
         self.time_key = time_key
         self.pseudocount = pseudocount
         self.seed = seed
+        self.backend = backend
 
         self._reset_state()
 
@@ -117,10 +134,205 @@ class LODA(BaseModel):
         self._ready = False
 
         self._samples_seen = 0
+        rust = resolve_backend(self.backend)
+        self._rust: Any = None
+        if rust is not None:
+            self._rust = rust.LODA(
+                n_projections=self.n_projections,
+                n_bins=self.n_bins,
+                sparsity=self.sparsity,
+                warm_up=self.warm_up,
+                decay=self.decay,
+                pseudocount=self.pseudocount,
+                seed=self._rng.key[0],
+            )
+
+    @property
+    def active_backend(self) -> str:
+        """Return ``"rust"`` or ``"python"``, whichever ``backend`` resolved to."""
+        return "python" if self._rust is None else "rust"
+
+    def __getstate__(self) -> dict[str, Any]:
+        """Return parameters and portable state usable by either backend."""
+        return versioned_state(
+            {
+                "params": self.get_params(),
+                "schema": self._boundary.schema.names,
+                "clock": {
+                    "arrival_index": self._boundary.clock.arrival_index,
+                    "max_time": self._boundary.clock.max_time,
+                },
+                "loda": self._export_state(),
+            }
+        )
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Restore a pickle from either backend into this one's ``backend``."""
+        state = checked_state(self, state)
+        self.__dict__.update(state["params"])
+        self._reset_state()
+        schema = state["schema"]
+        if schema is not None:
+            self._boundary.schema._names = tuple(schema)
+        clock = state["clock"]
+        self._boundary.clock._arrival_index = clock["arrival_index"]
+        self._boundary.clock._max_time = clock["max_time"]
+        self._import_state(state["loda"])
+
+    def _set_rng_state(self, rng_state: tuple[int, int]) -> None:
+        rng = copy.copy(self._rng)
+        gen_state, inc = rng_state
+        rng.state = (int(gen_state), int(inc))
+        self._rng = rng
+
+    def _export_state(self) -> dict[str, Any]:
+        """Return learned state in the portable layout both backends read."""
+        if self._rust is not None:
+            return dict(self._rust.export_state())
+        if self._projection_matrix is None:
+            return {
+                "dim": None,
+                "rng": self._rng.state,
+                "ready": False,
+                "samples_seen": 0,
+                "projection_matrix": b"",
+                "warmup_buffer": b"",
+                "bin_edges": b"",
+                "bin_counts": b"",
+                "bin_totals": b"",
+            }
+        warmup_bytes = (
+            np.ascontiguousarray(np.vstack(self._warmup_buffer), dtype="<f8").tobytes()
+            if self._warmup_buffer
+            else b""
+        )
+        return {
+            "dim": int(self._projection_matrix.shape[1]),
+            "rng": self._rng.state,
+            "ready": self._ready,
+            "samples_seen": self._samples_seen,
+            "projection_matrix": np.ascontiguousarray(
+                self._projection_matrix, dtype="<f8"
+            ).tobytes(),
+            "warmup_buffer": warmup_bytes,
+            "bin_edges": b""
+            if self._bin_edges is None
+            else np.ascontiguousarray(self._bin_edges, dtype="<f8").tobytes(),
+            "bin_counts": b""
+            if self._bin_counts is None
+            else np.ascontiguousarray(self._bin_counts, dtype="<f8").tobytes(),
+            "bin_totals": b""
+            if self._bin_totals is None
+            else np.ascontiguousarray(self._bin_totals, dtype="<f8").tobytes(),
+        }
+
+    def _import_state(self, state: dict[str, Any]) -> None:
+        """Replace learned state with one from ``_export_state``."""
+        if self._rust is not None:
+            self._rust.import_state(state)
+            return
+        required = (
+            "dim",
+            "rng",
+            "ready",
+            "samples_seen",
+            "projection_matrix",
+            "warmup_buffer",
+            "bin_edges",
+            "bin_counts",
+            "bin_totals",
+        )
+        for key in required:
+            if key not in state:
+                raise ValueError(f"Invalid LODA state: missing '{key}'")
+        dim = state["dim"]
+        ready = bool(state["ready"])
+        samples_seen = int(state["samples_seen"])
+        if samples_seen < 0:
+            raise ValueError("Invalid LODA state: samples_seen must be non-negative")
+        proj = np.frombuffer(state["projection_matrix"], dtype="<f8")
+        warmup = np.frombuffer(state["warmup_buffer"], dtype="<f8")
+        edges = np.frombuffer(state["bin_edges"], dtype="<f8")
+        counts = np.frombuffer(state["bin_counts"], dtype="<f8")
+        totals = np.frombuffer(state["bin_totals"], dtype="<f8")
+        if dim is None:
+            if (
+                ready
+                or samples_seen != 0
+                or any(a.size for a in (proj, warmup, edges, counts, totals))
+            ):
+                raise ValueError(
+                    "Invalid LODA state: uninitialized LODA cannot hold learned data"
+                )
+            self._projection_matrix = self._bin_edges = self._inner_edges = None
+            self._bin_counts = self._bin_totals = None
+            self._warmup_buffer = []
+            self._ready = False
+            self._samples_seen = 0
+            self._set_rng_state(state["rng"])
+            return
+        self._import_initialized(state, int(dim), ready, samples_seen)
+
+    def _import_initialized(
+        self,
+        state: dict[str, Any],
+        d: int,
+        ready: bool,
+        samples_seen: int,
+    ) -> None:
+        proj = np.frombuffer(state["projection_matrix"], dtype="<f8")
+        warmup = np.frombuffer(state["warmup_buffer"], dtype="<f8")
+        edges = np.frombuffer(state["bin_edges"], dtype="<f8")
+        counts = np.frombuffer(state["bin_counts"], dtype="<f8")
+        totals = np.frombuffer(state["bin_totals"], dtype="<f8")
+        np_cnt, nb = self.n_projections, self.n_bins
+        if d <= 0 or proj.size != np_cnt * d or not np.isfinite(proj).all():
+            raise ValueError(
+                "Invalid LODA state: projection_matrix shape or values invalid"
+            )
+        if ready:
+            if (
+                warmup.size
+                or edges.size != np_cnt * (nb + 1)
+                or counts.size != np_cnt * nb
+                or totals.size != np_cnt
+                or not np.isfinite(edges).all()
+                or not np.isfinite(counts).all()
+                or bool((counts < 0.0).any())
+                or not np.isfinite(totals).all()
+                or bool((totals < 0.0).any())
+            ):
+                raise ValueError("Invalid LODA state: ready histogram arrays invalid")
+            self._bin_edges = edges.reshape(np_cnt, nb + 1).astype(
+                np.float64, copy=True
+            )
+            self._inner_edges = np.ascontiguousarray(self._bin_edges[:, 1:-1].T)
+            self._bin_counts = counts.reshape(np_cnt, nb).astype(np.float64, copy=True)
+            self._bin_totals = totals.astype(np.float64, copy=True)
+            self._warmup_buffer = []
+        else:
+            if (
+                warmup.size % np_cnt != 0
+                or not np.isfinite(warmup).all()
+                or any(a.size for a in (edges, counts, totals))
+                or warmup.size // np_cnt >= self.warm_up
+            ):
+                raise ValueError("Invalid LODA state: unready LODA state inconsistent")
+            rows = warmup.size // np_cnt
+            mat = warmup.reshape(rows, np_cnt).astype(np.float64, copy=True)
+            self._warmup_buffer = [mat[i].copy() for i in range(rows)]
+            self._bin_edges = self._inner_edges = None
+            self._bin_counts = self._bin_totals = None
+        self._projection_matrix = proj.reshape(np_cnt, d).astype(np.float64, copy=True)
+        self._ready = ready
+        self._samples_seen = samples_seen
+        self._set_rng_state(state["rng"])
 
     @property
     def n_samples_seen(self) -> int:
         """Number of samples processed with ``learn_one``."""
+        if self._rust is not None:
+            return int(self._rust.n_samples_seen)
         return self._samples_seen
 
     def _initialize_projection_matrix(self, n_features: int) -> None:
@@ -260,10 +472,24 @@ class LODA(BaseModel):
     @property
     def readiness(self) -> Readiness:
         """Ready once ``warm_up`` events have fitted the histograms."""
+        if self._rust is not None:
+            ready, observed, required = self._rust.readiness
+            return Readiness(ready, observed, required)
         return Readiness(self._ready, self._samples_seen, self.warm_up)
 
     def learn_one(self, x: dict[str, float]) -> None:
         """Update detector state with one sample."""
+        if self._rust is not None:
+            if self._boundary.schema.is_established:
+                timestamp, values = self._boundary.preview_values(x)
+                self._rust.learn_values(values)
+                self._boundary.clock.commit(timestamp)
+                return
+            event = self._boundary.preview(x)
+            self._rust.learn_values(event.features.values.tolist())
+            self._boundary.commit(event)
+            return
+
         event = self._boundary.preview(x)
         vector = event.features.values
 
@@ -282,6 +508,12 @@ class LODA(BaseModel):
 
     def score_one(self, x: dict[str, float]) -> float:
         """Compute anomaly score for one sample."""
+        if self._rust is not None:
+            _, values = self._boundary.preview_values(x)
+            if not self._boundary.schema.is_established or not self._rust.ready:
+                return 0.0
+            return float(self._rust.score_values(values))
+
         event = self._boundary.preview(x)
         if not self._boundary.schema.is_established or not self._ready:
             return 0.0
@@ -301,6 +533,18 @@ class LODA(BaseModel):
         the baseline, the mean entropy of the histograms: the score a typical
         event gets. All shares are 0 during warm-up.
         """
+        if self._rust is not None:
+            if self._boundary.schema.is_established:
+                _, values = self._boundary.preview_values(x)
+                names = self._boundary.schema.names
+                assert names is not None
+                if not self._rust.ready:
+                    return dict.fromkeys(names, 0.0)
+                shares_list = self._rust.attribute_values(values)
+                return dict(zip(names, shares_list, strict=True))
+            event = self._boundary.preview(x)
+            return dict.fromkeys(event.features.names, 0.0)
+
         event = self._boundary.preview(x)
         names = event.features.names
         if not self._boundary.schema.is_established or not self._ready:

@@ -159,6 +159,13 @@ before feature vectorization. MStream warm-up uses the integer bucket-index
 distance, so gaps between explicit bucket numbers count toward
 `warm_up` even when no event was observed in those buckets.
 
+All three sketch detectors (`LODA`, `MStream`, and `RSHash`) accept
+`backend="auto"` (default), `"python"`, or `"rust"`. With `aberrant[rust]`
+installed, `"auto"` delegates to `aberrant-rs` and reproduces the Python model
+(including `LODA.attribute_one`); without it, `"auto"` uses Python and `"rust"`
+raises `ImportError`. Pickles store a portable state layout and restore under
+either backend.
+
 ### Graph-stream detectors
 
 | Class | What it scores | Default score | State policy |

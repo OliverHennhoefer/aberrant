@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import copy
 import math
+from typing import Any
 
 import numpy as np
 
+from aberrant._utils.backend import Backend, resolve_backend
 from aberrant._utils.rng import Rng
 from aberrant._utils.validation import NumericEventBoundary, coerce_integer_count
+from aberrant.base._parameters import checked_state, versioned_state
 from aberrant.base.model import BaseModel
 from aberrant.base.readiness import Readiness
 
@@ -56,6 +60,11 @@ class RSHash(BaseModel):
     number of learned samples, the most any bucket can hold. The score is the
     mean over subspaces.
 
+    The optional ``aberrant-rs`` package, installed by ``aberrant[rust]``,
+    holds a Rust port of this model that runs many times faster and reproduces
+    the Python reference. ``backend`` picks the implementation; pickles restore
+    under either one.
+
     Notes:
     - Scores are continuous, non-negative, and bounded in ``[0, 1]``.
     - Memory usage is bounded by ``n_members * n_hashes * sketch_width``.
@@ -77,6 +86,13 @@ class RSHash(BaseModel):
             uses one-based arrival order; explicit times must be finite and
             non-decreasing.
         seed: Seed for model-local subspace, shift, and hash generation.
+        backend: ``"auto"`` uses the Rust port when the matching
+            ``aberrant-rs`` is installed and Python otherwise, ``"python"``
+            always uses Python, and ``"rust"`` requires the Rust port.
+
+    Raises:
+        ImportError: ``backend`` is ``"rust"`` and the matching
+            ``aberrant-rs`` is not installed.
 
     References:
         Sathe, S., & Aggarwal, C. C. (2016). Subspace Outlier Detection in
@@ -98,6 +114,7 @@ class RSHash(BaseModel):
         warm_up: int = 64,
         time_key: str | None = None,
         seed: int | None = None,
+        backend: Backend = "auto",
     ) -> None:
         n_members = coerce_integer_count(n_members, label="n_members", minimum=1)
         n_hashes = coerce_integer_count(n_hashes, label="n_hashes", minimum=1)
@@ -123,14 +140,17 @@ class RSHash(BaseModel):
         self.warm_up = warm_up
         self.time_key = time_key
         self.seed = seed
+        self.backend = backend
 
+        self._init_constants()
+        self._reset_state()
+
+    def _init_constants(self) -> None:
         self._scale_renorm_threshold = 1e-12
         self._std_floor = 1e-6
         # With an array of buckets, these select one counter in every table.
-        self._components = np.arange(n_members)[:, None]
-        self._tables = np.arange(n_hashes)
-
-        self._reset_state()
+        self._components = np.arange(self.n_members)[:, None]
+        self._tables = np.arange(self.n_hashes)
 
     def _reset_state(self) -> None:
         self._rng = Rng(self.seed)
@@ -154,9 +174,240 @@ class RSHash(BaseModel):
         # changes the buckets of a point, so learning that point reuses them.
         self._scored: tuple[bytes, np.ndarray] | None = None
 
+        rust = resolve_backend(self.backend)
+        self._rust: Any = None
+        if rust is not None:
+            self._rust = rust.RSHash(
+                n_members=self.n_members,
+                n_hashes=self.n_hashes,
+                sketch_width=self.sketch_width,
+                subspace_size=self.subspace_size,
+                bin_width=self.bin_width,
+                decay=self.decay,
+                warm_up=self.warm_up,
+                seed=self._rng.key[0],
+            )
+
+    @property
+    def active_backend(self) -> str:
+        """Return ``"rust"`` or ``"python"``, whichever ``backend`` resolved to."""
+        return "python" if self._rust is None else "rust"
+
+    def __getstate__(self) -> dict[str, Any]:
+        """Return parameters and portable state usable by either backend."""
+        return versioned_state(
+            {
+                "params": self.get_params(),
+                "schema": self._boundary.schema.names,
+                "clock": {
+                    "arrival_index": self._boundary.clock.arrival_index,
+                    "max_time": self._boundary.clock.max_time,
+                },
+                "_scored": None,
+                "rshash": self._export_state(),
+            }
+        )
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Restore a pickle from either backend into this one's ``backend``."""
+        state = checked_state(self, state)
+        self.__dict__.update(state["params"])
+        self._init_constants()
+        self._reset_state()
+        schema = state["schema"]
+        if schema is not None:
+            self._boundary.schema._names = tuple(schema)
+        clock = state["clock"]
+        self._boundary.clock._arrival_index = clock["arrival_index"]
+        self._boundary.clock._max_time = clock["max_time"]
+        self._import_state(state["rshash"])
+
+    def _set_rng_state(self, rng_state: tuple[int, int]) -> None:
+        rng = copy.copy(self._rng)
+        gen_state, inc = rng_state
+        rng.state = (int(gen_state), int(inc))
+        self._rng = rng
+
+    def _export_state(self) -> dict[str, Any]:
+        """Return learned state in the portable layout both backends read."""
+        if self._rust is not None:
+            return dict(self._rust.export_state())
+        if self._counts is None:
+            return {
+                "dim": None,
+                "resolved_subspace_size": None,
+                "rng": self._rng.state,
+                "subspace_indices": b"",
+                "subspace_shifts": b"",
+                "hash_a": b"",
+                "hash_b": b"",
+                "counts": b"",
+                "mean": b"",
+                "m2": b"",
+                "n_stats": 0,
+                "samples_seen": 0,
+                "mass": self._mass,
+                "scale": self._scale,
+            }
+        assert self._subspace_indices is not None
+        assert self._subspace_shifts is not None
+        assert self._hash_a is not None
+        assert self._hash_b is not None
+        dim = (
+            len(self._boundary.schema.names)
+            if self._boundary.schema.names is not None
+            else (0 if self._mean is None else int(self._mean.size))
+        )
+        return {
+            "dim": dim,
+            "resolved_subspace_size": int(self._subspace_indices.shape[1]),
+            "rng": self._rng.state,
+            "subspace_indices": np.ascontiguousarray(
+                self._subspace_indices, dtype="<i8"
+            ).tobytes(),
+            "subspace_shifts": np.ascontiguousarray(
+                self._subspace_shifts, dtype="<f8"
+            ).tobytes(),
+            "hash_a": np.ascontiguousarray(self._hash_a, dtype="<i8").tobytes(),
+            "hash_b": np.ascontiguousarray(self._hash_b, dtype="<i8").tobytes(),
+            "counts": np.ascontiguousarray(self._counts, dtype="<f8").tobytes(),
+            "mean": b""
+            if self._mean is None
+            else np.ascontiguousarray(self._mean, dtype="<f8").tobytes(),
+            "m2": b""
+            if self._m2 is None
+            else np.ascontiguousarray(self._m2, dtype="<f8").tobytes(),
+            "n_stats": self._n_stats,
+            "samples_seen": self._samples_seen,
+            "mass": self._mass,
+            "scale": self._scale,
+        }
+
+    def _import_state(self, state: dict[str, Any]) -> None:
+        """Replace learned state with one from ``_export_state``."""
+        if self._rust is not None:
+            self._rust.import_state(state)
+            return
+        required = (
+            "dim",
+            "resolved_subspace_size",
+            "rng",
+            "subspace_indices",
+            "subspace_shifts",
+            "hash_a",
+            "hash_b",
+            "counts",
+            "mean",
+            "m2",
+            "n_stats",
+            "samples_seen",
+            "mass",
+            "scale",
+        )
+        for key in required:
+            if key not in state:
+                raise ValueError(f"Invalid RSHash state: missing '{key}'")
+        mass = float(state["mass"])
+        scale = float(state["scale"])
+        if (
+            not math.isfinite(mass)
+            or mass < 0.0
+            or not math.isfinite(scale)
+            or scale <= 0.0
+        ):
+            raise ValueError("Invalid RSHash state: mass or scale out of valid range")
+
+        dim = state["dim"]
+        sub_size = state["resolved_subspace_size"]
+        if dim is None and sub_size is None:
+            if (
+                int(state["samples_seen"]) != 0
+                or int(state["n_stats"]) != 0
+                or len(state["counts"]) > 0
+                or len(state["subspace_indices"]) > 0
+            ):
+                raise ValueError(
+                    "Invalid RSHash state: uninitialized RSHash cannot hold data"
+                )
+            self._subspace_indices = self._subspace_shifts = None
+            self._hash_a = self._hash_b = self._counts = None
+            self._mean = self._m2 = None
+            self._n_stats = self._samples_seen = 0
+            self._mass, self._scale = mass, scale
+            self._scored = None
+            self._set_rng_state(state["rng"])
+            return
+        if dim is None or sub_size is None:
+            raise ValueError(
+                "Invalid RSHash state: dim and resolved_subspace_size must both be set or None"
+            )
+        self._import_initialized(state, int(dim), int(sub_size), mass, scale)
+
+    def _import_initialized(
+        self,
+        state: dict[str, Any],
+        d: int,
+        s: int,
+        mass: float,
+        scale: float,
+    ) -> None:
+        m, h, w = self.n_members, self.n_hashes, self.sketch_width
+        if d <= 0 or s <= 0 or s > d:
+            raise ValueError(
+                "Invalid RSHash state: dim or resolved_subspace_size out of range"
+            )
+        sub_idx = np.frombuffer(state["subspace_indices"], dtype="<i8")
+        sub_shifts = np.frombuffer(state["subspace_shifts"], dtype="<f8")
+        hash_a = np.frombuffer(state["hash_a"], dtype="<i8")
+        hash_b = np.frombuffer(state["hash_b"], dtype="<i8")
+        counts = np.frombuffer(state["counts"], dtype="<f8")
+        mean = np.frombuffer(state["mean"], dtype="<f8")
+        m2 = np.frombuffer(state["m2"], dtype="<f8")
+        n_stats = int(state["n_stats"])
+        if (
+            sub_idx.size != m * s
+            or sub_shifts.size != m * s
+            or hash_a.size != m * h * s
+            or hash_b.size != m * h
+            or counts.size != m * h * w
+            or bool(((sub_idx < 0) | (sub_idx >= d)).any())
+            or not np.isfinite(sub_shifts).all()
+            or not np.isfinite(counts).all()
+            or bool((counts < 0.0).any())
+        ):
+            raise ValueError("Invalid RSHash state: hash or count arrays invalid")
+        if n_stats == 0:
+            if mean.size or m2.size:
+                raise ValueError("Invalid RSHash state: running stats mismatch")
+            self._mean = self._m2 = None
+        else:
+            if (
+                mean.size != d
+                or m2.size != d
+                or not np.isfinite(mean).all()
+                or not np.isfinite(m2).all()
+                or bool((m2 < 0.0).any())
+            ):
+                raise ValueError("Invalid RSHash state: running stats mismatch")
+            self._mean = mean.astype(np.float64, copy=True)
+            self._m2 = m2.astype(np.float64, copy=True)
+
+        self._subspace_indices = sub_idx.reshape(m, s).astype(np.int32, copy=True)
+        self._subspace_shifts = sub_shifts.reshape(m, s).astype(np.float64, copy=True)
+        self._hash_a = hash_a.reshape(m, h, s).astype(np.int64, copy=True)
+        self._hash_b = hash_b.reshape(m, h).astype(np.int64, copy=True)
+        self._counts = counts.reshape(m, h, w).astype(np.float64, copy=True)
+        self._n_stats = n_stats
+        self._samples_seen = int(state["samples_seen"])
+        self._mass, self._scale = mass, scale
+        self._scored = None
+        self._set_rng_state(state["rng"])
+
     @property
     def n_samples_seen(self) -> int:
         """Number of samples processed with learn_one."""
+        if self._rust is not None:
+            return int(self._rust.n_samples_seen)
         return self._samples_seen
 
     def _initialize_hash_state(self, n_features: int) -> None:
@@ -231,10 +482,10 @@ class RSHash(BaseModel):
         delta2 = vector - self._mean
         self._m2 += delta * delta2
 
-    def _preview_scale(self, current_time: int | float) -> float:
-        """Preview fading relative to the boundary's last committed timestamp."""
-        if self._samples_seen == 0 or self.decay == 0.0:
-            return self._scale
+    def _decay_factor_for(self, current_time: int | float) -> float:
+        """Compute ``exp(-decay * elapsed_time)`` relative to the last timestamp."""
+        if self.n_samples_seen == 0 or self.decay == 0.0:
+            return 1.0
         previous_time = self._boundary.clock.max_time
         try:
             delta = _time_difference(current_time, previous_time)
@@ -242,7 +493,7 @@ class RSHash(BaseModel):
             log_delta = _log_time_difference(current_time, previous_time)
         else:
             if delta <= 745.0:
-                return self._scale * math.exp(-self.decay * delta)
+                return math.exp(-self.decay * delta)
             log_delta = (
                 _log_time_difference(current_time, previous_time)
                 if isinstance(delta, float) and math.isinf(delta)
@@ -253,7 +504,17 @@ class RSHash(BaseModel):
         log_elapsed_decay = log_delta + math.log(self.decay)
         if log_elapsed_decay > math.log(745.0):
             return 0.0
-        return self._scale * math.exp(-math.exp(log_elapsed_decay))
+        return math.exp(-math.exp(log_elapsed_decay))
+
+    def _preview_scale(self, current_time: int | float) -> float:
+        """Preview fading relative to the boundary's last committed timestamp."""
+        scale = float(self._rust.scale) if self._rust is not None else self._scale
+        if self.n_samples_seen == 0 or self.decay == 0.0:
+            return scale
+        factor = self._decay_factor_for(current_time)
+        if factor == 0.0:
+            return 0.0
+        return scale * factor
 
     def _bucket_indices(self, normalized: np.ndarray) -> np.ndarray:
         if (
@@ -299,10 +560,26 @@ class RSHash(BaseModel):
     @property
     def readiness(self) -> Readiness:
         """Ready once ``warm_up`` events, and at least one, have been learned."""
+        if self._rust is not None:
+            ready, observed, required = self._rust.readiness
+            return Readiness(ready, observed, required)
         return Readiness.after(self._samples_seen, max(self.warm_up, 1))
 
     def learn_one(self, x: dict[str, float]) -> None:
         """Update detector state with one sample."""
+        if self._rust is not None:
+            if self._boundary.schema.is_established:
+                timestamp, values = self._boundary.preview_values(x)
+                factor = self._decay_factor_for(timestamp.value)
+                self._rust.learn_values(values, factor)
+                self._boundary.clock.commit(timestamp)
+                return
+            event = self._boundary.preview(x)
+            factor = self._decay_factor_for(event.timestamp.value)
+            self._rust.learn_values(event.features.values.tolist(), factor)
+            self._boundary.commit(event)
+            return
+
         event = self._boundary.preview(x)
         current_time = event.timestamp.value
         vector = event.features.values
@@ -337,6 +614,13 @@ class RSHash(BaseModel):
 
     def score_one(self, x: dict[str, float]) -> float:
         """Compute anomaly score for one sample."""
+        if self._rust is not None:
+            timestamp, values = self._boundary.preview_values(x)
+            if not self._boundary.schema.is_established or not self._rust.ready:
+                return 0.0
+            factor = self._decay_factor_for(timestamp.value)
+            return float(self._rust.score_values(values, factor))
+
         event = self._boundary.preview(x)
         if not self._boundary.schema.is_established or self._counts is None:
             return 0.0
