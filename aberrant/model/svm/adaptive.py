@@ -157,7 +157,8 @@ class AdaptiveOneClassSVM(BaseModel):
         )
         # vecdot takes the same dot product of every row as np.dot of each.
         distances: np.ndarray = np.vecdot(differences, differences)
-        return np.exp(-self.gamma * distances)
+        kernel_values: np.ndarray = np.exp(-self.gamma * distances)
+        return kernel_values
 
     def _update_kernel_matrix(self, std: np.ndarray) -> None:
         """Recompute the support-vector kernel matrix in current coordinates."""
