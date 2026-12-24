@@ -168,10 +168,16 @@ impl Rng {
         (self.next_u64() >> 11) as f64 * UNIT
     }
 
-    /// `low + (high - low) * random()`.
+    /// Interpolate with one draw, including when the width overflows.
     #[inline]
     pub fn uniform(&mut self, low: f64, high: f64) -> f64 {
-        low + (high - low) * self.random()
+        let u = self.random();
+        let width = high - low;
+        if width.is_infinite() {
+            low * (1.0 - u) + high * u
+        } else {
+            low + width * u
+        }
     }
 
     /// An integer in `[0, n)` by Lemire's method.

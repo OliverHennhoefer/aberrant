@@ -49,7 +49,8 @@ Generator
     rare, but they consume outputs, so each value takes the next accepted one.
 
 ``uniform(low, high)``
-    ``low + (high - low) * random()``.
+    ``low + (high - low) * u`` for one draw ``u = random()``. If the width
+    overflows, use ``low * (1 - u) + high * u`` with the same draw.
 
 ``standard_normal()``
     Box-Muller on two uniforms ``u1, u2`` drawn in that order, keeping one of
@@ -259,11 +260,26 @@ class Rng:
         high: float | np.ndarray = 1.0,
         size: int | tuple[int, ...] | None = None,
     ) -> Any:
-        """Return ``low + (high - low) * random()``, broadcast like NumPy."""
+        """Interpolate between the bounds, even if their difference overflows."""
         if size is None and np.ndim(low) == 0 and np.ndim(high) == 0:
-            return low + (high - low) * self._generator.random()
+            lo, hi = float(low), float(high)
+            width = hi - lo
+            u = self._generator.random()
+            if math.isinf(width):
+                return lo * (1.0 - u) + hi * u
+            return lo + width * u
         draws = self._generator.random(_shape(size, low, high))
-        return np.asarray(low) + (np.asarray(high) - np.asarray(low)) * draws
+        lows, highs = np.asarray(low, dtype=float), np.asarray(high, dtype=float)
+        with np.errstate(over="ignore"):
+            widths = highs - lows
+        wide = np.isinf(widths)
+        if not wide.any():
+            return lows + widths * draws
+        return np.where(
+            wide,
+            lows * (1.0 - draws) + highs * draws,
+            lows + np.where(wide, 0.0, widths) * draws,
+        )
 
     # Integers ----------------------------------------------------------------
 

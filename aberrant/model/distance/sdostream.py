@@ -159,7 +159,8 @@ class SDOStream(BaseModel):
 
         idx = slice(0, self._n_observers)
         deltas = current_time - self._time_touched[idx]
-        return self._observations[idx] * self._decay_factor(deltas)
+        decayed: np.ndarray = self._observations[idx] * self._decay_factor(deltas)
+        return decayed
 
     def _pairwise_distances(
         self, vector: np.ndarray, observer_matrix: np.ndarray
