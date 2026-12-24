@@ -2,17 +2,9 @@ name: CI
 
 on:
   pull_request:
-    paths-ignore:
-      - "docs/**"
-      - "*.md"
-      - "mkdocs.yml"
   push:
     branches:
       - main
-    paths-ignore:
-      - "docs/**"
-      - "*.md"
-      - "mkdocs.yml"
 
 permissions:
   contents: read
