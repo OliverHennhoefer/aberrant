@@ -183,6 +183,7 @@ class TestLODA(unittest.TestCase):
             n_bins=16,
             warm_up=10,
             time_key=None,
+            backend="python",
         )
 
         for i in range(250):
@@ -215,6 +216,7 @@ class TestLODA(unittest.TestCase):
             warm_up=12,
             decay=1.0,
             time_key=None,
+            backend="python",
         )
         for i in range(100):
             model.learn_one({"a": float(i % 10), "b": float((i * 2) % 9)})
@@ -233,7 +235,7 @@ class TestLODA(unittest.TestCase):
         np.testing.assert_allclose(model._bin_totals, before_totals)
 
     def test_reset_restores_cold_state(self) -> None:
-        model = self.create_model()
+        model = self.create_model(backend="python")
         for i in range(100):
             model.learn_one({"t": float(i), "a": float(i), "b": float(i + 1)})
 
@@ -257,7 +259,13 @@ class TestLODA(unittest.TestCase):
 
     def test_warm_up_batches_count_every_row_once(self) -> None:
         events = score_sequences.make_stream(seed=7, n_events=200, n_features=5)
-        params = {"n_projections": 12, "n_bins": 9, "warm_up": 100, "seed": 4}
+        params = {
+            "n_projections": 12,
+            "n_bins": 9,
+            "warm_up": 100,
+            "seed": 4,
+            "backend": "python",
+        }
         reference = LODA(**params)
         reference_scores = score_sequences.score_then_learn(reference, events)
         # A row needs 8 * 12 comparisons. Bounds below that still take one row

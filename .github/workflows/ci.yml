@@ -168,12 +168,15 @@ jobs:
             tests/test_rng.py \
             tests/test_asd_rust.py \
             tests/test_halfspace_rust.py \
+            tests/test_loda_rust.py \
             tests/test_lof_rust.py \
             tests/test_mondrian_rust.py \
+            tests/test_mstream_rust.py \
             tests/test_nets_rust.py \
             tests/test_online_rust.py \
             tests/test_random_cut_rust.py \
             tests/test_rhf_rust.py \
+            tests/test_rshash_rust.py \
             tests/test_sdostream_rust.py \
             tests/test_xstream_rust.py \
             tests/models/test_distance_lof.py \
@@ -186,6 +189,9 @@ jobs:
             tests/models/test_forest_rand_hist.py \
             tests/models/test_forest_random_cut.py \
             tests/models/test_forest_xstream.py \
+            tests/models/test_sketch_loda.py \
+            tests/models/test_sketch_mstream.py \
+            tests/models/test_sketch_rshash.py \
             tests/models/test_attribution.py \
             tests/test_persistence.py \
             -q

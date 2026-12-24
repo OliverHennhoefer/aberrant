@@ -100,7 +100,9 @@ class TestMStream(unittest.TestCase):
                 )
 
     def test_numeric_transform_and_online_min_max_match_author_code(self) -> None:
-        model = MStream(n_hashes=1, sketch_width=11, time_key="t", seed=1)
+        model = MStream(
+            n_hashes=1, sketch_width=11, time_key="t", seed=1, backend="python"
+        )
         model.learn_one({"t": 1.0, "x": 0.0})
         model.learn_one({"t": 1.0, "x": 99.0})
         self.assertIsNotNone(model._state)
@@ -115,7 +117,7 @@ class TestMStream(unittest.TestCase):
         self.assertAlmostEqual(float(normalized[0]), expected)
 
     def test_creates_individual_and_complete_record_sketches(self) -> None:
-        model = self.create_model(n_hashes=3, sketch_width=64)
+        model = self.create_model(n_hashes=3, sketch_width=64, backend="python")
         model.learn_one({"t": 1.0, "x": 1.0, "y": 2.0, "category": 3.0})
         self.assertIsNotNone(model._state)
         assert model._state is not None
@@ -125,7 +127,9 @@ class TestMStream(unittest.TestCase):
         self.assertEqual(model._state.record.counts.current.shape, (3, 64))
 
     def test_full_record_hash_uses_all_attributes(self) -> None:
-        model = MStream(n_hashes=1, sketch_width=4, time_key="t", seed=1)
+        model = MStream(
+            n_hashes=1, sketch_width=4, time_key="t", seed=1, backend="python"
+        )
         model.learn_one({"t": 1.0, "x": 1.0, "y": 1.0})
         self.assertIsNotNone(model._state)
         assert model._state is not None
@@ -147,7 +151,9 @@ class TestMStream(unittest.TestCase):
         self.assertNotEqual(int(first[0]), int(second[0]))
 
     def test_score_matches_sum_of_attribute_and_record_contributions(self) -> None:
-        model = MStream(n_hashes=1, sketch_width=128, time_key="t", seed=3)
+        model = MStream(
+            n_hashes=1, sketch_width=128, time_key="t", seed=3, backend="python"
+        )
         sample = {"t": 1.0, "x": 1.0}
         model.learn_one(sample)
         self.assertIsNotNone(model._state)
@@ -199,7 +205,7 @@ class TestMStream(unittest.TestCase):
                 self.assertAlmostEqual(model.score_one(query), expected)
 
     def test_rollover_decays_current_counts_once_like_author_code(self) -> None:
-        model = self.create_model(n_hashes=1, sketch_width=1024)
+        model = self.create_model(n_hashes=1, sketch_width=1024, backend="python")
         sample = {"t": 1.0, "x": 1.0, "category": 2.0}
         model.learn_one(sample)
         self.assertIsNotNone(model._state)
@@ -214,7 +220,7 @@ class TestMStream(unittest.TestCase):
         )
 
     def test_score_one_does_not_advance_decay_or_normalize_state(self) -> None:
-        model = self.create_model()
+        model = self.create_model(backend="python")
         model.learn_one({"t": 1.0, "x": 1.0, "category": 2.0})
         self.assertIsNotNone(model._state)
         assert model._state is not None
@@ -234,7 +240,7 @@ class TestMStream(unittest.TestCase):
     def test_score_before_learning_does_not_initialize_schema_or_rng_state(
         self,
     ) -> None:
-        model = self.create_model()
+        model = self.create_model(backend="python")
         rng_state = model._rng.state
 
         score = model.score_one({"t": 1.0, "x": 2.0, "category": 3.0})
@@ -270,7 +276,7 @@ class TestMStream(unittest.TestCase):
             model.score_one({"t": 1.0, "x": 1.0, "category": 2.0})
 
     def test_internal_clock_fallback_without_time_key(self) -> None:
-        model = MStream(time_key=None, seed=3)
+        model = MStream(time_key=None, seed=3, backend="python")
         sample = {"x": 1.0, "y": 2.0}
         model.learn_one(sample)
         model.learn_one(sample)
@@ -299,7 +305,7 @@ class TestMStream(unittest.TestCase):
         )
 
     def test_sketch_shapes_are_bounded(self) -> None:
-        model = self.create_model(sketch_width=64)
+        model = self.create_model(sketch_width=64, backend="python")
         model.learn_one({"t": 0.0, "x": 1.0, "category": 3.0})
         self.assertIsNotNone(model._state)
         assert model._state is not None
@@ -324,7 +330,7 @@ class TestMStream(unittest.TestCase):
         self.assertEqual(model._state.record.counts.current.shape, record_shape)
 
     def test_reset_restores_cold_state(self) -> None:
-        model = self.create_model()
+        model = self.create_model(backend="python")
         model.learn_one({"t": 1.0, "x": 1.0, "category": 2.0})
         model.reset()
         self.assertEqual(model.n_samples_seen, 0)
@@ -382,6 +388,7 @@ class TestMStreamExactness(unittest.TestCase):
             time_key="t",
             categorical_features=("a", "b"),
             seed=4,
+            backend="python",
         )
         model.learn_one({"x": 1.0, "y": 0.0, "a": 2.0, "b": 2.0, "t": 0})
         model.learn_one({"x": 4.0, "y": 0.5, "a": 2.0, "b": 9.0, "t": 0})

@@ -8,3 +8,4 @@
 pub mod distance;
 pub mod forest;
 pub mod rng;
+pub mod sketch;

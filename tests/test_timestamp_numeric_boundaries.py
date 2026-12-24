@@ -86,8 +86,8 @@ def test_rshash_mixed_timestamps_preserve_small_gaps_above_float_precision(
     previous, current = (
         (float(base), base + gap) if float_first else (base - gap, float(base))
     )
-    model = RSHash(time_key="t", warm_up=1, seed=3)
-    reference = RSHash(time_key="t", warm_up=1, seed=3)
+    model = RSHash(time_key="t", warm_up=1, seed=3, backend="python")
+    reference = RSHash(time_key="t", warm_up=1, seed=3, backend="python")
     model.learn_one({"x": 1.0, "t": previous})
     reference.learn_one({"x": 1.0, "t": 0})
 

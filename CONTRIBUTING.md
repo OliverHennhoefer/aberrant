@@ -124,9 +124,10 @@ stays the reference: a port must reproduce it, which
 `tests/data/rng_vectors.json` and `tests/test_rng_rust.py` check for the
 random stream and `tests/test_*_rust.py` check for all seven forest models
 (`ASDIsolationForest`, `HalfSpaceTrees`, `MondrianIsolationForest`,
-`OnlineIsolationForest`, `RHF`, `RandomCutForest`, and `XStream`) and the
+`OnlineIsolationForest`, `RHF`, `RandomCutForest`, and `XStream`), the
 distance models (`CellNeighborhoodDetector`, `LocalOutlierFactor`, and
-`SDOStream`). Python code
+`SDOStream`), and all three sketch models (`LODA`, `MStream`, and `RSHash`).
+Python code
 that a port mirrors therefore adds in a fixed order: left-to-right loops or
 `np.add.accumulate`, not `np.sum`, `np.mean` or `sum()`, whose pairwise or
 compensated sums are hard to reproduce. None of this is needed for Python-only
