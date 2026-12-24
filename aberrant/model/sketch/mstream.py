@@ -320,7 +320,10 @@ class MStream(BaseModel):
         return np.asarray(normalized, dtype=np.float64)
 
     def _numeric_bins(self, normalized: np.ndarray) -> np.ndarray:
-        return np.floor(normalized * float(self.sketch_width - 1)).astype(np.intp)
+        bins: np.ndarray = np.floor(normalized * float(self.sketch_width - 1)).astype(
+            np.intp
+        )
+        return bins
 
     def _numeric_cells(
         self, state: _NumericState, normalized: np.ndarray
