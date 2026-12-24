@@ -10,8 +10,9 @@ pip install "aberrant[rust]"
 ```
 
 aberrant stays pure Python and uses this module when it is installed in the
-same version. Models with a Rust backend (`RandomCutForest`,
-`MondrianIsolationForest`, `OnlineIsolationForest`, and `XStream`) then run
-in Rust and reproduce their Python models (bit for bit on arithmetic scores,
-and up to last-bit `log`/`pow` rounding otherwise). Nothing else changes:
-the models keep their API, and their pickles load with or without this package.
+same version. All forest detectors (`ASDIsolationForest`, `HalfSpaceTrees`,
+`MondrianIsolationForest`, `OnlineIsolationForest`, `RHF`, `RandomCutForest`,
+and `XStream`) then run in Rust and reproduce their Python models (bit for bit
+on arithmetic scores, and up to last-bit `log`/`pow` rounding otherwise).
+Nothing else changes: the models keep their API, and their pickles load with or
+without this package.

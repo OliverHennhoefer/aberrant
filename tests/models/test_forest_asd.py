@@ -104,6 +104,7 @@ class TestASDIsolationForest(unittest.TestCase):
             window_size=4,
             retrain_interval=2,
             seed=42,
+            backend="python",
         )
         for value in [1.0, 2.0, 3.0, 4.0]:
             forest.learn_one({"feature": value})
@@ -125,7 +126,7 @@ class TestASDIsolationForest(unittest.TestCase):
         )
 
     def test_tree_selects_from_variable_features(self):
-        forest = ASDIsolationForest(max_samples=4, seed=42)
+        forest = ASDIsolationForest(max_samples=4, seed=42, backend="python")
         data = np.array([[1.0, 1.0], [1.0, 2.0], [1.0, 3.0], [1.0, 4.0]])
 
         tree = forest._build_tree(data)
@@ -136,7 +137,7 @@ class TestASDIsolationForest(unittest.TestCase):
 
     def test_feature_names_initialization(self):
         """Test feature names establishment on first sample."""
-        forest = ASDIsolationForest(max_samples=5)
+        forest = ASDIsolationForest(max_samples=5, backend="python")
 
         # Before learning, no features established
         self.assertIsNone(forest._schema.names)
@@ -166,7 +167,7 @@ class TestASDIsolationForest(unittest.TestCase):
 
     def test_tree_limit_enforcement(self):
         """Test that number of trees doesn't exceed n_trees."""
-        forest = ASDIsolationForest(n_trees=3, max_samples=2, seed=42)
+        forest = ASDIsolationForest(n_trees=3, max_samples=2, seed=42, backend="python")
 
         # Generate enough data to create more trees than n_trees
         for i in range(20):  # This should trigger multiple tree creations
@@ -297,8 +298,12 @@ class TestASDIsolationForest(unittest.TestCase):
 
     def test_n_estimators_effect(self):
         """Test that different numbers of estimators affect results."""
-        forest_few = ASDIsolationForest(n_trees=3, max_samples=15, seed=42)
-        forest_many = ASDIsolationForest(n_trees=20, max_samples=15, seed=42)
+        forest_few = ASDIsolationForest(
+            n_trees=3, max_samples=15, seed=42, backend="python"
+        )
+        forest_many = ASDIsolationForest(
+            n_trees=20, max_samples=15, seed=42, backend="python"
+        )
 
         # Train on same data
         training_data = self.data_generator.generate_streaming_data(n=100, n_features=3)
@@ -329,7 +334,9 @@ class TestASDIsolationForest(unittest.TestCase):
 
     def test_repr_string(self):
         """Test string representation includes key parameters."""
-        forest = ASDIsolationForest(n_trees=25, max_samples=64, seed=999)
+        forest = ASDIsolationForest(
+            n_trees=25, max_samples=64, seed=999, backend="python"
+        )
 
         # Add some trees to test n_trees display
         for i in range(70):  # Enough to create some trees
@@ -381,7 +388,7 @@ class TestASDIsolationForest(unittest.TestCase):
 
     def test_tree_building_with_identical_values(self):
         """Test tree building when all values in a feature are identical."""
-        forest = ASDIsolationForest(n_trees=2, max_samples=3, seed=42)
+        forest = ASDIsolationForest(n_trees=2, max_samples=3, seed=42, backend="python")
 
         # Add identical points to create a tree
         identical_points = [
@@ -499,7 +506,7 @@ class TestASDIsolationForestExactness(unittest.TestCase):
         }
         for name, data in datasets.items():
             with self.subTest(data=name):
-                forest = ASDIsolationForest(seed=2)
+                forest = ASDIsolationForest(seed=2, backend="python")
                 reference_rng = Rng(2)
 
                 tree = forest._build_tree(data)
@@ -524,7 +531,7 @@ class TestASDIsolationForestExactness(unittest.TestCase):
                 return low
 
         data = np.random.default_rng(8).normal(size=(16, 3))
-        forest = ASDIsolationForest(seed=9)
+        forest = ASDIsolationForest(seed=9, backend="python")
         forest.rng = SplitAtMinimum(9)
 
         tree = forest._build_tree(data)
@@ -533,7 +540,9 @@ class TestASDIsolationForestExactness(unittest.TestCase):
 
     def test_flat_forest_walks_match_node_walks(self):
         events = score_sequences.make_stream(seed=3, n_events=300, n_features=4)
-        forest = ASDIsolationForest(n_trees=40, max_samples=64, seed=4)
+        forest = ASDIsolationForest(
+            n_trees=40, max_samples=64, seed=4, backend="python"
+        )
         for event in events:
             forest.learn_one(event)
         flat = forest._flat

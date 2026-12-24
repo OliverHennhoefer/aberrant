@@ -5,11 +5,14 @@ from __future__ import annotations
 import math
 from collections.abc import Iterable
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 
+from aberrant._utils.backend import Backend, resolve_backend
 from aberrant._utils.rng import Rng
 from aberrant._utils.validation import FeatureSchema, coerce_integer_count
+from aberrant.base._parameters import checked_state, versioned_state
 from aberrant.base.model import BaseModel
 from aberrant.base.readiness import Readiness
 
@@ -105,8 +108,8 @@ def _selected_features(weights: np.ndarray, randoms: np.ndarray) -> np.ndarray:
     ``np.searchsorted`` finds; rows with infinite or NaN weights still use
     ``np.searchsorted`` for its ordering of NaN.
     """
-    totals = weights.sum(axis=1)
     cumulative = np.cumsum(weights, axis=1)
+    totals = cumulative[:, -1]
     targets = randoms * totals
     counts = np.count_nonzero(cumulative < targets[:, np.newaxis], axis=1)
     for row in np.flatnonzero(~np.isfinite(totals)).tolist():
@@ -315,7 +318,7 @@ class _RandomHistogramTree:
             matrix = np.array(points)
             moments = np.array([_fold_moments(column) for column in matrix.T.tolist()])
             weights = _kurtosis_weights(moments)
-            total = float(np.sum(weights))
+            total = float(np.cumsum(weights)[-1])
         if total <= 0.0:
             return _RHFLeaf(depth=depth, node_id=node_id, points=list(points))
         feature_random, split_random = self._random_values(node_id, draws)
@@ -389,6 +392,239 @@ class _RandomHistogramTree:
         return self._leaf_size_from(node, point)
 
 
+def _int_to_words(value: int) -> list[int]:
+    """Encode a non-negative Python int into canonical little-endian 64-bit limbs."""
+    words: list[int] = []
+    remaining = value
+    while remaining:
+        words.append(remaining & 0xFFFFFFFFFFFFFFFF)
+        remaining >>= 64
+    return words if words else [0]
+
+
+def _words_to_int(words: list[int]) -> int:
+    """Decode little-endian 64-bit limbs into a non-negative Python int."""
+    value = 0
+    for shift, word in enumerate(words):
+        if word < 0 or word >= (1 << 64):
+            raise ValueError("Invalid forest state: node_id word out of u64 range")
+        value |= word << (64 * shift)
+    return value
+
+
+def _export_rhf_tree(tree: _RandomHistogramTree) -> dict[str, Any]:
+    """Serialize one ``_RandomHistogramTree`` into the backend-neutral dict."""
+    node_random = [
+        (_int_to_words(nid), float(a), float(b))
+        for nid, (a, b) in tree._node_random.items()
+    ]
+    node_random.sort(key=lambda item: (len(item[0]), item[0]))
+
+    is_branch: list[int] = []
+    depth: list[int] = []
+    node_ids: list[list[int]] = []
+    split_feature: list[int] = []
+    split_value: list[float] = []
+    moments_parts: list[bytes] = []
+    leaf_sizes: list[int] = []
+    leaf_point_parts: list[bytes] = []
+
+    if tree.root is not None:
+        stack: list[_RHFNode] = [tree.root]
+        while stack:
+            node = stack.pop()
+            depth.append(node.depth)
+            node_ids.append(_int_to_words(node.node_id))
+            if isinstance(node, _RHFLeaf):
+                is_branch.append(0)
+                leaf_sizes.append(len(node.points))
+                for point in node.points:
+                    leaf_point_parts.append(point.astype("<f8").tobytes())
+            else:
+                is_branch.append(1)
+                split_feature.append(node.split_feature)
+                split_value.append(node.split_value)
+                moments_parts.append(node.moments.astype("<f8").tobytes())
+                stack.append(node.right)
+                stack.append(node.left)
+
+    return {
+        "node_random": node_random,
+        "is_branch": bytes(is_branch),
+        "depth": np.asarray(depth, dtype="<i8").tobytes(),
+        "node_ids": node_ids,
+        "split_feature": np.asarray(split_feature, dtype="<i8").tobytes(),
+        "split_value": np.asarray(split_value, dtype="<f8").tobytes(),
+        "moments": b"".join(moments_parts),
+        "leaf_sizes": np.asarray(leaf_sizes, dtype="<i8").tobytes(),
+        "leaf_points": b"".join(leaf_point_parts),
+    }
+
+
+def _decode_rhf_leaf(
+    *,
+    depth: int,
+    node_id: int,
+    dim: int,
+    leaf_sizes: np.ndarray,
+    leaf_points: np.ndarray,
+    leaf_cursor: int,
+    point_cursor: int,
+) -> tuple[_RHFLeaf, int, int]:
+    if leaf_cursor >= leaf_sizes.size:
+        raise ValueError("Invalid forest state: truncated leaf_sizes")
+    sz = int(leaf_sizes[leaf_cursor])
+    needed = sz * dim
+    if sz < 0 or point_cursor + needed > leaf_points.size:
+        raise ValueError("Invalid forest state: truncated leaf_points")
+    pts_slice = leaf_points[point_cursor : point_cursor + needed]
+    if not np.isfinite(pts_slice).all():
+        raise ValueError("Invalid forest state: non-finite leaf point")
+    points = [row.copy() for row in pts_slice.reshape(sz, dim).astype(np.float64)]
+    return (
+        _RHFLeaf(depth=depth, node_id=node_id, points=points),
+        leaf_cursor + 1,
+        point_cursor + needed,
+    )
+
+
+def _decode_rhf_branch_meta(
+    *,
+    depth: int,
+    node_id: int,
+    dim: int,
+    node_random: dict[int, tuple[float, float]],
+    split_features: np.ndarray,
+    split_values: np.ndarray,
+    moments_arr: np.ndarray,
+    branch_cursor: int,
+) -> tuple[tuple[int, int, np.ndarray, int, float], int]:
+    if branch_cursor >= split_features.size or branch_cursor >= split_values.size:
+        raise ValueError("Invalid forest state: truncated branch metadata")
+    sf = int(split_features[branch_cursor])
+    sv = float(split_values[branch_cursor])
+    if not (0 <= sf < dim) or not math.isfinite(sv):
+        raise ValueError("Invalid forest state: invalid branch split")
+    m_start = branch_cursor * dim * 5
+    m_end = m_start + dim * 5
+    if m_end > moments_arr.size:
+        raise ValueError("Invalid forest state: truncated branch moments")
+    if node_id not in node_random:
+        raise ValueError("Invalid forest state: branch missing node_random")
+    moments_2d = moments_arr[m_start:m_end].reshape(dim, 5).astype(np.float64).copy()
+    return (depth, node_id, moments_2d, sf, sv), branch_cursor + 1
+
+
+def _import_rhf_tree(
+    data: dict[str, Any], max_depth: int, dim: int, rng: Rng
+) -> _RandomHistogramTree:
+    """Reconstruct one ``_RandomHistogramTree`` from ``_export_rhf_tree``."""
+    required = (
+        "node_random",
+        "is_branch",
+        "depth",
+        "node_ids",
+        "split_feature",
+        "split_value",
+        "moments",
+        "leaf_sizes",
+        "leaf_points",
+    )
+    for key in required:
+        if key not in data:
+            raise ValueError(f"Invalid forest state: missing tree key '{key}'")
+
+    is_branch = data["is_branch"]
+    depths = np.frombuffer(data["depth"], dtype="<i8")
+    node_ids = data["node_ids"]
+    n_nodes = len(is_branch)
+    if n_nodes == 0 or depths.size != n_nodes or len(node_ids) != n_nodes:
+        raise ValueError("Invalid forest state: tree preorder metadata mismatch")
+
+    node_random: dict[int, tuple[float, float]] = {}
+    for words, a, b in data["node_random"]:
+        fa, fb = float(a), float(b)
+        if not (math.isfinite(fa) and math.isfinite(fb)):
+            raise ValueError("Invalid forest state: non-finite node_random value")
+        node_random[_words_to_int(list(words))] = (fa, fb)
+
+    split_features = np.frombuffer(data["split_feature"], dtype="<i8")
+    split_values = np.frombuffer(data["split_value"], dtype="<f8")
+    moments_arr = np.frombuffer(data["moments"], dtype="<f8")
+    leaf_sizes = np.frombuffer(data["leaf_sizes"], dtype="<i8")
+    leaf_points = np.frombuffer(data["leaf_points"], dtype="<f8")
+
+    cursor = branch_cursor = leaf_cursor = point_cursor = 0
+    work: list[tuple[str, Any]] = [("visit", None)]
+    built: list[_RHFNode] = []
+
+    while work:
+        tag, payload = work.pop()
+        if tag == "branch":
+            d, nid, moments_2d, sf, sv = payload
+            right, left = built.pop(), built.pop()
+            built.append(
+                _RHFBranch(
+                    depth=d,
+                    node_id=nid,
+                    moments=moments_2d,
+                    split_feature=sf,
+                    split_value=sv,
+                    left=left,
+                    right=right,
+                )
+            )
+            continue
+
+        if cursor >= n_nodes:
+            raise ValueError("Invalid forest state: truncated preorder RHF tree")
+        kind = is_branch[cursor]
+        d = int(depths[cursor])
+        nid = _words_to_int(list(node_ids[cursor]))
+        cursor += 1
+        if kind == 0:
+            leaf, leaf_cursor, point_cursor = _decode_rhf_leaf(
+                depth=d,
+                node_id=nid,
+                dim=dim,
+                leaf_sizes=leaf_sizes,
+                leaf_points=leaf_points,
+                leaf_cursor=leaf_cursor,
+                point_cursor=point_cursor,
+            )
+            built.append(leaf)
+        elif kind == 1:
+            meta, branch_cursor = _decode_rhf_branch_meta(
+                depth=d,
+                node_id=nid,
+                dim=dim,
+                node_random=node_random,
+                split_features=split_features,
+                split_values=split_values,
+                moments_arr=moments_arr,
+                branch_cursor=branch_cursor,
+            )
+            work.extend((("branch", meta), ("visit", None), ("visit", None)))
+        else:
+            raise ValueError("Invalid forest state: invalid node kind")
+
+    if (
+        cursor != n_nodes
+        or branch_cursor != split_features.size
+        or branch_cursor != split_values.size
+        or branch_cursor * dim * 5 != moments_arr.size
+        or leaf_cursor != leaf_sizes.size
+        or point_cursor != leaf_points.size
+        or len(built) != 1
+    ):
+        raise ValueError("Invalid forest state: trailing data in RHF tree state")
+
+    tree = _RandomHistogramTree(max_depth, dim, rng)
+    tree._node_random = node_random
+    tree.root = built[0]
+    return tree
+
+
 class RHF(BaseModel):
     """
     STREamRHF tree-based unsupervised anomaly detector.
@@ -407,6 +643,12 @@ class RHF(BaseModel):
     The preview is kept, so learning the same point next applies it instead
     of planning the insertion again.
 
+    The optional ``aberrant-rs`` package, installed by ``aberrant[rust]``,
+    holds a Rust port of this model that builds the same trees and returns the
+    same scores (up to last-bit ``log`` and ``log1p`` rounding) many times
+    faster. ``backend`` picks the implementation; pickles restore under either
+    one.
+
     Args:
         n_trees: Number of independently seeded random histogram trees.
         max_depth: Maximum tree depth.
@@ -414,6 +656,13 @@ class RHF(BaseModel):
             each subsequent replacement window. It must exceed one.
         seed: Root seed from which independent per-tree random streams are
             derived.
+        backend: ``"auto"`` uses the Rust port when the matching
+            ``aberrant-rs`` is installed and Python otherwise, ``"python"``
+            always uses Python, and ``"rust"`` requires the Rust port.
+
+    Raises:
+        ImportError: ``backend`` is ``"rust"`` and the matching
+            ``aberrant-rs`` is not installed.
 
     References:
         Nesic, S., et al. (2022). STREamRHF: Tree-Based Unsupervised Anomaly
@@ -431,6 +680,7 @@ class RHF(BaseModel):
         max_depth: int = 5,
         window_size: int = 256,
         seed: int | None = None,
+        backend: Backend = "auto",
     ) -> None:
         n_trees = coerce_integer_count(n_trees, label="n_trees", minimum=1)
         max_depth = coerce_integer_count(max_depth, label="max_depth", minimum=1)
@@ -440,9 +690,13 @@ class RHF(BaseModel):
         self.max_depth = max_depth
         self.window_size = window_size
         self.seed = seed
-        self._schema = FeatureSchema()
+        self.backend = backend
 
-        self._root_rng = Rng(seed)
+        self._reset_state()
+
+    def _reset_state(self) -> None:
+        self._schema = FeatureSchema()
+        self._root_rng = Rng(self.seed)
         self._initial_window: list[np.ndarray] = []
         self._current_window: list[np.ndarray] = []
         self._trees: list[_RandomHistogramTree] = []
@@ -450,6 +704,126 @@ class RHF(BaseModel):
         # The point that was scored last and the insertions planned for it,
         # applied if the same point is learned next.
         self._previewed: tuple[np.ndarray, list[_Insertion]] | None = None
+        rust = resolve_backend(self.backend)
+        self._rust: Any = None
+        if rust is not None:
+            self._rust = rust.RHF(
+                n_trees=self.n_trees,
+                max_depth=self.max_depth,
+                window_size=self.window_size,
+                seed=self._root_rng.key[0],
+            )
+
+    @property
+    def active_backend(self) -> str:
+        """Return ``"rust"`` or ``"python"``, whichever ``backend`` resolved to."""
+        return "python" if self._rust is None else "rust"
+
+    def __getstate__(self) -> dict[str, Any]:
+        """Return parameters and portable state without transient previews."""
+        return versioned_state(
+            {
+                "params": self.get_params(),
+                "schema": self._schema.names,
+                "rhf": self._export_state(),
+            }
+        )
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Restore a pickle from either backend into this one's ``backend``."""
+        state = checked_state(self, state)
+        self.__dict__.update(state["params"])
+        self._reset_state()
+        schema = state["schema"]
+        if schema is not None:
+            self._schema._names = tuple(schema)
+        self._import_state(state["rhf"])
+
+    def _export_state(self) -> dict[str, Any]:
+        """Return learned state in the portable layout both backends read."""
+        if self._rust is not None:
+            return dict(self._rust.export_state())
+        dim = None if self._schema.names is None else len(self._schema.names)
+        init_bytes = b"".join(p.astype("<f8").tobytes() for p in self._initial_window)
+        cur_bytes = b"".join(p.astype("<f8").tobytes() for p in self._current_window)
+        return {
+            "dim": dim,
+            "root_seed": self._root_rng.key[0],
+            "forest_size": self._forest_size,
+            "initial_window": init_bytes,
+            "current_window": cur_bytes,
+            "trees": [_export_rhf_tree(tree) for tree in self._trees],
+        }
+
+    def _import_state(self, state: dict[str, Any]) -> None:
+        """Replace learned state with one from ``_export_state``."""
+        if self._rust is not None:
+            self._rust.import_state(state)
+            return
+        for key in (
+            "dim",
+            "root_seed",
+            "forest_size",
+            "initial_window",
+            "current_window",
+            "trees",
+        ):
+            if key not in state:
+                raise ValueError(f"Invalid forest state: missing '{key}'")
+        dim = state["dim"]
+        root_seed = int(state["root_seed"])
+        forest_size = int(state["forest_size"])
+        init_vals = np.frombuffer(state["initial_window"], dtype="<f8")
+        cur_vals = np.frombuffer(state["current_window"], dtype="<f8")
+        raw_trees = state["trees"]
+        root_rng = Rng(root_seed)
+
+        if dim is None:
+            if init_vals.size or cur_vals.size or raw_trees or forest_size != 0:
+                raise ValueError("Invalid forest state: uninitialized RHF has data")
+            restored_init: list[np.ndarray] = []
+            restored_cur: list[np.ndarray] = []
+            restored_trees: list[_RandomHistogramTree] = []
+        else:
+            d = int(dim)
+            if (
+                d <= 0
+                or init_vals.size % d != 0
+                or cur_vals.size % d != 0
+                or not np.isfinite(init_vals).all()
+                or not np.isfinite(cur_vals).all()
+            ):
+                raise ValueError("Invalid forest state: invalid window buffers")
+            init_rows = init_vals.size // d
+            cur_rows = cur_vals.size // d
+            if init_rows >= self.window_size or cur_rows >= self.window_size:
+                raise ValueError("Invalid forest state: window exceeds window_size")
+            if not raw_trees:
+                if cur_rows != 0 or forest_size != 0:
+                    raise ValueError(
+                        "Invalid forest state: unfitted RHF has forest data"
+                    )
+                restored_trees = []
+            else:
+                if len(raw_trees) != self.n_trees or init_rows != 0:
+                    raise ValueError("Invalid forest state: tree count mismatch")
+                restored_trees = [
+                    _import_rhf_tree(ts, self.max_depth, d, root_rng.child(idx))
+                    for idx, ts in enumerate(raw_trees)
+                ]
+            restored_init = [
+                row.copy() for row in init_vals.reshape(init_rows, d).astype(np.float64)
+            ]
+            restored_cur = [
+                row.copy() for row in cur_vals.reshape(cur_rows, d).astype(np.float64)
+            ]
+
+        self._root_rng = root_rng
+        self._forest_size = forest_size
+        self._initial_window = restored_init
+        self._current_window = restored_cur
+        self._trees = restored_trees
+        self._previewed = None
 
     def _build_forest(self, points: list[np.ndarray]) -> None:
         names = self._schema.names
@@ -460,7 +834,7 @@ class RHF(BaseModel):
             matrix = np.array(points)
             moments = np.array([_fold_moments(column) for column in matrix.T.tolist()])
             weights = _kurtosis_weights(moments)
-            total = float(np.sum(weights))
+            total = float(np.cumsum(weights)[-1])
             root_stats = (matrix, moments, weights, total)
         self._trees = []
         for tree_index in range(self.n_trees):
@@ -476,11 +850,23 @@ class RHF(BaseModel):
     @property
     def readiness(self) -> Readiness:
         """Ready once the first window has built the forest."""
+        if self._rust is not None:
+            ready, observed, required = self._rust.readiness
+            return Readiness(ready, observed, required)
         observed = self._forest_size if self._trees else len(self._initial_window)
         return Readiness(bool(self._trees), observed, self.window_size)
 
     def learn_one(self, x: dict[str, float]) -> None:
         """Insert one sample and replace the forest at window boundaries."""
+        if self._rust is not None:
+            if self._schema.is_established:
+                self._rust.learn_values(self._schema.preview_values(x))
+                return
+            prepared = self._schema.preview(x)
+            self._rust.learn_values(prepared.values.tolist())
+            self._schema.commit(prepared)
+            return
+
         prepared = self._schema.preview(x)
         point = prepared.values.copy()
 
@@ -508,6 +894,10 @@ class RHF(BaseModel):
 
     def score_one(self, x: dict[str, float]) -> float:
         """Return the candidate-inclusive STREamRHF leaf-mass score."""
+        if self._rust is not None:
+            values = self._schema.preview_values(x)
+            return float(self._rust.score_values(values))
+
         prepared = self._schema.preview(x)
         if not self._trees:
             return 0.0

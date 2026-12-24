@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import copy
 import math
 from collections import deque
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 
+from aberrant._utils.backend import Backend, resolve_backend
 from aberrant._utils.rng import Rng
 from aberrant._utils.validation import FeatureSchema, coerce_integer_count
+from aberrant.base._parameters import checked_state, versioned_state
 from aberrant.base.model import BaseModel
 from aberrant.base.readiness import Readiness
 from aberrant.model.forest.mondrian import _average_path_length
@@ -111,6 +115,96 @@ class _FlatNodes:
         )
 
 
+def _export_asd_trees(trees: list[_ASDNode]) -> tuple[bytes, bytes]:
+    """Serialize ASD trees in preorder as little-endian ``(feature, value)`` bytes."""
+    features: list[int] = []
+    values: list[float] = []
+    for root in trees:
+        stack: list[_ASDNode] = [root]
+        while stack:
+            node = stack.pop()
+            if isinstance(node, _ASDLeaf):
+                features.append(-1)
+                values.append(node.correction)
+            else:
+                features.append(node.feature)
+                values.append(node.threshold)
+                stack.append(node.right)
+                stack.append(node.left)
+    return (
+        np.asarray(features, dtype="<i8").tobytes(),
+        np.asarray(values, dtype="<f8").tobytes(),
+    )
+
+
+def _import_asd_trees(
+    n_trees: int,
+    dim: int,
+    node_feature: np.ndarray,
+    node_value: np.ndarray,
+) -> tuple[list[_ASDNode], _FlatForest]:
+    """Decode preorder ``(feature, value)`` arrays into trees and a ``_FlatForest``."""
+    trees: list[_ASDNode] = []
+    flat_nodes = _FlatNodes()
+    roots: list[int] = []
+    cursor = 0
+    total = int(node_feature.size)
+
+    for _ in range(n_trees):
+        roots.append(len(flat_nodes.features))
+        # Post-order reconstruction frames: either ("visit", depth) or
+        # ("build_branch", flat_idx, feature, threshold, right_start_marker).
+        work: list[tuple[str, int]] = [("visit", 0)]
+        built: list[tuple[_ASDNode, int]] = []
+        branch_meta: list[tuple[int, int, float]] = []
+        while work:
+            tag, arg = work.pop()
+            if tag == "branch":
+                flat_idx, feat, thresh = branch_meta.pop()
+                right_node, right_flat = built.pop()
+                left_node, left_flat = built.pop()
+                flat_nodes.link(flat_idx, left=left_flat, right=right_flat)
+                built.append(
+                    (
+                        _ASDBranch(
+                            feature=feat,
+                            threshold=thresh,
+                            left=left_node,
+                            right=right_node,
+                        ),
+                        flat_idx,
+                    )
+                )
+                continue
+            if cursor >= total:
+                raise ValueError("Invalid forest state: truncated preorder tree")
+            feat = int(node_feature[cursor])
+            val = float(node_value[cursor])
+            cursor += 1
+            if not math.isfinite(val):
+                raise ValueError("Invalid forest state: non-finite node value")
+            depth = arg
+            if feat == -1:
+                if val < 0.0:
+                    raise ValueError("Invalid forest state: negative leaf correction")
+                leaf_flat = len(flat_nodes.features)
+                flat_nodes.add_leaf(depth, val)
+                built.append((_ASDLeaf(correction=val), leaf_flat))
+            elif 0 <= feat < dim:
+                flat_idx = flat_nodes.add_branch(feat, val)
+                branch_meta.append((flat_idx, feat, val))
+                work.append(("branch", 0))
+                work.append(("visit", depth + 1))
+                work.append(("visit", depth + 1))
+            else:
+                raise ValueError("Invalid forest state: split feature out of range")
+        trees.append(built[0][0])
+
+    if cursor != total:
+        raise ValueError("Invalid forest state: trailing nodes after n_trees")
+    return trees, flat_nodes.freeze(roots)
+
+
 class ASDIsolationForest(BaseModel):
     """
     Isolation Forest for streaming data using a sliding reference window.
@@ -125,6 +219,12 @@ class ASDIsolationForest(BaseModel):
     PySAD ``IForestASD`` reference implementation, which implements Algorithm 2
     from the paper without its simulation-specific concept-drift step.
 
+    The optional ``aberrant-rs`` package, installed by ``aberrant[rust]``,
+    holds a Rust port of this model that builds the same trees and returns the
+    same scores (up to last-bit ``log`` and ``pow`` rounding) many times
+    faster. ``backend`` picks the implementation; pickles restore under either
+    one.
+
     Args:
         n_trees: Number of isolation trees in each replacement forest.
         max_samples: Maximum reference-window samples used to build each tree.
@@ -133,6 +233,13 @@ class ASDIsolationForest(BaseModel):
         retrain_interval: New samples between forest replacements. If ``None``,
             defaults to ``window_size``.
         seed: Random seed for reproducibility.
+        backend: ``"auto"`` uses the Rust port when the matching
+            ``aberrant-rs`` is installed and Python otherwise, ``"python"``
+            always uses Python, and ``"rust"`` requires the Rust port.
+
+    Raises:
+        ImportError: ``backend`` is ``"rust"`` and the matching
+            ``aberrant-rs`` is not installed.
 
     References:
         Ding, Z., & Fei, M. (2013). An Anomaly Detection Approach Based on
@@ -153,6 +260,7 @@ class ASDIsolationForest(BaseModel):
         window_size: int | None = None,
         retrain_interval: int | None = None,
         seed: int | None = None,
+        backend: Backend = "auto",
     ) -> None:
         max_samples = coerce_integer_count(max_samples, label="max_samples", minimum=2)
         n_trees = coerce_integer_count(n_trees, label="n_trees", minimum=1)
@@ -175,17 +283,154 @@ class ASDIsolationForest(BaseModel):
         self.window_size = resolved_window_size
         self.retrain_interval = resolved_interval
         self.seed = seed
+        self.backend = backend
 
+        self._reset_state()
+
+    def _reset_state(self) -> None:
         self._schema = FeatureSchema()
         self.window: deque[np.ndarray] = deque(maxlen=self.window_size)
         self.trees: list[_ASDNode] = []
         self._flat: _FlatForest | None = None
-        self.c_n = self._compute_c(min(self.max_samples, self.window_size))
-
+        self._c_n = self._compute_c(min(self.max_samples, self.window_size))
         self._samples_since_retrain = 0
         self._fits_completed = 0
         self._last_fit_window: np.ndarray | None = None
-        self.rng = Rng(seed)
+        self.rng = Rng(self.seed)
+        rust = resolve_backend(self.backend)
+        self._rust: Any = None
+        if rust is not None:
+            self._rust = rust.ASDIsolationForest(
+                n_trees=self.n_trees,
+                max_samples=self.max_samples,
+                window_size=self.window_size,
+                retrain_interval=self.retrain_interval,
+                seed=self.rng.key[0],
+            )
+
+    @property
+    def active_backend(self) -> str:
+        """Return ``"rust"`` or ``"python"``, whichever ``backend`` resolved to."""
+        return "python" if self._rust is None else "rust"
+
+    @property
+    def c_n(self) -> float:
+        """Current average unsuccessful-search path length ``c(n)``."""
+        if self._rust is not None:
+            return float(self._rust.c_n)
+        return self._c_n
+
+    @c_n.setter
+    def c_n(self, value: float) -> None:
+        self._c_n = value
+
+    def __getstate__(self) -> dict[str, Any]:
+        """Return parameters and portable state usable by either backend."""
+        return versioned_state(
+            {
+                "params": self.get_params(),
+                "schema": self._schema.names,
+                "asd": self._export_state(),
+            }
+        )
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Restore a pickle from either backend into this one's ``backend``."""
+        state = checked_state(self, state)
+        self.__dict__.update(state["params"])
+        self._reset_state()
+        schema = state["schema"]
+        if schema is not None:
+            self._schema._names = tuple(schema)
+        self._import_state(state["asd"])
+
+    def _export_state(self) -> dict[str, Any]:
+        """Return learned state in the portable layout both backends read."""
+        if self._rust is not None:
+            return dict(self._rust.export_state())
+        dim = None if self._schema.names is None else len(self._schema.names)
+        window_bytes = b"".join(row.astype("<f8").tobytes() for row in self.window)
+        node_feature, node_value = _export_asd_trees(self.trees)
+        return {
+            "dim": dim,
+            "rng": self.rng.state,
+            "c_n": self._c_n,
+            "samples_since_retrain": self._samples_since_retrain,
+            "fits_completed": self._fits_completed,
+            "window": window_bytes,
+            "node_feature": node_feature,
+            "node_value": node_value,
+        }
+
+    def _import_state(self, state: dict[str, Any]) -> None:
+        """Replace learned state with one from ``_export_state``."""
+        if self._rust is not None:
+            self._rust.import_state(state)
+            return
+        for key in (
+            "dim",
+            "rng",
+            "c_n",
+            "samples_since_retrain",
+            "fits_completed",
+            "window",
+            "node_feature",
+            "node_value",
+        ):
+            if key not in state:
+                raise ValueError(f"Invalid forest state: missing '{key}'")
+        dim = state["dim"]
+        c_n = float(state["c_n"])
+        if not math.isfinite(c_n) or c_n < 0.0:
+            raise ValueError(
+                "Invalid forest state: c_n must be finite and non-negative"
+            )
+        window_vals = np.frombuffer(state["window"], dtype="<f8")
+        node_feature = np.frombuffer(state["node_feature"], dtype="<i8")
+        node_value = np.frombuffer(state["node_value"], dtype="<f8")
+        if node_feature.size != node_value.size:
+            raise ValueError("Invalid forest state: node arrays length mismatch")
+
+        if dim is None:
+            if window_vals.size != 0 or node_feature.size != 0:
+                raise ValueError("Invalid forest state: uninitialized forest has data")
+            restored_window: deque[np.ndarray] = deque(maxlen=self.window_size)
+            restored_trees: list[_ASDNode] = []
+            restored_flat: _FlatForest | None = None
+        else:
+            d = int(dim)
+            if (
+                d <= 0
+                or window_vals.size % d != 0
+                or not np.isfinite(window_vals).all()
+            ):
+                raise ValueError("Invalid forest state: invalid window data")
+            rows = window_vals.size // d
+            if rows > self.window_size:
+                raise ValueError("Invalid forest state: window exceeds window_size")
+            restored_window = deque(
+                (row.copy() for row in window_vals.reshape(rows, d).astype(np.float64)),
+                maxlen=self.window_size,
+            )
+            if node_feature.size == 0:
+                restored_trees = []
+                restored_flat = None
+            else:
+                restored_trees, restored_flat = _import_asd_trees(
+                    self.n_trees, d, node_feature, node_value
+                )
+
+        rng = copy.copy(self.rng)
+        gen_state, inc = state["rng"]
+        rng.state = (int(gen_state), int(inc))
+        self.rng = rng
+        self._c_n = c_n
+        self._samples_since_retrain = int(state["samples_since_retrain"])
+        self._fits_completed = int(state["fits_completed"])
+        self.window = restored_window
+        self.trees = restored_trees
+        self._flat = restored_flat
+        self._last_fit_window = None
 
     @staticmethod
     def _compute_c(n: int) -> float:
@@ -195,11 +440,23 @@ class ASDIsolationForest(BaseModel):
     @property
     def readiness(self) -> Readiness:
         """Ready once the first full window has been fitted."""
-        ready = self._flat is not None and self.c_n > 0.0
+        if self._rust is not None:
+            ready, observed, required = self._rust.readiness
+            return Readiness(ready, observed, required)
+        ready = self._flat is not None and self._c_n > 0.0
         return Readiness(ready, len(self.window), self.window_size)
 
     def learn_one(self, x: dict[str, float]) -> None:
         """Add one sample to the sliding window and retrain when due."""
+        if self._rust is not None:
+            if self._schema.is_established:
+                self._rust.learn_values(self._schema.preview_values(x))
+                return
+            prepared = self._schema.preview(x)
+            self._rust.learn_values(prepared.values.tolist())
+            self._schema.commit(prepared)
+            return
+
         prepared = self._schema.preview(x)
         self.window.append(prepared.values.copy())
         self._samples_since_retrain += 1
@@ -235,7 +492,7 @@ class ASDIsolationForest(BaseModel):
 
         self.trees = trees
         self._flat = nodes.freeze(roots)
-        self.c_n = self._compute_c(sample_size)
+        self._c_n = self._compute_c(sample_size)
         self._samples_since_retrain = 0
         self._fits_completed += 1
         self._last_fit_window = data
@@ -299,9 +556,17 @@ class ASDIsolationForest(BaseModel):
 
     def score_one(self, x: dict[str, float]) -> float:
         """Compute the current replacement forest's anomaly score."""
+        if self._rust is not None:
+            values = self._schema.preview_values(x)
+            return float(self._rust.score_values(values))
         prepared = self._schema.preview(x)
-        if self._flat is None or self.c_n <= 0.0:
+        if self._flat is None or self._c_n <= 0.0:
             return 0.0
 
-        average_path = float(np.mean(self._flat.path_lengths_of(prepared.values)))
-        return float(2.0 ** (-average_path / self.c_n))
+        lengths = self._flat.path_lengths_of(prepared.values).tolist()
+        # Sum left to right so the Rust port adds in the same order.
+        total = 0.0
+        for length in lengths:
+            total += length
+        average_path = total / len(lengths)
+        return float(2.0 ** (-average_path / self._c_n))
