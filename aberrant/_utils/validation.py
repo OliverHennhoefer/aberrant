@@ -374,6 +374,24 @@ class NumericEventBoundary:
             features=self.schema.preview(features),
         )
 
+    def preview_values(
+        self, sample: Mapping[str, object]
+    ) -> tuple[PreparedTimestamp, list[float]]:
+        """Validate a sample and return ``(timestamp, feature_values)`` as a list.
+
+        This avoids allocating a NumPy array on the established-schema path,
+        matching ``FeatureSchema.preview_values`` for Rust-backed models.
+        """
+        plain_values = self.schema._well_formed_values(sample, self.time_key)
+        if plain_values is not None:
+            if self.time_key is None:
+                timestamp = self.clock.preview(implicit=True)
+            else:
+                timestamp = self.clock.preview(sample[self.time_key], implicit=False)
+            return timestamp, plain_values
+        prepared = self.preview(sample)
+        return prepared.timestamp, cast(list[float], prepared.features.values.tolist())
+
     def commit(self, prepared: PreparedNumericEvent) -> None:
         """Commit schema and clock state after successful model learning."""
         self.schema.commit(prepared.features)

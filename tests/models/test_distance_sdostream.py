@@ -135,7 +135,11 @@ class TestSDOStream(unittest.TestCase):
         # The reference compares observations / (1 - fading**age): an old
         # observer that stays popular outranks a young one that is barely hit.
         model = self.create_model(
-            max_observers=2, time_scale=10.0, n_neighbors=1, warm_up=2
+            max_observers=2,
+            time_scale=10.0,
+            n_neighbors=1,
+            warm_up=2,
+            backend="python",
         )
         model.learn_one({"t": 0.0, "a": 0.0, "b": 0.0})
         assert model._observations is not None

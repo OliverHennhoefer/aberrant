@@ -171,6 +171,7 @@ class TestNETS(unittest.TestCase):
             window_size=12,
             slide_size=3,
             warm_up=1,
+            backend="python",
         )
 
         for i in range(50):
@@ -236,7 +237,12 @@ class TestNETS(unittest.TestCase):
 
     def test_offset_lookup_matches_radius_counts(self) -> None:
         model = self.create_model(
-            time_key=None, k=20, radius=1.0, slide_size=1, warm_up=1
+            time_key=None,
+            k=20,
+            radius=1.0,
+            slide_size=1,
+            warm_up=1,
+            backend="python",
         )
         points = [
             np.array([a + 0.2, b + 0.2]) for a in range(-3, 4) for b in range(-3, 4)
@@ -260,6 +266,7 @@ class TestNETS(unittest.TestCase):
             window_size=64,
             slide_size=1,
             warm_up=1,
+            backend="python",
         )
         for value in (0.0, 1.0, 20.0):
             model.learn_one({str(dim): value for dim in range(20)})
@@ -268,7 +275,7 @@ class TestNETS(unittest.TestCase):
         self.assertEqual(model._neighbor_offsets_cache, {})
 
     def test_reset_restores_cold_state(self) -> None:
-        model = self.create_model(k=3, warm_up=1, slide_size=3)
+        model = self.create_model(k=3, warm_up=1, slide_size=3, backend="python")
         for i in range(20):
             model.learn_one({"t": float(i), "a": float(i), "b": float(i + 1)})
 

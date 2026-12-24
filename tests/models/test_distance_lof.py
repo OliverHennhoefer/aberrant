@@ -275,12 +275,12 @@ class TestLocalOutlierFactorExactness(unittest.TestCase):
         ]
         for params, events in cases:
             with self.subTest(params=params, n_features=len(events[0])):
-                model = LocalOutlierFactor(**params)
+                model = LocalOutlierFactor(**params, backend="python")
                 scores = score_sequences.score_then_learn(model, events)
                 self.assertEqual(scores, _reference_scores(events, **params))
 
     def test_neighbor_lists_hold_the_nearest_window_points(self):
-        model = LocalOutlierFactor(k=3, window_size=25)
+        model = LocalOutlierFactor(k=3, window_size=25, backend="python")
         for step, event in enumerate(_tied_stream(8, 400, 2, 5)):
             model.learn_one(event)
             if step % 17:

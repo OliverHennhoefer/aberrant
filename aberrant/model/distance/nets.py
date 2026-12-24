@@ -6,10 +6,13 @@ import math
 from collections import deque
 from collections.abc import Iterator
 from itertools import product
+from typing import Any
 
 import numpy as np
 
+from aberrant._utils.backend import Backend, resolve_backend
 from aberrant._utils.validation import NumericEventBoundary, coerce_integer_count
+from aberrant.base._parameters import checked_state, versioned_state
 from aberrant.base.model import BaseModel
 from aberrant.base.readiness import Readiness
 
@@ -20,6 +23,17 @@ _MAX_NEIGHBOR_OFFSETS = 20_000
 _DISTANCE_TOLERANCE = 1e-9
 # Absolute rounding allowance for squared distances in the subnormal range.
 _CLOSE_ABSOLUTE = 1e-300
+
+
+def _boundary_distance_sq(diff: np.ndarray) -> float:
+    """Use the same compensated sum as Rust near the acceptance boundary."""
+    total = correction = 0.0
+    for value in diff.tolist():
+        term = value * value - correction
+        updated = total + term
+        correction = (updated - total) - term
+        total = updated
+    return total
 
 
 class _CellMembers:
@@ -95,6 +109,11 @@ class CellNeighborhoodDetector(BaseModel):
     neighboring cells. The class returns that rule as a continuous score per
     query instead of the paper's window-level outlier set.
 
+    The optional ``aberrant-rs`` package, installed by ``aberrant[rust]``,
+    holds a Rust port of this model that returns the exact same scores bit for
+    bit, many times faster. ``backend`` picks the implementation; pickles
+    restore under either one.
+
     Notes:
     - Scores are continuous and bounded in ``[0, 1]``.
     - State is bounded by ``window_size``.
@@ -115,6 +134,13 @@ class CellNeighborhoodDetector(BaseModel):
             uses one-based arrival order; explicit times must be finite and
             non-decreasing.
         warm_up: Complete slides required before non-zero scoring.
+        backend: ``"auto"`` uses the Rust port when the matching
+            ``aberrant-rs`` is installed and Python otherwise, ``"python"``
+            always uses Python, and ``"rust"`` requires the Rust port.
+
+    Raises:
+        ImportError: ``backend`` is ``"rust"`` and the matching
+            ``aberrant-rs`` is not installed.
 
     References:
         Yoon, S., Lee, J.-G., & Lee, B. S. (2019). NETS: Extremely Fast
@@ -132,6 +158,7 @@ class CellNeighborhoodDetector(BaseModel):
         slide_size: int = 500,
         time_key: str | None = None,
         warm_up: int = 1,
+        backend: Backend = "auto",
     ) -> None:
         k = coerce_integer_count(k, label="k", minimum=1)
         window_size = coerce_integer_count(window_size, label="window_size", minimum=1)
@@ -148,19 +175,24 @@ class CellNeighborhoodDetector(BaseModel):
         self.slide_size = slide_size
         self.time_key = time_key
         self.warm_up = warm_up
-        self._radius_ratio = float(radius).as_integer_ratio()
-        self._distance_limit_sq = radius * radius + _DISTANCE_TOLERANCE
+        self.backend = backend
+        self._distance_tolerance = _DISTANCE_TOLERANCE
+        self._init_bounds()
+        self._reset_state()
+
+    def _init_bounds(self) -> None:
+        self._radius_ratio = float(self.radius).as_integer_ratio()
+        self._distance_limit_sq = self.radius * self.radius + self._distance_tolerance
         # Squared distances can round down, especially in the subnormal range.
         distance_bound = math.nextafter(self._distance_limit_sq, math.inf)
         accepted_radius = math.nextafter(math.sqrt(distance_bound), math.inf)
-        cell_radius = math.nextafter(accepted_radius / radius, math.inf)
+        cell_radius = math.nextafter(accepted_radius / self.radius, math.inf)
         # An overflowing squared-distance limit requires scanning every cell.
         # Include touching boundary cells even when float arithmetic rounds a
         # just-outside point onto the exact accepted distance.
         self._max_cell_delta = (
             max(2, math.floor(cell_radius) + 1) if math.isfinite(cell_radius) else None
         )
-        self._reset_state()
 
     def _reset_state(self) -> None:
         self._boundary = NumericEventBoundary(time_key=self.time_key)
@@ -169,10 +201,141 @@ class CellNeighborhoodDetector(BaseModel):
         self._neighbor_cache: dict[_Cell, tuple[_Cell, ...]] = {}
         self._neighbor_offsets_cache: dict[int, tuple[_Cell, ...]] = {}
         self._samples_seen = 0
+        rust = resolve_backend(self.backend)
+        self._rust: Any = None
+        if rust is not None:
+            self._rust = rust.CellNeighborhoodDetector(
+                k=self.k,
+                radius=self.radius,
+                window_size=self.window_size,
+                slide_size=self.slide_size,
+                warm_up=self.warm_up,
+                distance_tolerance=self._distance_tolerance,
+            )
+
+    @property
+    def active_backend(self) -> str:
+        """Return ``"rust"`` or ``"python"``, whichever ``backend`` resolved to."""
+        return "python" if self._rust is None else "rust"
+
+    def __getstate__(self) -> dict[str, Any]:
+        """Return parameters and portable state usable by either backend."""
+        return versioned_state(
+            {
+                "params": self.get_params(),
+                "schema": self._boundary.schema.names,
+                "clock": {
+                    "arrival_index": self._boundary.clock.arrival_index,
+                    "max_time": self._boundary.clock.max_time,
+                },
+                "distance_tolerance": self._distance_tolerance,
+                "nets": self._export_state(),
+            }
+        )
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        """Restore a pickle from either backend into this one's ``backend``."""
+        state = checked_state(self, state)
+        self.__dict__.update(state["params"])
+        self._distance_tolerance = float(
+            state.get("distance_tolerance", _DISTANCE_TOLERANCE)
+        )
+        self._init_bounds()
+        self._reset_state()
+        schema = state["schema"]
+        if schema is not None:
+            self._boundary.schema._names = tuple(schema)
+        clock = state["clock"]
+        self._boundary.clock._arrival_index = clock["arrival_index"]
+        self._boundary.clock._max_time = clock["max_time"]
+        self._import_state(state["nets"])
+
+    def _export_state(self) -> dict[str, Any]:
+        """Return learned state in the portable layout both backends read."""
+        if self._rust is not None:
+            return dict(self._rust.export_state())
+        if self._boundary.schema.names is None and not self._window_entries:
+            return {"dim": None, "samples_seen": 0, "window": b""}
+        if not self._window_entries:
+            dim = (
+                None
+                if self._boundary.schema.names is None
+                else len(self._boundary.schema.names)
+            )
+            return {"dim": dim, "samples_seen": self._samples_seen, "window": b""}
+        cursors: dict[_Cell, int] = {}
+        rows_list: list[np.ndarray] = []
+        for _, cell in self._window_entries:
+            pos = cursors.get(cell, 0)
+            rows_list.append(self._cell_members[cell].points()[pos])
+            cursors[cell] = pos + 1
+        rows = np.ascontiguousarray(np.vstack(rows_list), dtype="<f8")
+        return {
+            "dim": int(rows.shape[1]),
+            "samples_seen": self._samples_seen,
+            "window": rows.tobytes(),
+        }
+
+    def _import_state(self, state: dict[str, Any]) -> None:
+        """Replace learned state with one from ``_export_state``."""
+        if self._rust is not None:
+            self._rust.import_state(state)
+            return
+        for key in ("dim", "samples_seen", "window"):
+            if key not in state:
+                raise ValueError(f"Invalid NETS state: missing '{key}'")
+        dim = state["dim"]
+        samples_seen = int(state["samples_seen"])
+        raw = np.frombuffer(state["window"], dtype="<f8")
+        if samples_seen < 0:
+            raise ValueError("Invalid NETS state: samples_seen must be non-negative")
+        if dim is None:
+            if raw.size or samples_seen != 0:
+                raise ValueError(
+                    "Invalid NETS state: uninitialized NETS cannot hold window points or samples_seen"
+                )
+            self._window_entries.clear()
+            self._cell_members.clear()
+            self._neighbor_cache.clear()
+            self._samples_seen = 0
+            return
+        d = int(dim)
+        if d <= 0 or raw.size % d != 0 or not np.isfinite(raw).all():
+            raise ValueError(
+                "Invalid NETS state: window does not hold finite d-wide points"
+            )
+        rows = raw.size // d
+        if rows > self.window_size:
+            raise ValueError("Invalid NETS state: window exceeds window_size")
+        if rows == 0 and samples_seen > 0:
+            raise ValueError(
+                "Invalid NETS state: samples_seen > 0 requires non-empty window"
+            )
+        if samples_seen < rows:
+            raise ValueError(
+                "Invalid NETS state: samples_seen cannot be smaller than window length"
+            )
+
+        self._window_entries.clear()
+        self._cell_members.clear()
+        self._neighbor_cache.clear()
+        self._samples_seen = samples_seen
+        points = raw.reshape(rows, d).astype(np.float64, copy=False)
+        first_id = samples_seen - rows
+        for offset, vector in enumerate(points):
+            cell = self._cell_id(vector)
+            entry_id = first_id + offset
+            self._window_entries.append((entry_id, cell))
+            members = self._cell_members.get(cell)
+            if members is None:
+                members = self._cell_members[cell] = _CellMembers(d)
+            members.append(entry_id, vector)
 
     @property
     def n_samples_seen(self) -> int:
         """Number of samples processed via ``learn_one``."""
+        if self._rust is not None:
+            return int(self._rust.n_samples_seen)
         return self._samples_seen
 
     def _cell_id(self, vector: np.ndarray) -> _Cell:
@@ -258,6 +421,9 @@ class CellNeighborhoodDetector(BaseModel):
     @property
     def readiness(self) -> Readiness:
         """Ready after ``warm_up`` slides and more than ``k`` retained events."""
+        if self._rust is not None:
+            ready, observed, required = self._rust.readiness
+            return Readiness(ready, observed, required)
         required = max(self.warm_up * self.slide_size, self.k + 1)
         ready = self._samples_seen >= self.warm_up * self.slide_size and (
             len(self._window_entries) > self.k
@@ -266,6 +432,16 @@ class CellNeighborhoodDetector(BaseModel):
 
     def learn_one(self, x: dict[str, float]) -> None:
         """Retain one validated observation and evict the oldest when full."""
+        if self._rust is not None:
+            if self._boundary.schema.is_established:
+                timestamp, values = self._boundary.preview_values(x)
+                self._rust.learn_values(values)
+                self._boundary.clock.commit(timestamp)
+                return
+            event = self._boundary.preview(x)
+            self._rust.learn_values(event.features.values.tolist())
+            self._boundary.commit(event)
+            return
         event = self._boundary.preview(x)
         vector = event.features.values
         cell = self._cell_id(vector)
@@ -292,15 +468,16 @@ class CellNeighborhoodDetector(BaseModel):
 
     def score_one(self, x: dict[str, float]) -> float:
         """Count exact neighbors, stopping once the scarcity score is zero."""
+        if self._rust is not None:
+            _, values = self._boundary.preview_values(x)
+            return float(self._rust.score_values(values))
         event = self._boundary.preview(x)
         if not self.readiness.ready:
             return 0.0
         vector = event.features.values
         limit = self._distance_limit_sq
-        # Summing the squares of a batch may round differently from
-        # ``np.dot``, by far less than this relative margin. Distances that
-        # close to the limit, or not finite, are summed again with ``np.dot``
-        # so that every comparison matches the one point at a time.
+        # Only redo borderline reductions. BLAS and the fast batch sum can
+        # both round away small coordinates that change the neighbor count.
         margin = 4.0 * (vector.size + 2) * np.finfo(np.float64).eps
         close = margin * abs(limit) + _CLOSE_ABSOLUTE
         neighbors = 0
@@ -314,11 +491,10 @@ class CellNeighborhoodDetector(BaseModel):
                 points = points[size:]
                 distances = np.einsum("ij,ij->i", diffs, diffs)
                 inside = distances <= limit
-                unsure = ~(np.abs(distances - limit) > close)
+                unsure = np.abs(distances - limit) <= close
                 if unsure.any():
                     for row in np.flatnonzero(unsure).tolist():
-                        diff = diffs[row]
-                        inside[row] = float(np.dot(diff, diff)) <= limit
+                        inside[row] = _boundary_distance_sq(diffs[row]) <= limit
                 neighbors += int(np.count_nonzero(inside))
                 if neighbors >= self.k:
                     return 0.0

@@ -351,7 +351,9 @@ def test_xstream_large_window_counters_do_not_wrap_at_int32_limit():
 def test_radius_neighbors_churn_matches_brute_force_and_bounds_all_indexes(
     dimensions,
 ):
-    model = CellNeighborhoodDetector(k=3, radius=1.25, window_size=19, slide_size=1)
+    model = CellNeighborhoodDetector(
+        k=3, radius=1.25, window_size=19, slide_size=1, backend="python"
+    )
     recent = deque(maxlen=model.window_size)
     for i in range(1000):
         vector = np.array(
@@ -392,7 +394,12 @@ def test_radius_neighbors_churn_matches_brute_force_and_bounds_all_indexes(
 @pytest.mark.parametrize("metric", ["euclidean", "manhattan", "chebyshev", "minkowski"])
 def test_sdostream_long_turnover_uses_fixed_arrays_and_score_does_not_mutate(metric):
     model = SDOStream(
-        max_observers=8, n_neighbors=2, time_scale=20, distance=metric, seed=4
+        max_observers=8,
+        n_neighbors=2,
+        time_scale=20,
+        distance=metric,
+        seed=4,
+        backend="python",
     )
     for i in range(2000):
         point = {"x": float((i * 13) % 19), "y": float(i // 100)}
