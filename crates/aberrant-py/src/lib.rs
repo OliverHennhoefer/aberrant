@@ -8,8 +8,11 @@ use pyo3::pymodule;
 /// Rust implementations of aberrant components, for testing and benchmarks.
 #[pymodule]
 mod aberrant_rs {
+    use aberrant_core::forest::asd;
+    use aberrant_core::forest::halfspace;
     use aberrant_core::forest::mondrian;
     use aberrant_core::forest::online;
+    use aberrant_core::forest::rand_hist;
     use aberrant_core::forest::random_cut as rcf;
     use aberrant_core::forest::xstream;
     use aberrant_core::rng as core;
@@ -1092,6 +1095,407 @@ mod aberrant_rs {
                 self.inner.window_size(),
                 self.inner.warm_up(),
                 self.inner.density(),
+            )
+        }
+    }
+
+    fn asd_error(error: asd::AsdError) -> PyErr {
+        PyValueError::new_err(error.to_string())
+    }
+
+    /// The Rust port of `aberrant`'s `ASDIsolationForest`.
+    #[pyclass(module = "aberrant_rs", name = "ASDIsolationForest")]
+    struct ASDIsolationForest {
+        inner: asd::ASDIsolationForest,
+        seed: Option<u64>,
+    }
+
+    #[pymethods]
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "PyO3 converts Python sequences into owned vectors"
+    )]
+    impl ASDIsolationForest {
+        #[new]
+        #[pyo3(signature = (*, n_trees = 100, max_samples = 256, window_size = None, retrain_interval = None, seed = None))]
+        fn new(
+            py: Python<'_>,
+            n_trees: usize,
+            max_samples: usize,
+            window_size: Option<usize>,
+            retrain_interval: Option<usize>,
+            seed: Option<u64>,
+        ) -> PyResult<Self> {
+            let resolved_window = window_size.unwrap_or(max_samples);
+            let resolved_interval = retrain_interval.unwrap_or(resolved_window);
+            let stream_seed = match seed {
+                Some(s) => s,
+                None => py
+                    .import("secrets")?
+                    .call_method1("randbits", (64,))?
+                    .extract()?,
+            };
+            let inner = asd::ASDIsolationForest::new(
+                n_trees,
+                max_samples,
+                resolved_window,
+                resolved_interval,
+                stream_seed,
+            )
+            .map_err(asd_error)?;
+            Ok(Self { inner, seed })
+        }
+
+        /// Learn one event's values in feature order.
+        fn learn_values(&mut self, values: Vec<f64>) -> PyResult<()> {
+            self.inner.learn(&values).map_err(asd_error)
+        }
+
+        /// Score one event's values in feature order.
+        fn score_values(&self, values: Vec<f64>) -> PyResult<f64> {
+            self.inner.score(&values).map_err(asd_error)
+        }
+
+        /// Export learned state in the portable layout shared with Python.
+        fn export_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+            let state = self.inner.export();
+            let out = PyDict::new(py);
+            out.set_item("dim", state.dim)?;
+            out.set_item("rng", state.rng)?;
+            out.set_item("c_n", state.c_n)?;
+            out.set_item("samples_since_retrain", state.samples_since_retrain)?;
+            out.set_item("fits_completed", state.fits_completed)?;
+            out.set_item("window", PyBytes::new(py, &float_bytes(&state.window)))?;
+            out.set_item(
+                "node_feature",
+                PyBytes::new(py, &int_bytes(&state.node_feature)),
+            )?;
+            out.set_item(
+                "node_value",
+                PyBytes::new(py, &float_bytes(&state.node_value)),
+            )?;
+            Ok(out)
+        }
+
+        /// Replace learned state with one from `export_state` or Python.
+        fn import_state(&mut self, state: &Bound<'_, PyDict>) -> PyResult<()> {
+            let exported = asd::ForestState {
+                dim: required(state, "dim")?.extract()?,
+                rng: required(state, "rng")?.extract()?,
+                c_n: required(state, "c_n")?.extract()?,
+                samples_since_retrain: required(state, "samples_since_retrain")?.extract()?,
+                fits_completed: required(state, "fits_completed")?.extract()?,
+                window: floats(&required(state, "window")?)?,
+                node_feature: ints(&required(state, "node_feature")?)?,
+                node_value: floats(&required(state, "node_value")?)?,
+            };
+            self.inner.import(&exported).map_err(asd_error)
+        }
+
+        #[getter]
+        fn ready(&self) -> bool {
+            self.inner.ready()
+        }
+
+        #[getter]
+        fn readiness(&self) -> (bool, usize, usize) {
+            self.inner.readiness()
+        }
+
+        #[getter]
+        fn c_n(&self) -> f64 {
+            self.inner.c_n()
+        }
+
+        fn __repr__(&self) -> String {
+            let seed = self
+                .seed
+                .map_or_else(|| "None".to_owned(), |seed| seed.to_string());
+            format!(
+                "ASDIsolationForest(n_trees={}, max_samples={}, window_size={}, retrain_interval={}, seed={seed})",
+                self.inner.n_trees(),
+                self.inner.max_samples(),
+                self.inner.window_size(),
+                self.inner.retrain_interval(),
+            )
+        }
+    }
+
+    fn hst_error(error: halfspace::HstError) -> PyErr {
+        PyValueError::new_err(error.to_string())
+    }
+
+    /// The Rust port of `aberrant`'s `HalfSpaceTrees`.
+    #[pyclass(module = "aberrant_rs", name = "HalfSpaceTrees")]
+    struct HalfSpaceTrees {
+        inner: halfspace::HalfSpaceTrees,
+        seed: Option<u64>,
+    }
+
+    #[pymethods]
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "PyO3 converts Python sequences into owned vectors"
+    )]
+    impl HalfSpaceTrees {
+        #[new]
+        #[pyo3(signature = (*, n_trees = 10, height = 8, window_size = 250, seed = None))]
+        fn new(
+            py: Python<'_>,
+            n_trees: usize,
+            height: usize,
+            window_size: usize,
+            seed: Option<u64>,
+        ) -> PyResult<Self> {
+            let stream_seed = match seed {
+                Some(s) => s,
+                None => py
+                    .import("secrets")?
+                    .call_method1("randbits", (64,))?
+                    .extract()?,
+            };
+            let inner = halfspace::HalfSpaceTrees::new(n_trees, height, window_size, stream_seed)
+                .map_err(hst_error)?;
+            Ok(Self { inner, seed })
+        }
+
+        /// Learn one event's values in feature order.
+        fn learn_values(&mut self, values: Vec<f64>) -> PyResult<()> {
+            self.inner.learn(&values).map_err(hst_error)
+        }
+
+        /// Score one event's values in feature order.
+        fn score_values(&self, values: Vec<f64>) -> PyResult<f64> {
+            self.inner.score(&values).map_err(hst_error)
+        }
+
+        /// Attribute one event's score across features in schema order.
+        fn attribute_values(&self, values: Vec<f64>) -> PyResult<Vec<f64>> {
+            self.inner.attribute(&values).map_err(hst_error)
+        }
+
+        /// Export learned state in the portable layout shared with Python.
+        fn export_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+            let state = self.inner.export();
+            let out = PyDict::new(py);
+            out.set_item("dim", state.dim)?;
+            out.set_item("rng", state.rng)?;
+            out.set_item("initialized", state.initialized)?;
+            out.set_item("samples_in_window", state.samples_in_window)?;
+            out.set_item("reference_window_size", state.reference_window_size)?;
+            out.set_item(
+                "workspaces_lower",
+                PyBytes::new(py, &float_bytes(&state.workspaces_lower)),
+            )?;
+            out.set_item(
+                "workspaces_upper",
+                PyBytes::new(py, &float_bytes(&state.workspaces_upper)),
+            )?;
+            out.set_item("features", PyBytes::new(py, &int_bytes(&state.features)))?;
+            out.set_item(
+                "thresholds",
+                PyBytes::new(py, &float_bytes(&state.thresholds)),
+            )?;
+            out.set_item("l_mass", PyBytes::new(py, &count_bytes(&state.l_mass)))?;
+            out.set_item("r_mass", PyBytes::new(py, &count_bytes(&state.r_mass)))?;
+            Ok(out)
+        }
+
+        /// Replace learned state with one from `export_state` or Python.
+        fn import_state(&mut self, state: &Bound<'_, PyDict>) -> PyResult<()> {
+            let exported = halfspace::ForestState {
+                dim: required(state, "dim")?.extract()?,
+                rng: required(state, "rng")?.extract()?,
+                initialized: required(state, "initialized")?.extract()?,
+                samples_in_window: required(state, "samples_in_window")?.extract()?,
+                reference_window_size: required(state, "reference_window_size")?.extract()?,
+                workspaces_lower: floats(&required(state, "workspaces_lower")?)?,
+                workspaces_upper: floats(&required(state, "workspaces_upper")?)?,
+                features: ints(&required(state, "features")?)?,
+                thresholds: floats(&required(state, "thresholds")?)?,
+                l_mass: counts(&required(state, "l_mass")?)?,
+                r_mass: counts(&required(state, "r_mass")?)?,
+            };
+            self.inner.import(&exported).map_err(hst_error)
+        }
+
+        #[getter]
+        fn ready(&self) -> bool {
+            self.inner.ready()
+        }
+
+        #[getter]
+        fn readiness(&self) -> (bool, usize, usize) {
+            self.inner.readiness()
+        }
+
+        fn __repr__(&self) -> String {
+            let seed = self
+                .seed
+                .map_or_else(|| "None".to_owned(), |seed| seed.to_string());
+            format!(
+                "HalfSpaceTrees(n_trees={}, height={}, window_size={}, seed={seed})",
+                self.inner.n_trees(),
+                self.inner.height(),
+                self.inner.window_size(),
+            )
+        }
+    }
+
+    fn rhf_error(error: rand_hist::RhfError) -> PyErr {
+        PyValueError::new_err(error.to_string())
+    }
+
+    /// The Rust port of `aberrant`'s `RHF` (`STREamRHF`).
+    #[pyclass(module = "aberrant_rs", name = "RHF")]
+    struct Rhf {
+        inner: rand_hist::RHF,
+        seed: Option<u64>,
+    }
+
+    #[pymethods]
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "PyO3 converts Python sequences into owned vectors"
+    )]
+    impl Rhf {
+        #[new]
+        #[pyo3(signature = (*, n_trees = 25, max_depth = 5, window_size = 256, seed = None))]
+        fn new(
+            py: Python<'_>,
+            n_trees: usize,
+            max_depth: usize,
+            window_size: usize,
+            seed: Option<u64>,
+        ) -> PyResult<Self> {
+            let stream_seed = match seed {
+                Some(s) => s,
+                None => py
+                    .import("secrets")?
+                    .call_method1("randbits", (64,))?
+                    .extract()?,
+            };
+            let inner = rand_hist::RHF::new(n_trees, max_depth, window_size, stream_seed)
+                .map_err(rhf_error)?;
+            Ok(Self { inner, seed })
+        }
+
+        /// Insert one event's values in feature order.
+        fn learn_values(&mut self, values: Vec<f64>) -> PyResult<()> {
+            self.inner.learn(&values).map_err(rhf_error)
+        }
+
+        /// Score one event's values in feature order (caching preview).
+        fn score_values(&mut self, values: Vec<f64>) -> PyResult<f64> {
+            self.inner.score(&values).map_err(rhf_error)
+        }
+
+        /// Export learned state in the portable layout shared with Python.
+        fn export_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+            let state = self.inner.export();
+            let trees = PyList::empty(py);
+            for ts in &state.trees {
+                let item = PyDict::new(py);
+                let nr = PyList::empty(py);
+                for (words, a, b) in &ts.node_random {
+                    nr.append((words.clone(), *a, *b))?;
+                }
+                item.set_item("node_random", nr)?;
+                item.set_item("is_branch", PyBytes::new(py, &ts.is_branch))?;
+                item.set_item("depth", PyBytes::new(py, &index_bytes(&ts.depth)))?;
+                let nids = PyList::empty(py);
+                for words in &ts.node_ids {
+                    nids.append(words.clone())?;
+                }
+                item.set_item("node_ids", nids)?;
+                item.set_item(
+                    "split_feature",
+                    PyBytes::new(py, &index_bytes(&ts.split_feature)),
+                )?;
+                item.set_item(
+                    "split_value",
+                    PyBytes::new(py, &float_bytes(&ts.split_value)),
+                )?;
+                item.set_item("moments", PyBytes::new(py, &float_bytes(&ts.moments)))?;
+                item.set_item("leaf_sizes", PyBytes::new(py, &index_bytes(&ts.leaf_sizes)))?;
+                item.set_item(
+                    "leaf_points",
+                    PyBytes::new(py, &float_bytes(&ts.leaf_points)),
+                )?;
+                trees.append(item)?;
+            }
+            let out = PyDict::new(py);
+            out.set_item("dim", state.dim)?;
+            out.set_item("root_seed", state.root_seed)?;
+            out.set_item("forest_size", state.forest_size)?;
+            out.set_item(
+                "initial_window",
+                PyBytes::new(py, &float_bytes(&state.initial_window)),
+            )?;
+            out.set_item(
+                "current_window",
+                PyBytes::new(py, &float_bytes(&state.current_window)),
+            )?;
+            out.set_item("trees", trees)?;
+            Ok(out)
+        }
+
+        /// Replace learned state with one from `export_state` or Python.
+        fn import_state(&mut self, state: &Bound<'_, PyDict>) -> PyResult<()> {
+            let trees = required(state, "trees")?
+                .cast::<PyList>()
+                .map_err(|_| PyValueError::new_err("forest state 'trees' must be a list"))?
+                .iter()
+                .map(|tree| {
+                    let t = tree
+                        .cast::<PyDict>()
+                        .map_err(|_| PyValueError::new_err("forest state trees must be dicts"))?;
+                    let node_random: Vec<(Vec<u64>, f64, f64)> =
+                        required(t, "node_random")?.extract()?;
+                    let node_ids: Vec<Vec<u64>> = required(t, "node_ids")?.extract()?;
+                    Ok(rand_hist::TreeState {
+                        node_random,
+                        is_branch: raw_bytes(&required(t, "is_branch")?)?,
+                        depth: indices(&required(t, "depth")?)?,
+                        node_ids,
+                        split_feature: indices(&required(t, "split_feature")?)?,
+                        split_value: floats(&required(t, "split_value")?)?,
+                        moments: floats(&required(t, "moments")?)?,
+                        leaf_sizes: indices(&required(t, "leaf_sizes")?)?,
+                        leaf_points: floats(&required(t, "leaf_points")?)?,
+                    })
+                })
+                .collect::<PyResult<Vec<_>>>()?;
+            let exported = rand_hist::ForestState {
+                dim: required(state, "dim")?.extract()?,
+                root_seed: required(state, "root_seed")?.extract()?,
+                forest_size: required(state, "forest_size")?.extract()?,
+                initial_window: floats(&required(state, "initial_window")?)?,
+                current_window: floats(&required(state, "current_window")?)?,
+                trees,
+            };
+            self.inner.import(&exported).map_err(rhf_error)
+        }
+
+        #[getter]
+        fn ready(&self) -> bool {
+            self.inner.ready()
+        }
+
+        #[getter]
+        fn readiness(&self) -> (bool, usize, usize) {
+            self.inner.readiness()
+        }
+
+        fn __repr__(&self) -> String {
+            let seed = self
+                .seed
+                .map_or_else(|| "None".to_owned(), |seed| seed.to_string());
+            format!(
+                "RHF(n_trees={}, max_depth={}, window_size={}, seed={seed})",
+                self.inner.n_trees(),
+                self.inner.max_depth(),
+                self.inner.window_size(),
             )
         }
     }

@@ -183,8 +183,8 @@ class TestStreamRandomHistogramForestEdgeCases(unittest.TestCase):
         self.assertEqual(score1, score2, "Same seed should produce identical results")
 
     def test_different_seeds_produce_different_node_random_values(self):
-        model1 = RHF(n_trees=2, max_depth=5, window_size=4, seed=42)
-        model2 = RHF(n_trees=2, max_depth=5, window_size=4, seed=43)
+        model1 = RHF(n_trees=2, max_depth=5, window_size=4, seed=42, backend="python")
+        model2 = RHF(n_trees=2, max_depth=5, window_size=4, seed=43, backend="python")
         points = [
             {"x": 0.0, "y": 4.0},
             {"x": 1.0, "y": 1.0},
@@ -205,6 +205,7 @@ class TestStreamRandomHistogramForestEdgeCases(unittest.TestCase):
             max_depth=64,
             window_size=4,
             seed=42,
+            backend="python",
         )
         for point in [
             {"x": 0.0, "y": 4.0},
@@ -235,6 +236,7 @@ class TestStreamRandomHistogramForestEdgeCases(unittest.TestCase):
             max_depth=8,
             window_size=4,
             seed=42,
+            backend="python",
         )
         for point in [
             {"x": 0.0, "y": 4.0},
@@ -270,6 +272,7 @@ class TestStreamRandomHistogramForestEdgeCases(unittest.TestCase):
             max_depth=8,
             window_size=8,
             seed=42,
+            backend="python",
         )
         for index in range(20):
             model.learn_one(
@@ -383,7 +386,7 @@ class TestStreamRandomHistogramForestExactness(unittest.TestCase):
         for row, (row_weights, row_random) in enumerate(
             zip(weights, randoms.tolist(), strict=True)
         ):
-            total = float(np.sum(row_weights))
+            total = float(np.cumsum(row_weights)[-1])
             expected = (
                 -1
                 if total <= 0.0
@@ -393,7 +396,13 @@ class TestStreamRandomHistogramForestExactness(unittest.TestCase):
 
     def test_learning_a_scored_point_matches_learning_it_directly(self):
         events = score_sequences.make_stream(seed=7, n_events=260, n_features=3)
-        params = {"n_trees": 4, "max_depth": 6, "window_size": 40, "seed": 8}
+        params = {
+            "n_trees": 4,
+            "max_depth": 6,
+            "window_size": 40,
+            "seed": 8,
+            "backend": "python",
+        }
         scored = RHF(**params)
         learned = RHF(**params)
         scored_elsewhere = RHF(**params)
@@ -410,7 +419,7 @@ class TestStreamRandomHistogramForestExactness(unittest.TestCase):
 
     def test_pickles_leave_out_the_preview(self):
         events = score_sequences.make_stream(seed=9, n_events=80, n_features=2)
-        model = RHF(n_trees=3, max_depth=5, window_size=30, seed=10)
+        model = RHF(n_trees=3, max_depth=5, window_size=30, seed=10, backend="python")
         for event in events[:60]:
             model.learn_one(event)
         before = pickle.dumps(model)

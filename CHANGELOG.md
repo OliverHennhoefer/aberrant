@@ -13,16 +13,17 @@ Semantic Versioning.
   the companion `aberrant-rs` package pinned to `aberrant`'s exact version
   (`aberrant` itself stays pure Python).
 - `backend="auto" | "python" | "rust"` (default `"auto"`) and
-  `.active_backend` on `RandomCutForest`, `MondrianIsolationForest`,
-  `OnlineIsolationForest`, and `XStream`. `"auto"` uses the Rust port
-  whenever a matching `aberrant-rs` is installed and falls back to Python
-  otherwise; `"rust"` requires it. Both backends produce the same structures
-  and scores (bit for bit on `RandomCutForest`, and up to last-bit
-  `log`/`pow` rounding on the other three).
-- Portable pickles for `RandomCutForest`, `MondrianIsolationForest`,
-  `OnlineIsolationForest`, and `XStream`: pickles store a backend-neutral
-  state layout, so models pickled under Python or Rust restore under either
-  backend (with `backend="auto"`) and continue identically.
+  `.active_backend` on all seven forest detectors (`ASDIsolationForest`,
+  `HalfSpaceTrees`, `MondrianIsolationForest`, `OnlineIsolationForest`, `RHF`,
+  `RandomCutForest`, and `XStream`). `"auto"` uses the Rust port whenever a
+  matching `aberrant-rs` is installed and falls back to Python otherwise;
+  `"rust"` requires it. Both backends produce the same structures and scores
+  (bit for bit on `RandomCutForest` and `HalfSpaceTrees`, including
+  `HalfSpaceTrees.attribute_one`, and up to last-bit `log`/`pow` rounding on
+  the others).
+- Portable pickles for all seven forest detectors: pickles store a
+  backend-neutral state layout, so models pickled under Python or Rust restore
+  under either backend (with `backend="auto"`) and continue identically.
 
 ### Changed
 
@@ -44,16 +45,18 @@ Semantic Versioning.
   tree's index. Seeds must be integers in `[0, 2**64)` or `None`; KSWIN no
   longer accepts other hashable seeds. `Autoencoder` still seeds PyTorch's
   generator.
-- `RandomCutForest`, `MondrianIsolationForest`, `OnlineIsolationForest`, and
-  `XStream` sum spans, extension weights, tree path lengths, and chain scores
-  left to right instead of with NumPy's pairwise sums, so that Rust ports add
-  in the same order.
+- Forest models with a Rust backend (`ASDIsolationForest`,
+  `MondrianIsolationForest`, `OnlineIsolationForest`, `RHF`,
+  `RandomCutForest`, and `XStream`) sum spans, extension weights, kurtosis
+  weights, tree path lengths, and chain scores left to right instead of with
+  NumPy's pairwise sums, so that Rust ports add in the same order.
 
 ### Development
 
 - A Cargo workspace under `crates/` holds the optional Rust backend:
-  `aberrant-core` implements the random stream, `RandomCutForest`,
-  `MondrianIsolationForest`, `OnlineIsolationForest`, and `XStream`, and
+  `aberrant-core` implements the random stream and all seven forest detectors
+  (`ASDIsolationForest`, `HalfSpaceTrees`, `MondrianIsolationForest`,
+  `OnlineIsolationForest`, `RHF`, `RandomCutForest`, and `XStream`), and
   `aberrant-py` builds the `aberrant-rs` (`aberrant_rs`) abi3 extension with
   maturin via `uv sync --extra rust`. The `aberrant` distribution stays pure
   Python and leaves `crates/` out of its sdist. CI checks the crates with

@@ -134,7 +134,7 @@ class TestHalfSpaceTrees(unittest.TestCase):
 
     def test_learn_one_initializes_trees(self):
         """Test that learn_one initializes trees on first call."""
-        hst = HalfSpaceTrees(n_trees=5)
+        hst = HalfSpaceTrees(n_trees=5, backend="python")
         self.assertFalse(hst._initialized)
         hst.learn_one({"x": 0.5, "y": 0.5})
         self.assertTrue(hst._initialized)
@@ -163,7 +163,9 @@ class TestHalfSpaceTrees(unittest.TestCase):
             self.assertEqual(hst.score_one({"x": 0.5}), 0.0)
 
     def test_tree_recursively_bisects_propagated_intervals(self):
-        hst = HalfSpaceTrees(n_trees=1, height=4, window_size=5, seed=42)
+        hst = HalfSpaceTrees(
+            n_trees=1, height=4, window_size=5, seed=42, backend="python"
+        )
         hst.learn_one({"x": 0.5, "y": 0.5})
         tree = hst._trees[0]
         lower, upper = hst._workspaces[0]
@@ -220,7 +222,7 @@ class TestHalfSpaceTrees(unittest.TestCase):
 
     def test_window_reset(self):
         """Test that mass counters reset after window_size samples."""
-        hst = HalfSpaceTrees(n_trees=3, window_size=10, seed=42)
+        hst = HalfSpaceTrees(n_trees=3, window_size=10, seed=42, backend="python")
         # Fill one window
         for _ in range(10):
             hst.learn_one({"x": 0.5})

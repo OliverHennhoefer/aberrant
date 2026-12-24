@@ -235,9 +235,14 @@ def test_random_cut_forest_evicts_ids_and_preserves_score_preview(shingle, patte
 @pytest.mark.parametrize("pattern", ["constant", "changing"])
 def test_replacement_forests_do_not_accumulate_old_trees_or_samples(pattern):
     asd = ASDIsolationForest(
-        n_trees=2, max_samples=12, window_size=16, retrain_interval=7, seed=2
+        n_trees=2,
+        max_samples=12,
+        window_size=16,
+        retrain_interval=7,
+        seed=2,
+        backend="python",
     )
-    rhf = RHF(n_trees=2, max_depth=5, window_size=16, seed=2)
+    rhf = RHF(n_trees=2, max_depth=5, window_size=16, seed=2, backend="python")
     for i in range(1200):
         value = 1.0 if pattern == "constant" else float((i * 11) % 17)
         point = {"x": value, "y": float(i % 5)}
@@ -263,7 +268,9 @@ def test_replacement_forests_do_not_accumulate_old_trees_or_samples(pattern):
 
 
 def test_halfspace_masses_reset_for_many_complete_windows():
-    model = HalfSpaceTrees(n_trees=2, height=4, window_size=13, seed=4)
+    model = HalfSpaceTrees(
+        n_trees=2, height=4, window_size=13, seed=4, backend="python"
+    )
     for i in range(2600):
         point = {"x": (i % 11) / 10.0, "y": (i % 7) / 6.0}
         model.learn_one(point)

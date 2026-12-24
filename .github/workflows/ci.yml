@@ -165,14 +165,21 @@ jobs:
           uv run --locked --extra rust python -m pytest \
             tests/test_rng_rust.py \
             tests/test_rng.py \
-            tests/test_random_cut_rust.py \
+            tests/test_asd_rust.py \
+            tests/test_halfspace_rust.py \
             tests/test_mondrian_rust.py \
             tests/test_online_rust.py \
+            tests/test_random_cut_rust.py \
+            tests/test_rhf_rust.py \
             tests/test_xstream_rust.py \
-            tests/models/test_forest_random_cut.py \
+            tests/models/test_forest_asd.py \
+            tests/models/test_forest_halfspace.py \
             tests/models/test_forest_mondrian.py \
             tests/models/test_forest_online.py \
+            tests/models/test_forest_rand_hist.py \
+            tests/models/test_forest_random_cut.py \
             tests/models/test_forest_xstream.py \
+            tests/models/test_attribution.py \
             tests/test_persistence.py \
             -q
 

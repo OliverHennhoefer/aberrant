@@ -90,13 +90,15 @@ Forest scores are raw: Random Cut Forest returns its collusive displacement
 threshold scores on a common scale, calibrate them with
 [`aberrant.calibration`](calibration.md).
 
-`RandomCutForest`, `MondrianIsolationForest`, `OnlineIsolationForest`, and
-`XStream` accept `backend="auto"` (default), `"python"`, or `"rust"`. With
+All seven forest detectors (`ASDIsolationForest`, `HalfSpaceTrees`,
+`MondrianIsolationForest`, `OnlineIsolationForest`, `RHF`, `RandomCutForest`,
+and `XStream`) accept `backend="auto"` (default), `"python"`, or `"rust"`. With
 `aberrant[rust]` installed, `"auto"` delegates to the Rust implementation in
 `aberrant-rs` and reproduces the Python model (bit for bit for
-`RandomCutForest`, and up to last-bit `log`/`pow` rounding for the other
-three); without it, `"auto"` uses Python and `"rust"` raises `ImportError`.
-Pickles store a portable state layout and restore under either backend.
+`RandomCutForest` and `HalfSpaceTrees`, and up to last-bit `log`/`pow` rounding
+for the others); without it, `"auto"` uses Python and `"rust"` raises
+`ImportError`. Pickles store a portable state layout and restore under either
+backend.
 
 Primary method sources include
 [Isolation Forest](https://doi.org/10.1109/ICDM.2008.17),
