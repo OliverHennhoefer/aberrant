@@ -17,6 +17,15 @@ from tests import score_sequences
 aberrant_rs = pytest.importorskip("aberrant_rs")
 
 
+@pytest.mark.parametrize("backend_name", ["python", "rust"])
+def test_finite_extremes_produce_a_restorable_split(backend_name):
+    model = MondrianIsolationForest(n_trees=1, seed=42, backend=backend_name)
+    for x in (-1e308, 1e308):
+        model.learn_one({"x": x})
+    restored = pickle.loads(pickle.dumps(model))
+    assert restored.score_one({"x": 0.0}) == model.score_one({"x": 0.0})
+
+
 def _compare(params: dict, events: list[dict[str, float]]) -> tuple[list, list]:
     python = MondrianIsolationForest(**params, backend="python")
     rust = MondrianIsolationForest(**params, backend="rust")
