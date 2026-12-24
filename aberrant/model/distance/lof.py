@@ -2,7 +2,7 @@
 
 import bisect
 import math
-from typing import Literal
+from typing import Literal, cast
 
 import numpy as np
 
@@ -389,12 +389,11 @@ def _sum_rows(values: np.ndarray) -> np.ndarray:
     short reduction per column.
     """
     n_rows = values.shape[0]
-    total: np.ndarray
     if n_rows < 8:
         total = values[0].copy()
         for row in values[1:]:
             total += row
-        return total
+        return cast(np.ndarray, total)
     if n_rows <= 128:
         partial = values[:8].copy()
         stop = n_rows - n_rows % 8
@@ -404,8 +403,7 @@ def _sum_rows(values: np.ndarray) -> np.ndarray:
         total += (partial[4] + partial[5]) + (partial[6] + partial[7])
         for row in values[stop:]:
             total += row
-        return total
+        return cast(np.ndarray, total)
     half = n_rows // 2
     half -= half % 8
-    total = _sum_rows(values[:half]) + _sum_rows(values[half:])
-    return total
+    return cast(np.ndarray, _sum_rows(values[:half]) + _sum_rows(values[half:]))

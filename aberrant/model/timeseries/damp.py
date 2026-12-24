@@ -109,7 +109,8 @@ def _mass_distance_profile(
     if not np.all(np.isfinite(normalized_dot)):
         return _stable_distance_profile(series, query, eps)
     squared_distances = 2.0 * (float(m) - normalized_dot)
-    return np.sqrt(np.maximum(squared_distances, 0.0))
+    distances: np.ndarray = np.sqrt(np.maximum(squared_distances, 0.0))
+    return distances
 
 
 class DAMP(BaseModel):
