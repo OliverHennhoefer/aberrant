@@ -205,9 +205,32 @@ def test_invalid_arguments_are_rejected():
             rng.choice(2, p=p)
 
 
+def _ulp_distance(a: int, b: int) -> int:
+    def _order(bits: int) -> int:
+        magnitude = bits & 0x7FFF_FFFF_FFFF_FFFF
+        return -magnitude if bits >> 63 else magnitude
+
+    return abs(_order(a) - _order(b))
+
+
 def test_vector_file_is_current():
     stored = json.loads(PATH.read_text(encoding="utf-8"))
-    assert stored == json.loads(json.dumps(vectors()))
+    current = json.loads(json.dumps(vectors()))
+    assert stored.keys() == current.keys()
+    for key in stored:
+        if key != "normal":
+            assert stored[key] == current[key], key
+    assert stored["normal"].keys() == current["normal"].keys()
+    assert stored["normal"]["key"] == current["normal"]["key"]
+    for field in ("normal_bits", "exponential_bits"):
+        expected = stored["normal"][field]
+        actual = current["normal"][field]
+        assert len(actual) == len(expected), field
+        # Math libraries (e.g. glibc vs MSVC libm) may round log/cos/sqrt
+        # differently in the last place.
+        assert all(
+            _ulp_distance(a, b) <= 1 for a, b in zip(actual, expected, strict=True)
+        ), field
 
 
 def test_library_draws_only_from_rng():
