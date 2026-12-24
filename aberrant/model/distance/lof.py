@@ -215,7 +215,11 @@ class LocalOutlierFactor(BaseModel):
             raise ValueError("Invalid LOF state: window exceeds window_size")
         self._n_points = rows
         self._oldest = 0
-        self._window = np.ascontiguousarray(raw.reshape(rows, d).T, dtype=np.float64)
+        # A single feature is already contiguous. Always detach the mutable
+        # eviction buffer from the read-only bytes backing the checkpoint.
+        self._window = np.array(
+            raw.reshape(rows, d).T, dtype=np.float64, order="C", copy=True
+        )
         self._near = [[] for _ in range(rows)]
         self._near_slots = [[] for _ in range(rows)]
         self._holders = [set() for _ in range(rows)]

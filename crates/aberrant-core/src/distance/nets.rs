@@ -10,6 +10,28 @@ use std::fmt;
 
 const MAX_NEIGHBOR_OFFSETS: usize = 20_000;
 
+// Match the Python boundary decision even when a naive sum loses the
+// contributions of small coordinates. Most rows need only the fast sum.
+fn within_radius(row: &[f64], query: &[f64], limit: f64, close: f64) -> bool {
+    let squares = row.iter().zip(query).map(|(x, y)| {
+        let diff = x - y;
+        diff * diff
+    });
+    let distance = squares.clone().sum::<f64>();
+    if (distance - limit).abs() <= close {
+        let mut total = 0.0;
+        let mut correction = 0.0;
+        for square in squares {
+            let term = square - correction;
+            let updated = total + term;
+            correction = (updated - total) - term;
+            total = updated;
+        }
+        return total <= limit;
+    }
+    distance <= limit
+}
+
 /// Errors returned by [`CellNeighborhoodDetector`] construction, ingestion,
 /// scoring, or state import.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -920,6 +942,7 @@ impl CellNeighborhoodDetector {
         }
         let dim = values.len();
         let limit = self.distance_limit_sq;
+        let close = 4.0 * (dim + 2) as f64 * f64::EPSILON * limit.abs() + 1e-300;
         let query_cell = CellKey::from_point(values, self.radius_m, self.radius_e);
 
         // Fast path: check cached neighbor cells without allocating a clone of the list.
@@ -931,12 +954,7 @@ impl CellNeighborhoodDetector {
                         if let Some(members) = self.cell_members.get(cell) {
                             let data = members.live_slice();
                             for row in data.chunks_exact(dim) {
-                                let mut sq = 0.0f64;
-                                for j in 0..dim {
-                                    let d = row[j] - values[j];
-                                    sq += d * d;
-                                }
-                                if sq <= limit {
+                                if within_radius(row, values, limit, close) {
                                     neighbors += 1;
                                     if neighbors >= self.k {
                                         return Ok(0.0);
@@ -956,12 +974,7 @@ impl CellNeighborhoodDetector {
             if let Some(members) = self.cell_members.get(cell) {
                 let data = members.live_slice();
                 for row in data.chunks_exact(dim) {
-                    let mut sq = 0.0f64;
-                    for j in 0..dim {
-                        let d = row[j] - values[j];
-                        sq += d * d;
-                    }
-                    if sq <= limit {
+                    if within_radius(row, values, limit, close) {
                         neighbors += 1;
                         if neighbors >= self.k {
                             return Ok(0.0);
