@@ -104,3 +104,21 @@ def test_latency_loss_is_visible_even_without_a_speed_change(monkeypatch):
     rows["candidate"] = [[{**row, "suite": "different"}]] * 7
     with pytest.raises(ValueError, match="different cases"):
         tooling.main(["--suites", "forecast"])
+
+
+@pytest.mark.parametrize("name", ["lof@ties", "loda@attribute"])
+def test_scoring_parity_benchmarks_use_fitted_models(name):
+    pytest.importorskip("aberrant_rs")
+
+    def outputs(backend):
+        case = next(c for c in tooling.cases(backend, 120) if c.name == name)
+        step = case.build()
+        return [step(i) for i in range(120)]
+
+    results = outputs("python")
+    if name == "lof@ties":
+        assert any(score > 0.0 for score in results)
+    else:
+        assert len(results[0]) == 8
+        assert any(v != 0.0 for v in results[0].values())
+    assert tooling._trace(results) == tooling._trace(outputs("rust"))

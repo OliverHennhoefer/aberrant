@@ -53,7 +53,7 @@ def test_recorded_cases_match_python(case: dict[str, Any]) -> None:
 
     py_scores = score_sequences.replay(py_model, case)
     rs_scores = score_sequences.replay(rs_model, case)
-    np.testing.assert_allclose(rs_scores, py_scores, rtol=1e-14, atol=0)
+    np.testing.assert_array_equal(rs_scores, py_scores)
     assert rs_model.readiness == py_model.readiness
 
     py_state = py_model._export_state()
@@ -124,7 +124,7 @@ def test_diverse_streams_match_python(
     for event in events:
         py_score = py_model.score_one(event)
         rs_score = rs_model.score_one(event)
-        np.testing.assert_allclose(rs_score, py_score, rtol=1e-14, atol=0)
+        assert rs_score == py_score
         py_model.learn_one(event)
         rs_model.learn_one(event)
         assert rs_model.readiness == py_model.readiness
@@ -171,9 +171,7 @@ def test_cross_backend_pickles_continue_identically(
             assert restored.active_backend == "python"
 
     for event in events[stop:]:
-        np.testing.assert_allclose(
-            restored.score_one(event), orig.score_one(event), rtol=1e-14, atol=0
-        )
+        assert restored.score_one(event) == orig.score_one(event)
         orig.learn_one(event)
         restored.learn_one(event)
 

@@ -167,7 +167,9 @@ All three sketch detectors (`LODA`, `MStream`, and `RSHash`) accept
 installed, `"auto"` delegates to `aberrant-rs` and reproduces the Python model
 (including `LODA.attribute_one`); without it, `"auto"` uses Python and `"rust"`
 raises `ImportError`. Pickles store a portable state layout and restore under
-either backend.
+either backend. Rust computes the projections, hashes and counts. To preserve
+rounding, `LODA` and `RSHash` use NumPy's vector logarithms and `LODA` uses
+NumPy for the last matrix product in `attribute_one`.
 
 ### Graph-stream detectors
 

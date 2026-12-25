@@ -7,7 +7,7 @@ from typing import Any, cast
 
 import numpy as np
 
-from aberrant._utils.backend import Backend, resolve_backend
+from aberrant._utils.backend import Backend, reduction_block, resolve_backend
 from aberrant._utils.rng import Rng
 from aberrant._utils.validation import NumericEventBoundary, coerce_integer_count
 from aberrant.base._parameters import checked_state, versioned_state
@@ -516,7 +516,7 @@ class LODA(BaseModel):
             _, values = self._boundary.preview_values(x)
             if not self._boundary.schema.is_established or not self._rust.ready:
                 return 0.0
-            return float(self._rust.score_values(values))
+            return float(self._rust.score_values(values, reduction_block()))
 
         event = self._boundary.preview(x)
         if not self._boundary.schema.is_established or not self._ready:
@@ -544,7 +544,7 @@ class LODA(BaseModel):
                 assert names is not None
                 if not self._rust.ready:
                     return dict.fromkeys(names, 0.0)
-                shares_list = self._rust.attribute_values(values)
+                shares_list = self._rust.attribute_values(values, reduction_block())
                 return dict(zip(names, shares_list, strict=True))
             event = self._boundary.preview(x)
             return dict.fromkeys(event.features.names, 0.0)

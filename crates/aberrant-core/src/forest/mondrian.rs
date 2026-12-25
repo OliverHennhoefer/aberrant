@@ -844,7 +844,7 @@ impl MondrianIsolationForest {
         if c_factor <= 0.0 {
             return Ok(0.0);
         }
-        let score = 2.0_f64.powf(-avg_path_length / c_factor);
+        let score = super::isolation_score(-avg_path_length / c_factor);
         Ok(score.clamp(0.0, 1.0))
     }
 

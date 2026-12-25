@@ -51,7 +51,7 @@ def _compare(params: dict, events: list[dict[str, float]]) -> tuple[list, list]:
 def test_recorded_cases_match_python(case):
     events = score_sequences.make_stream(**case["stream"])
     py_scores, rs_scores = _compare(case["params"], events)
-    np.testing.assert_allclose(rs_scores, py_scores, rtol=1e-14, atol=0)
+    np.testing.assert_array_equal(rs_scores, py_scores)
 
 
 STREAMS = [
@@ -83,7 +83,7 @@ STREAMS = [
 def test_random_streams_match_python(params, stream):
     events = score_sequences.make_stream(seed=101, n_events=260, **stream)
     py_scores, rs_scores = _compare(params, events)
-    np.testing.assert_allclose(rs_scores, py_scores, rtol=1e-14, atol=0)
+    np.testing.assert_array_equal(rs_scores, py_scores)
     assert any(score > 0.0 for score in rs_scores)
 
 
@@ -154,12 +154,8 @@ def test_cross_backend_pickles_continue_exactly(window_size, stop):
 
     for event in events[stop:]:
         expected = reference.score_one(event)
-        np.testing.assert_allclose(
-            rust_to_py.score_one(event), expected, rtol=1e-14, atol=0
-        )
-        np.testing.assert_allclose(
-            py_to_rust.score_one(event), expected, rtol=1e-14, atol=0
-        )
+        assert rust_to_py.score_one(event) == expected
+        assert py_to_rust.score_one(event) == expected
         assert rust_to_py.readiness == reference.readiness
         assert py_to_rust.readiness == reference.readiness
         reference.learn_one(event)

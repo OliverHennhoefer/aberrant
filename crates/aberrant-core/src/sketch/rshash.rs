@@ -6,7 +6,7 @@
 //! hashing, online Welford z-score normalization, lazy-scaled count sketches,
 //! and single-point bucket caching across `score_one` -> `learn_one`.
 
-use crate::distance::sum_like_numpy;
+use crate::distance::array_sum;
 use crate::rng::Rng;
 use std::fmt;
 
@@ -483,9 +483,30 @@ impl RSHash {
     ///
     /// Returns [`RSHashError`] if `values` is invalid.
     pub fn score(&mut self, values: &[f64], decay_factor: f64) -> Result<f64, RSHashError> {
-        self.validate_values(values)?;
+        self.score_with_log1p(values, decay_factor, 0, std::convert::identity, |xs| {
+            for x in xs {
+                *x = x.ln_1p();
+            }
+            Ok(())
+        })
+    }
+
+    /// Use the host's vector log1p and reduction block size. The scalar
+    /// logarithm of the mass stays separate, as in the Python detector.
+    ///
+    /// # Errors
+    /// Propagates invalid inputs through `map_error` and errors from `log1p`.
+    pub fn score_with_log1p<E>(
+        &mut self,
+        values: &[f64],
+        decay_factor: f64,
+        block: usize,
+        map_error: impl Fn(RSHashError) -> E,
+        log1p: impl FnOnce(&mut [f64]) -> Result<(), E>,
+    ) -> Result<f64, E> {
+        self.validate_values(values).map_err(&map_error)?;
         if !decay_factor.is_finite() || decay_factor < 0.0 {
-            return Err(RSHashError::NotFinite);
+            return Err(map_error(RSHashError::NotFinite));
         }
         if self.resolved_subspace_size.is_none() || self.samples_seen < self.warm_up {
             return Ok(0.0);
@@ -517,18 +538,23 @@ impl RSHash {
                     min_occ = occ;
                 }
             }
-            let occ_min = min_occ.max(0.0);
-            let comp = if occ_min >= mass {
-                0.0
+            // A full bucket always scores zero, even when log1p(mass)
+            // rounds down relative to log(1 + mass). Mark it with +inf
+            // so that it clips to zero after the batched logarithm.
+            component_scores.push(if min_occ >= mass {
+                f64::INFINITY
             } else {
-                (1.0 - occ_min.ln_1p() / normalizer).clamp(0.0, 1.0)
-            };
-            component_scores.push(comp);
+                min_occ.max(0.0)
+            });
+        }
+        log1p(&mut component_scores)?;
+        for component in &mut component_scores {
+            *component = (1.0 - *component / normalizer).clamp(0.0, 1.0);
         }
         let bits: Vec<u64> = values.iter().map(|v| v.to_bits()).collect();
         self.scored = Some((bits, buckets));
 
-        let score = sum_like_numpy(&component_scores) / (n_members as f64);
+        let score = array_sum(&component_scores, block) / (n_members as f64);
         Ok(score.max(0.0))
     }
 

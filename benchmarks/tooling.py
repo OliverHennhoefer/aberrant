@@ -28,6 +28,8 @@ from typing import Any
 import numpy as np
 
 from aberrant import forecast
+from aberrant.model.distance import LocalOutlierFactor
+from aberrant.model.sketch import LODA
 
 if __package__:
     from . import detectors
@@ -109,12 +111,37 @@ def _forecasts(backend: str, values: list[float]) -> Iterator[Case]:
         )
 
 
+def _lof_ties(backend: str, events: int) -> Step:
+    model = _component(LocalOutlierFactor, backend, k=3, window_size=31)
+    rows = [{"a": i % 7 + 0.1, "b": i % 3 + 0.2} for i in range(events)]
+
+    def step(i: int) -> float:
+        score = model.score_one(rows[i])
+        model.learn_one(rows[i])
+        return score
+
+    return step
+
+
+def _loda_attribution(backend: str, events: int) -> Step:
+    model = _component(LODA, backend, seed=7)
+    values = np.random.default_rng(42).standard_normal((events + model.warm_up, 8))
+    names = [f"f{i}" for i in range(8)]
+    rows = [dict(zip(names, row, strict=True)) for row in values.tolist()]
+    for row in rows[: model.warm_up]:
+        model.learn_one(row)
+    queries = rows[model.warm_up :]
+    return lambda i: model.attribute_one(queries[i])
+
+
 def cases(backend: str, events: int) -> Iterator[Case]:
     rng = np.random.default_rng(42)
     values = (
         np.sin(np.arange(events) * np.pi / 12) + rng.normal(0.0, 0.1, events)
     ).tolist()
     yield from _forecasts(backend, values)
+    yield Case("parity", "lof@ties", lambda: _lof_ties(backend, events))
+    yield Case("parity", "loda@attribute", lambda: _loda_attribution(backend, events))
 
 
 def _trace(results: list[Any]) -> str:

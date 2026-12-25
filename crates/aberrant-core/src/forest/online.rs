@@ -1102,7 +1102,9 @@ impl OnlineIsolationForest {
             total += (depth as f64) + adj;
         }
         let mean_depth = total / (self.trees.len() as f64);
-        Ok(2.0_f64.powf(-mean_depth / self.normalization_factor))
+        Ok(super::isolation_score(
+            -mean_depth / self.normalization_factor,
+        ))
     }
 
     /// Export learned state in the portable layout shared with Python.

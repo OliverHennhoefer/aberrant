@@ -58,7 +58,7 @@ def test_recorded_cases_match_python(case: dict[str, Any]) -> None:
 
     py_scores = score_sequences.score_then_learn(py_model, events)
     rs_scores = score_sequences.score_then_learn(rs_model, events)
-    np.testing.assert_allclose(rs_scores, py_scores, rtol=1e-14, atol=0)
+    np.testing.assert_array_equal(rs_scores, py_scores)
     assert rs_model.n_points == py_model.n_points
     assert rs_model.readiness == py_model.readiness
     assert rs_model._export_state() == py_model._export_state()
@@ -87,10 +87,7 @@ def test_diverse_streams_match_python(
     for event in events:
         py_score = py_model.score_one(event)
         rs_score = rs_model.score_one(event)
-        if kind == "normal":
-            assert rs_score == py_score
-        else:
-            np.testing.assert_allclose(rs_score, py_score, rtol=1e-13, atol=0)
+        assert rs_score == py_score
         py_model.learn_one(event)
         rs_model.learn_one(event)
         assert rs_model.n_points == py_model.n_points
@@ -172,3 +169,17 @@ def test_import_state_rejects_corrupted_state(target_backend: str) -> None:
     bad_uninit = {"dim": None, "window": np.zeros(2, dtype="<f8").tobytes()}
     with pytest.raises(ValueError):
         model._import_state(bad_uninit)
+
+
+def test_tied_distances_use_numpy_order_across_eviction():
+    # Sorting just the ties, sorting the whole window and using arrival
+    # order can give different sums for these non-uniform neighborhoods.
+    python = LocalOutlierFactor(k=3, window_size=31, backend="python")
+    rust = LocalOutlierFactor(k=3, window_size=31, backend="rust")
+    for i in range(120):
+        x = {"a": i % 7 + 0.1, "b": i % 3 + 0.2}
+        assert rust.score_one(x).hex() == python.score_one(x).hex()
+        python.learn_one(x)
+        rust.learn_one(x)
+        if i == 64:
+            rust = pickle.loads(pickle.dumps(rust))
