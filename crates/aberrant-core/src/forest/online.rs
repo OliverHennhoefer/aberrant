@@ -122,11 +122,12 @@ impl Node {
 }
 
 fn union_into(target_min: &mut [f64], target_max: &mut [f64], min: &[f64], max: &[f64]) {
+    // NumPy keeps the incoming bound on ties, including signed zeros.
     for d in 0..target_min.len() {
-        if min[d] < target_min[d] {
+        if min[d] <= target_min[d] {
             target_min[d] = min[d];
         }
-        if max[d] > target_max[d] {
+        if max[d] >= target_max[d] {
             target_max[d] = max[d];
         }
     }

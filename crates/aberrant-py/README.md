@@ -15,8 +15,8 @@ same version. All forest detectors (`ASDIsolationForest`, `HalfSpaceTrees`,
 and `XStream`), the non-FAISS distance detectors (`CellNeighborhoodDetector`,
 `LocalOutlierFactor`, and `SDOStream`), the sketch detectors (`LODA`,
 `MStream`, and `RSHash`), and the graph detectors (`AnoEdgeL`, `ISCONNA`,
-`MIDAS`, and `StreamSpot`) then run in Rust and reproduce their Python models
-(bit for bit on arithmetic scores, and up to last-bit `log`/`pow` rounding
-otherwise). Models using the default `backend="auto"` can resume from
+`MIDAS`, and `StreamSpot`) then run in Rust. Both backends preserve the random
+stream and state transitions. Floating-point scores and attribution values
+can differ by rounding. Models using the default `backend="auto"` can resume from
 pickles with or without this package. Explicit `backend="rust"` requires
 the matching package when creating or restoring a model.

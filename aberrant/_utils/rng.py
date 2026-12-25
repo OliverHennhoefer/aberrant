@@ -496,7 +496,9 @@ class Rng:
     def standard_exponential(self, size: int | tuple[int, ...] | None = None) -> Any:
         """Return ``-log(1 - random())``."""
         if size is None:
-            return float(-np.log(1.0 - self.random()))
+            # Mondrian stores scalar draws in its split times. Use the same
+            # scalar log as the reference sampler and Rust.
+            return -math.log(1.0 - self.random())
         return -np.log(1.0 - self.random(size))
 
     def poisson(self, lam: float, size: int | tuple[int, ...] | None = None) -> Any:

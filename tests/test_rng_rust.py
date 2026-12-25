@@ -79,7 +79,7 @@ def _apply(op: tuple, py: Rng, rs: aberrant_rs.Rng) -> None:
     elif name == "normal":
         assert _close(rs.standard_normal(), py.standard_normal())
     elif name == "exponential":
-        assert _close(rs.standard_exponential(), py.standard_exponential())
+        assert rs.standard_exponential() == py.standard_exponential()
     elif name == "poisson":
         assert rs.poisson(op[1]) == py.poisson(op[1])
     else:

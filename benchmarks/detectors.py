@@ -40,6 +40,8 @@ code needs a final run without it.
 
 ``--compare-backends`` uses the same paired rounds to measure Python and Rust
 from one checkout. Both workers explicitly require their implementation.
+"close" marks repeatable scores that differ within rtol=1e-14 and atol=1e-15.
+The optional ``--require-same-scores`` flag still requires exact fingerprints.
 For a single measurement choose ``--backend python`` or ``--backend rust``.
 With ``--against``, ``--base-backend`` can override the baseline worker alone.
 
@@ -708,6 +710,19 @@ def pr_auc(labels: np.ndarray, scores: np.ndarray) -> float:
     return float(np.sum(precision * recall_gain))
 
 
+def scores_close(actual: list, expected: list) -> bool:
+    """Compare every score without broadcasting or rounding the fingerprints."""
+    if len(actual) != len(expected):
+        return False
+    if expected and isinstance(expected[0], dict):
+        # Attribution values may round differently. Feature names and order must match.
+        if any(list(a) != list(b) for a, b in zip(actual, expected, strict=True)):
+            return False
+        actual = [list(row.values()) for row in actual]
+        expected = [list(row.values()) for row in expected]
+    return bool(np.allclose(actual, expected, rtol=1e-14, atol=1e-15))
+
+
 def fingerprint(scores: np.ndarray) -> str:
     """A short hash of the exact score sequence, NaN payloads normalized."""
     canonical = np.where(np.isnan(scores), np.nan, scores).astype("<f8")
@@ -737,7 +752,13 @@ MAX_RUNS = 100
 
 
 def measure(
-    case: Case, stream: Stream, runs: int, memory: bool, min_seconds: float = 0.0
+    case: Case,
+    stream: Stream,
+    runs: int,
+    memory: bool,
+    min_seconds: float = 0.0,
+    *,
+    include_scores: bool = False,
 ) -> dict[str, Any]:
     """Run one case ``runs`` times, or until ``min_seconds`` are timed, and summarize it.
 
@@ -794,6 +815,8 @@ def measure(
         "fingerprint": prints[0],
         "deterministic": len(set(prints)) == 1,
     }
+    if include_scores:
+        row["scores"] = first_scores.tolist()
     if memory:
         row["peak_kib"], row["retained_kib"] = memory_kib(case, stream)
     return row
@@ -1167,10 +1190,17 @@ class _Worker:
             raise RuntimeError("a benchmark worker stopped")
         return line
 
-    def ask(self, job: int, *, traced: bool = False) -> dict[str, Any]:
+    def ask(
+        self, job: int, *, traced: bool = False, include_scores: bool = False
+    ) -> dict[str, Any]:
         """Measure one job once, tracing memory when ``traced``."""
         assert self.process.stdin is not None
-        request = {"job": job, "memory": traced, "min_seconds": self.min_seconds}
+        request = {
+            "job": job,
+            "memory": traced,
+            "min_seconds": self.min_seconds,
+            "include_scores": include_scores,
+        }
         self.process.stdin.write(json.dumps(request) + "\n")
         self.process.stdin.flush()
         return dict(json.loads(self._read()))
@@ -1268,7 +1298,11 @@ def _paired_rounds(
                 for job in jobs:
                     flip = (round_index + job) % 2
                     for side in sides[::-1] if flip else sides:
-                        runs[side][job].append(workers[side].ask(job))
+                        # Compare values once. Exact fingerprints check every repeat.
+                        row = workers[side].ask(
+                            job, include_scores=label == "rounds" and round_index == 0
+                        )
+                        runs[side][job].append(row)
                 if traced and label == "rounds" and round_index == 0:
                     for job in jobs:
                         for side in sides:
@@ -1280,6 +1314,11 @@ def _paired_rounds(
         return runs
 
     first = rounds_of(list(range(n_jobs)), "rounds")
+    for base, candidate in zip(first["base"], first["candidate"], strict=True):
+        if "scores" in base[0]:
+            candidate[0]["close_scores"] = scores_close(
+                candidate[0].pop("scores"), base[0].pop("scores")
+            )
     moved = [
         job
         for job in range(n_jobs)
@@ -1390,9 +1429,11 @@ def _pareto_axes(
 
     base_prints = {row["fingerprint"] for row in before}
     cand_prints = {row["fingerprint"] for row in cand}
-    same = len(base_prints | cand_prints) == 1 and all(
+    repeatable = len(base_prints) == len(cand_prints) == 1 and all(
         row["deterministic"] for row in before + cand
     )
+    same = repeatable and base_prints == cand_prints
+    close = repeatable and cand[0].get("close_scores", same)
     deltas = {}
     for metric in ("roc_auc", "pr_auc"):
         delta = float(
@@ -1424,6 +1465,7 @@ def _pareto_axes(
         "deltas": deltas,
         "ready_at": cand[0]["ready_at"],
         "same_scores": same,
+        "close_scores": close,
         "better": better,
         "worse": worse,
     }
@@ -1484,6 +1526,9 @@ def _verdicts(
         else:
             pareto = "no change"
         sizes, deltas = check["sizes"], check["deltas"]
+        scores = "same" if check["same_scores"] else "CHANGED"
+        if not check["same_scores"] and check["close_scores"]:
+            scores = "close"
         base_speed = np.median([row["events_per_second"] for row in before])
         cand_speed = np.median([row["events_per_second"] for row in cand])
         lines.append(
@@ -1493,7 +1538,7 @@ def _verdicts(
             f"| {_pct(check['p99'])} | {_pct(sizes['state'])} "
             f"| {_pct(sizes['peak memory'])} | {_pct(sizes['retained memory'])} "
             f"| {deltas['roc_auc']:+.4f} | {deltas['pr_auc']:+.4f} "
-            f"| {'same' if check['same_scores'] else 'CHANGED'} | {pareto} |"
+            f"| {scores} | {pareto} |"
         )
         log_rows.append(
             [
@@ -1509,7 +1554,7 @@ def _verdicts(
                 f"{low:.4f}",
                 f"{high:.4f}",
                 verdict,
-                "same" if check["same_scores"] else "changed",
+                scores.lower(),
                 f"{check['p99']:.4f}",
                 *(
                     "" if sizes[axis] is None else f"{sizes[axis]:.4f}"
@@ -1728,7 +1773,14 @@ def worker(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     for line in sys.stdin:
         request = json.loads(line)
         stream, case = jobs[request["job"]]
-        row = measure(case, stream, 1, request["memory"], request["min_seconds"])
+        row = measure(
+            case,
+            stream,
+            1,
+            request["memory"],
+            request["min_seconds"],
+            include_scores=request["include_scores"],
+        )
         out.write(json.dumps(row) + "\n")
         out.flush()
     return 0

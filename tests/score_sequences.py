@@ -205,6 +205,14 @@ def make_series(
     return [dict(zip(names, row, strict=True)) for row in data.tolist()]
 
 
+def assert_scores_close(actual: Any, expected: Any) -> None:
+    """Allow rounding in final scores only, never in RNG or learned state."""
+    # Identical signed infinities are valid for LOF with duplicate points.
+    np.testing.assert_allclose(
+        actual, expected, rtol=1e-14, atol=1e-15, equal_nan=False, strict=True
+    )
+
+
 def score_then_learn(model: Any, events: list[dict[str, float]]) -> list[float]:
     """Score each event before learning it and return the scores."""
     scores = []
@@ -212,6 +220,21 @@ def score_then_learn(model: Any, events: list[dict[str, float]]) -> list[float]:
         scores.append(float(model.score_one(event)))
         model.learn_one(event)
     return scores
+
+
+def assert_reduction_parity(rust: Any, python: Any) -> None:
+    """Check scores and exact state across a change in NumPy's sum block size."""
+    events = make_stream(seed=93, n_events=250, n_features=7, outlier_scale=1.0)
+    old_size = np.getbufsize()
+    try:
+        for size, chunk in ((64, events[:130]), (old_size, events[130:])):
+            np.setbufsize(size)
+            assert_scores_close(
+                score_then_learn(rust, chunk), score_then_learn(python, chunk)
+            )
+            assert rust._export_state() == python._export_state()
+    finally:
+        np.setbufsize(old_size)
 
 
 _MOVING_STATISTICS: dict[str, Callable[..., Any]] = {

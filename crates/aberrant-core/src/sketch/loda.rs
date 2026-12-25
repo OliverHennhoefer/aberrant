@@ -5,7 +5,7 @@
 //! histograms, optional multiplicative count decay, and additive per-feature
 //! attribution matching Python.
 
-use crate::distance::array_sum;
+use crate::distance::sum_like_numpy;
 use crate::rng::Rng;
 use std::fmt;
 
@@ -105,17 +105,6 @@ pub struct Loda {
     bin_totals: Vec<f64>,
     ready: bool,
     samples_seen: usize,
-}
-
-#[allow(
-    clippy::unnecessary_wraps,
-    reason = "shares the fallible vector logarithm interface with the host"
-)]
-fn scalar_log<E>(xs: &mut [f64]) -> Result<(), E> {
-    for x in xs {
-        *x = x.ln();
-    }
-    Ok(())
 }
 
 impl Loda {
@@ -440,33 +429,10 @@ impl Loda {
     ///
     /// Returns [`LodaError`] if `values` is empty, non-finite, or mismatched in width.
     pub fn score(&self, values: &[f64]) -> Result<f64, LodaError> {
-        self.score_with_log(values, 0, std::convert::identity, scalar_log)
-    }
-
-    /// Use the host's vector logarithm and reduction block size.
-    ///
-    /// # Errors
-    /// Propagates validation errors through `map_error` and logarithm failures.
-    pub fn score_with_log<E>(
-        &self,
-        values: &[f64],
-        block: usize,
-        map_error: impl FnOnce(LodaError) -> E,
-        log: impl FnOnce(&mut [f64]) -> Result<(), E>,
-    ) -> Result<f64, E> {
-        self.validate_values(values).map_err(map_error)?;
-        if !self.ready {
+        self.validate_values(values)?;
+        if !self.ready || self.dim.is_none() {
             return Ok(0.0);
         }
-        let terms = self.terms(values, log)?;
-        Ok((0.0 + array_sum(&terms, block)) / (self.n_projections as f64))
-    }
-
-    fn terms<E>(
-        &self,
-        values: &[f64],
-        log: impl FnOnce(&mut [f64]) -> Result<(), E>,
-    ) -> Result<Vec<f64>, E> {
         let nb = self.n_bins;
         let pseudo = self.pseudocount;
         let pseudo_bins = pseudo * (nb as f64);
@@ -480,88 +446,57 @@ impl Loda {
             let b = self.bin_index(p, proj);
             let count = self.bin_counts[p * nb + b];
             let mass = (count + pseudo) / (self.bin_totals[p] + pseudo_bins);
-            terms.push(mass);
+            terms.push(-mass.ln());
         }
-        log(&mut terms)?;
-        for term in &mut terms {
-            *term = -*term;
-        }
-        Ok(terms)
+        Ok(sum_like_numpy(&terms) / (self.n_projections as f64))
     }
 
     /// Compute per-feature attribution shares above the mean histogram entropy.
     ///
     /// # Errors
-    /// Returns `LodaError` on invalid input.
-    pub fn attribute(&self, values: &[f64]) -> Result<Vec<f64>, LodaError> {
-        let mut shares = vec![0.0; values.len()];
-        if let Some(contributions) =
-            self.contributions_with_log(values, 0, std::convert::identity, scalar_log)?
-        {
-            for (row, contribution) in self.sparse_rows.iter().zip(contributions) {
-                for &(feat, _) in &row.entries {
-                    shares[feat] += contribution;
-                }
-            }
-            for share in &mut shares {
-                *share /= self.n_projections as f64;
-            }
-        }
-        Ok(shares)
-    }
-
-    /// Projection weights for the attribution matrix product, before the
-    /// final division by the projection count. One log call per contiguous
-    /// input matches the host's vectorized tail handling.
     ///
-    /// # Errors
-    /// Propagates validation errors through `map_error` and logarithm failures.
-    pub fn contributions_with_log<E>(
-        &self,
-        values: &[f64],
-        block: usize,
-        map_error: impl FnOnce(LodaError) -> E,
-        mut log: impl FnMut(&mut [f64]) -> Result<(), E>,
-    ) -> Result<Option<Vec<f64>>, E> {
-        self.validate_values(values).map_err(map_error)?;
-        if !self.ready {
-            return Ok(None);
+    /// Returns [`LodaError`] if `values` is empty, non-finite, or mismatched in width.
+    pub fn attribute(&self, values: &[f64]) -> Result<Vec<f64>, LodaError> {
+        self.validate_values(values)?;
+        let dim = values.len();
+        if !self.ready || self.dim.is_none() {
+            return Ok(vec![0.0; dim]);
         }
         let nb = self.n_bins;
         let pseudo = self.pseudocount;
         let pseudo_bins = pseudo * (nb as f64);
-        let mut masses = Vec::with_capacity(self.bin_counts.len());
-        for (counts, &total) in self.bin_counts.chunks_exact(nb).zip(&self.bin_totals) {
-            let denom = total + pseudo_bins;
-            masses.extend(counts.iter().map(|&c| (c + pseudo) / denom));
-        }
-        let mut logs = masses.clone();
-        log(&mut logs)?;
-        for (m, log_m) in masses.iter_mut().zip(logs) {
-            *m = -*m * log_m;
-        }
-        let mut terms = self.terms(values, log)?;
-        for ((term, row), entropy) in terms
-            .iter_mut()
-            .zip(&self.sparse_rows)
-            .zip(masses.chunks_exact(nb))
-        {
-            *term = if row.entries.is_empty() {
-                0.0
-            } else {
-                (*term - array_sum(entropy, block)) / row.entries.len() as f64
-            };
-        }
-        Ok(Some(terms))
-    }
+        let mut shares = vec![0.0f64; dim];
+        let mut entropy_terms = vec![0.0f64; nb];
 
-    /// Dense row-major support for the host's attribution matrix product.
-    #[must_use]
-    pub fn active_features(&self) -> Vec<u8> {
-        self.projection_matrix
-            .iter()
-            .map(|&x| u8::from(x != 0.0))
-            .collect()
+        for (p, row) in self.sparse_rows.iter().enumerate() {
+            let denom = self.bin_totals[p] + pseudo_bins;
+            let counts = &self.bin_counts[p * nb..(p + 1) * nb];
+            for (b, &c) in counts.iter().enumerate() {
+                let m = (c + pseudo) / denom;
+                entropy_terms[b] = -m * m.ln();
+            }
+            let entropy = sum_like_numpy(&entropy_terms);
+
+            let mut proj = 0.0f64;
+            for &(feat, weight) in &row.entries {
+                proj += weight * values[feat];
+            }
+            let b = self.bin_index(p, proj);
+            let term = -((counts[b] + pseudo) / denom).ln();
+            let excess = term - entropy;
+            let active = row.entries.len() as f64;
+            if active > 0.0 {
+                let per_feat = excess / active;
+                for &(feat, _) in &row.entries {
+                    shares[feat] += per_feat;
+                }
+            }
+        }
+        let inv_np = 1.0 / (self.n_projections as f64);
+        for s in &mut shares {
+            *s *= inv_np;
+        }
+        Ok(shares)
     }
 
     /// Export learned state in the portable layout shared with Python.

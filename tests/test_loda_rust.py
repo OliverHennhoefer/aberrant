@@ -26,9 +26,12 @@ def test_projection_on_histogram_edge_survives_backend_change(monkeypatch):
     assert restored.active_backend == "python"
     query = dict.fromkeys("abcde", 1)
     for _ in range(2):
-        assert restored.score_one(query) == model.score_one(query)
+        score_sequences.assert_scores_close(
+            restored.score_one(query), model.score_one(query)
+        )
         restored.learn_one(query)
         model.learn_one(query)
+        assert restored._export_state() == model._export_state()
 
 
 def _events(
@@ -69,9 +72,10 @@ def test_recorded_cases_match_python(case: dict[str, Any]) -> None:
 
     py_scores = score_sequences.score_then_learn(py_model, events)
     rs_scores = score_sequences.score_then_learn(rs_model, events)
-    np.testing.assert_array_equal(rs_scores, py_scores)
+    score_sequences.assert_scores_close(rs_scores, py_scores)
     assert rs_model.n_samples_seen == py_model.n_samples_seen
     assert rs_model.readiness == py_model.readiness
+    assert rs_model._export_state() == py_model._export_state()
 
 
 @pytest.mark.parametrize(
@@ -129,15 +133,20 @@ def test_diverse_streams_and_attribution_match_python(
     rs_model = LODA(**params, backend="rust")
 
     for event in events:
-        assert rs_model.score_one(event) == py_model.score_one(event)
+        score_sequences.assert_scores_close(
+            rs_model.score_one(event), py_model.score_one(event)
+        )
         py_attr = py_model.attribute_one(event)
         rs_attr = rs_model.attribute_one(event)
         assert list(rs_attr) == list(py_attr)
-        assert rs_attr == py_attr
+        score_sequences.assert_scores_close(
+            list(rs_attr.values()), list(py_attr.values())
+        )
         py_model.learn_one(event)
         rs_model.learn_one(event)
         assert rs_model.n_samples_seen == py_model.n_samples_seen
         assert rs_model.readiness == py_model.readiness
+        assert rs_model._export_state() == py_model._export_state()
 
     py_model.reset()
     rs_model.reset()
@@ -148,7 +157,7 @@ def test_diverse_streams_and_attribution_match_python(
 @pytest.mark.parametrize("stop", [0, 1, 10, 20, 40])
 @pytest.mark.parametrize("source_backend", ["python", "rust"])
 @pytest.mark.parametrize("time_key", [None, "t"])
-def test_cross_backend_pickles_continue_identically(
+def test_cross_backend_pickles_preserve_state(
     stop: int,
     source_backend: str,
     time_key: str | None,
@@ -191,10 +200,14 @@ def test_cross_backend_pickles_continue_identically(
         with pytest.raises(ValueError, match="Non-monotonic timestamp"):
             restored.score_one(stale)
 
+    assert restored._export_state() == orig._export_state()
     for event in events[stop:]:
-        assert restored.score_one(event) == orig.score_one(event)
+        score_sequences.assert_scores_close(
+            restored.score_one(event), orig.score_one(event)
+        )
         orig.learn_one(event)
         restored.learn_one(event)
+        assert restored._export_state() == orig._export_state()
         assert restored.n_samples_seen == orig.n_samples_seen
 
 
@@ -238,22 +251,8 @@ def test_import_state_rejects_corrupted_state(target_backend: str) -> None:
         model._import_state(bad_uninit)
 
 
-def test_vector_logarithms_match_across_reduction_blocks():
+def test_numpy_buffer_size_preserves_scores_and_state():
     params = {"n_projections": 137, "n_bins": 19, "seed": 89, "warm_up": 12}
     native = LODA(backend="rust", **params)
     reference = LODA(backend="python", **params)
-    old_size = np.setbufsize(64)
-    try:
-        for i, row in enumerate(
-            np.random.default_rng(93).normal(size=(250, 7)).tolist()
-        ):
-            event = dict(zip("abcdefg", row, strict=True))
-            if i == 130:
-                np.setbufsize(old_size)
-            assert native.score_one(event).hex() == reference.score_one(event).hex()
-            if i % 13 == 0:
-                assert native.attribute_one(event) == reference.attribute_one(event)
-            reference.learn_one(event)
-            native.learn_one(event)
-    finally:
-        np.setbufsize(old_size)
+    score_sequences.assert_reduction_parity(native, reference)

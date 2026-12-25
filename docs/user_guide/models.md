@@ -138,6 +138,12 @@ installed, `"auto"` delegates to `aberrant-rs` and reproduces the Python model;
 without it, `"auto"` uses Python and `"rust"` raises `ImportError`. Pickles
 store a portable state layout and restore under either backend.
 
+`LocalOutlierFactor` keeps the same points and evicts them in the same order
+on both backends. Tied distances can change the order of addition in a score.
+For example, one backend may return `1.0` and the other `1.0000000000000002`.
+A strict `score > 1.0` test can then give different answers. Pin the backend
+if decisions at that precision must repeat exactly.
+
 ### Sketch detectors
 
 | Class | Default score | Built-in warm-up | State policy |
@@ -167,9 +173,9 @@ All three sketch detectors (`LODA`, `MStream`, and `RSHash`) accept
 installed, `"auto"` delegates to `aberrant-rs` and reproduces the Python model
 (including `LODA.attribute_one`); without it, `"auto"` uses Python and `"rust"`
 raises `ImportError`. Pickles store a portable state layout and restore under
-either backend. Rust computes the projections, hashes and counts. To preserve
-rounding, `LODA` and `RSHash` use NumPy's vector logarithms and `LODA` uses
-NumPy for the last matrix product in `attribute_one`.
+either backend. `LODA` and `RSHash` preserve projections, hash buckets and
+counts across backends. Scores and `LODA.attribute_one` values can differ
+slightly because the backends evaluate logarithms and sums differently.
 
 ### Graph-stream detectors
 

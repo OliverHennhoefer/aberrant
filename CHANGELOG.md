@@ -236,12 +236,10 @@ Semantic Versioning.
 
 ### Fixed
 
-- Rust isolation forests preserve Python's exponentiation rounding. With tied
-  distances, Rust `LocalOutlierFactor` uses the same NumPy sort order as Python
-  for the density and score sums.
-- Rust `LODA` and `RSHash` use NumPy's vector logarithms to avoid last-bit
-  differences in scores. `LODA.attribute_one` also uses the reference matrix
-  product when distributing a projection's contribution.
+- Python and Rust now use the same scalar logarithm for Mondrian split
+  times. Mondrian and Online isolation forests keep the same signed zeros
+  in tree bounds. Rust isolation forests use Python's exponentiation
+  rounding for scores.
 - `MondrianIsolationForest` keeps the `subspace_size` it was built with.
   Learning used to lower it to the number of features, so `reset()` and
   `clone()` after a narrow stream sampled too few features from a wider one.

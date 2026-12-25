@@ -8,7 +8,7 @@ from typing import Any
 
 import numpy as np
 
-from aberrant._utils.backend import Backend, reduction_block, resolve_backend
+from aberrant._utils.backend import Backend, resolve_backend
 from aberrant._utils.rng import Rng
 from aberrant._utils.validation import NumericEventBoundary, coerce_integer_count
 from aberrant.base._parameters import checked_state, versioned_state
@@ -624,7 +624,7 @@ class RSHash(BaseModel):
             if not self._boundary.schema.is_established or not self._rust.ready:
                 return 0.0
             factor = self._decay_factor_for(timestamp.value)
-            return float(self._rust.score_values(values, factor, reduction_block()))
+            return float(self._rust.score_values(values, factor))
 
         event = self._boundary.preview(x)
         if not self._boundary.schema.is_established or self._counts is None:

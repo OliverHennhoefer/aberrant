@@ -1567,43 +1567,6 @@ mod aberrant_rs {
         }
     }
 
-    // The host controls the order of tied ranks and the last bit of
-    // vector logarithms. Share its implementations across the detectors.
-    // Send a complete vector per call and retain no data between events.
-    struct HostVector {
-        frombuffer: Py<PyAny>,
-        function: Py<PyAny>,
-    }
-
-    impl HostVector {
-        fn new(py: Python<'_>, function: &str) -> PyResult<Self> {
-            let np = py.import("numpy")?;
-            Ok(Self {
-                frombuffer: np.getattr("frombuffer")?.unbind(),
-                function: np.getattr(function)?.unbind(),
-            })
-        }
-
-        fn array<'py>(&self, py: Python<'py>, values: &[f64]) -> PyResult<Bound<'py, PyAny>> {
-            let bytes = PyBytes::new_with(py, std::mem::size_of_val(values), |data| {
-                for (target, x) in data.chunks_exact_mut(8).zip(values) {
-                    target.copy_from_slice(&x.to_ne_bytes());
-                }
-                Ok(())
-            })?;
-            self.frombuffer.bind(py).call1((bytes,))
-        }
-
-        fn call<'py>(&self, py: Python<'py>, values: &[f64]) -> PyResult<Bound<'py, PyAny>> {
-            self.function.bind(py).call1((self.array(py, values)?,))
-        }
-
-        fn apply(&self, py: Python<'_>, values: &mut [f64]) -> PyResult<()> {
-            let result = self.call(py, values)?;
-            result.extract::<PyBuffer<f64>>()?.copy_to_slice(py, values)
-        }
-    }
-
     fn lof_error(error: lof::LofError) -> PyErr {
         PyValueError::new_err(error.to_string())
     }
@@ -1612,7 +1575,6 @@ mod aberrant_rs {
     #[pyclass(module = "aberrant_rs", name = "LocalOutlierFactor")]
     struct LocalOutlierFactor {
         inner: lof::LocalOutlierFactor,
-        argsort: HostVector,
     }
 
     #[pymethods]
@@ -1623,7 +1585,7 @@ mod aberrant_rs {
     impl LocalOutlierFactor {
         #[new]
         #[pyo3(signature = (*, k = 10, window_size = 1000, distance = "euclidean"))]
-        fn new(py: Python<'_>, k: usize, window_size: usize, distance: &str) -> PyResult<Self> {
+        fn new(k: usize, window_size: usize, distance: &str) -> PyResult<Self> {
             let metric = match distance {
                 "euclidean" => lof::DistanceMetric::Euclidean,
                 "manhattan" => lof::DistanceMetric::Manhattan,
@@ -1634,10 +1596,7 @@ mod aberrant_rs {
                 }
             };
             let inner = lof::LocalOutlierFactor::new(k, window_size, metric).map_err(lof_error)?;
-            Ok(Self {
-                inner,
-                argsort: HostVector::new(py, "argsort")?,
-            })
+            Ok(Self { inner })
         }
 
         /// Add one event's values in feature order to the sliding window.
@@ -1646,11 +1605,8 @@ mod aberrant_rs {
         }
 
         /// Compute the LOF score for one event's values without mutating state.
-        fn score_values(&self, py: Python<'_>, values: Vec<f64>) -> PyResult<f64> {
-            self.inner.score_with_order(&values, lof_error, |arrival| {
-                let order = self.argsort.call(py, arrival)?;
-                order.call_method0("tolist")?.extract().map(Some)
-            })
+        fn score_values(&self, values: Vec<f64>) -> PyResult<f64> {
+            self.inner.score(&values).map_err(lof_error)
         }
 
         /// Export learned state in the portable layout shared with Python.
@@ -1978,7 +1934,6 @@ mod aberrant_rs {
     #[pyclass(module = "aberrant_rs", name = "LODA")]
     struct Loda {
         inner: loda::Loda,
-        log: HostVector,
         seed: Option<u64>,
     }
 
@@ -2021,11 +1976,7 @@ mod aberrant_rs {
                 stream_seed,
             )
             .map_err(loda_error)?;
-            Ok(Self {
-                inner,
-                seed,
-                log: HostVector::new(py, "log")?,
-            })
+            Ok(Self { inner, seed })
         }
 
         /// Update detector state with one validated observation.
@@ -2034,45 +1985,13 @@ mod aberrant_rs {
         }
 
         /// Compute anomaly score for one observation without mutating state.
-        #[pyo3(signature=(values,block=0))]
-        fn score_values(&self, py: Python<'_>, values: Vec<f64>, block: usize) -> PyResult<f64> {
-            self.inner
-                .score_with_log(&values, block, loda_error, |data| self.log.apply(py, data))
+        fn score_values(&self, values: Vec<f64>) -> PyResult<f64> {
+            self.inner.score(&values).map_err(loda_error)
         }
 
         /// Compute per-feature attribution shares above histogram entropy baseline.
-        #[pyo3(signature=(values,block=0))]
-        fn attribute_values(
-            &self,
-            py: Python<'_>,
-            values: Vec<f64>,
-            block: usize,
-        ) -> PyResult<Vec<f64>> {
-            let Some(weights) =
-                self.inner
-                    .contributions_with_log(&values, block, loda_error, |data| {
-                        self.log.apply(py, data)
-                    })?
-            else {
-                return Ok(vec![0.0; values.len()]);
-            };
-            // Use the reference BLAS reduction order for the final product.
-            let active = PyBytes::new(py, &self.inner.active_features());
-            let mask = self
-                .log
-                .frombuffer
-                .bind(py)
-                .call1((active, "?"))?
-                .call_method1("reshape", (weights.len(), values.len()))?;
-            let product = self
-                .log
-                .array(py, &weights)?
-                .call_method1("__matmul__", (mask,))?;
-            let mut shares = product.extract::<PyBuffer<f64>>()?.to_vec(py)?;
-            for share in &mut shares {
-                *share /= weights.len() as f64;
-            }
-            Ok(shares)
+        fn attribute_values(&self, values: Vec<f64>) -> PyResult<Vec<f64>> {
+            self.inner.attribute(&values).map_err(loda_error)
         }
 
         /// Reset learned state and re-seed the internal generator.
@@ -2378,7 +2297,6 @@ mod aberrant_rs {
     #[pyclass(module = "aberrant_rs", name = "RSHash")]
     struct RsHash {
         inner: rshash::RSHash,
-        log1p: HostVector,
         seed: Option<u64>,
     }
 
@@ -2423,11 +2341,7 @@ mod aberrant_rs {
                 stream_seed,
             )
             .map_err(rshash_error)?;
-            Ok(Self {
-                inner,
-                seed,
-                log1p: HostVector::new(py, "log1p")?,
-            })
+            Ok(Self { inner, seed })
         }
 
         /// Update detector state with one sample and precomputed fading factor.
@@ -2438,18 +2352,10 @@ mod aberrant_rs {
         }
 
         /// Compute anomaly score for one sample and precomputed fading factor.
-        #[pyo3(signature=(values,decay_factor,block=0))]
-        fn score_values(
-            &mut self,
-            py: Python<'_>,
-            values: Vec<f64>,
-            decay_factor: f64,
-            block: usize,
-        ) -> PyResult<f64> {
+        fn score_values(&mut self, values: Vec<f64>, decay_factor: f64) -> PyResult<f64> {
             self.inner
-                .score_with_log1p(&values, decay_factor, block, rshash_error, |data| {
-                    self.log1p.apply(py, data)
-                })
+                .score(&values, decay_factor)
+                .map_err(rshash_error)
         }
 
         /// Reset learned state and re-seed the internal generator.

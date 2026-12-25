@@ -65,9 +65,10 @@ def test_recorded_cases_match_python(case: dict[str, Any]) -> None:
 
     py_scores = score_sequences.replay(py_model, case)
     rs_scores = score_sequences.replay(rs_model, case)
-    np.testing.assert_array_equal(rs_scores, py_scores)
+    score_sequences.assert_scores_close(rs_scores, py_scores)
     assert rs_model.n_samples_seen == py_model.n_samples_seen
     assert rs_model.readiness == py_model.readiness
+    assert rs_model._export_state() == py_model._export_state()
 
 
 @pytest.mark.parametrize(
@@ -123,11 +124,14 @@ def test_diverse_streams_match_python(params: dict[str, Any], n_features: int) -
     rs_model = RSHash(**params, backend="rust")
 
     for event in events:
-        assert rs_model.score_one(event) == py_model.score_one(event)
+        score_sequences.assert_scores_close(
+            rs_model.score_one(event), py_model.score_one(event)
+        )
         py_model.learn_one(event)
         rs_model.learn_one(event)
         assert rs_model.n_samples_seen == py_model.n_samples_seen
         assert rs_model.readiness == py_model.readiness
+        assert rs_model._export_state() == py_model._export_state()
 
     py_model.reset()
     rs_model.reset()
@@ -156,23 +160,29 @@ def test_bucket_cache_and_extreme_timestamps_match_python() -> None:
         {"x": 2.0, "y": 3.0, "t": 10**400 + 2},
     ]
     for event in stream:
-        assert rs_model.score_one(event) == py_model.score_one(event)
+        score_sequences.assert_scores_close(
+            rs_model.score_one(event), py_model.score_one(event)
+        )
         py_model.learn_one(event)
         rs_model.learn_one(event)
         rs_direct.learn_one(event)
 
-    assert rs_model._export_state() == rs_direct._export_state()
+    assert (
+        rs_model._export_state()
+        == rs_direct._export_state()
+        == py_model._export_state()
+    )
     probe = {"x": 1.2, "y": 2.1, "t": 10**400 + 3}
     before = pickle.dumps(rs_model)
     score = rs_model.score_one(probe)
     assert pickle.dumps(rs_model) == before
-    assert score == py_model.score_one(probe)
+    score_sequences.assert_scores_close(score, py_model.score_one(probe))
 
 
 @pytest.mark.parametrize("stop", [0, 1, 8, 25, 50])
 @pytest.mark.parametrize("source_backend", ["python", "rust"])
 @pytest.mark.parametrize("time_key", [None, "t"])
-def test_cross_backend_pickles_continue_identically(
+def test_cross_backend_pickles_preserve_state(
     stop: int,
     source_backend: str,
     time_key: str | None,
@@ -216,10 +226,14 @@ def test_cross_backend_pickles_continue_identically(
         with pytest.raises(ValueError, match="Non-monotonic timestamp"):
             restored.score_one(stale)
 
+    assert restored._export_state() == orig._export_state()
     for event in events[stop:]:
-        assert restored.score_one(event) == orig.score_one(event)
+        score_sequences.assert_scores_close(
+            restored.score_one(event), orig.score_one(event)
+        )
         orig.learn_one(event)
         restored.learn_one(event)
+        assert restored._export_state() == orig._export_state()
         assert restored.n_samples_seen == orig.n_samples_seen
 
 
@@ -265,20 +279,8 @@ def test_import_state_rejects_corrupted_state(target_backend: str) -> None:
         model._import_state(bad_sub)
 
 
-def test_vector_logarithms_match_across_reduction_blocks():
+def test_numpy_buffer_size_preserves_scores_and_state():
     params = {"n_members": 137, "sketch_width": 17, "seed": 89, "warm_up": 12}
     native = RSHash(backend="rust", **params)
     reference = RSHash(backend="python", **params)
-    old_size = np.setbufsize(64)
-    try:
-        for i, row in enumerate(
-            np.random.default_rng(93).normal(size=(250, 7)).tolist()
-        ):
-            event = dict(zip("abcdefg", row, strict=True))
-            if i == 130:
-                np.setbufsize(old_size)
-            assert native.score_one(event).hex() == reference.score_one(event).hex()
-            reference.learn_one(event)
-            native.learn_one(event)
-    finally:
-        np.setbufsize(old_size)
+    score_sequences.assert_reduction_parity(native, reference)

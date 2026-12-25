@@ -6,7 +6,6 @@ import copy
 import pickle
 from unittest import mock
 
-import numpy as np
 import pytest
 
 from aberrant._utils import backend
@@ -14,39 +13,6 @@ from aberrant.model.forest import OnlineIsolationForest
 from tests import score_sequences
 
 aberrant_rs = pytest.importorskip("aberrant_rs")
-
-
-def _assert_states_equal(left: dict, right: dict) -> None:
-    assert left["dim"] == right["dim"]
-    assert left["data_size"] == right["data_size"]
-    np.testing.assert_allclose(
-        left["normalization_factor"], right["normalization_factor"], rtol=1e-14, atol=0
-    )
-    assert np.array_equal(
-        np.frombuffer(left["window"], dtype="<f8"),
-        np.frombuffer(right["window"], dtype="<f8"),
-    )
-    assert len(left["trees"]) == len(right["trees"])
-    for lt, rt in zip(left["trees"], right["trees"], strict=True):
-        assert tuple(lt["rng"]) == tuple(rt["rng"])
-        assert lt["data_size"] == rt["data_size"]
-        assert lt["depth_limit_population"] == rt["depth_limit_population"]
-        assert lt["next_node_index"] == rt["next_node_index"]
-        for key in (
-            "sample_membership",
-            "kind",
-            "node_size",
-            "depth",
-            "node_index",
-            "feature",
-            "has_bounds",
-        ):
-            assert lt[key] == rt[key], key
-        for key in ("split_values", "bounds_min", "bounds_max"):
-            assert np.array_equal(
-                np.frombuffer(lt[key], dtype="<f8"),
-                np.frombuffer(rt[key], dtype="<f8"),
-            ), key
 
 
 def _compare(params: dict, events: list[dict[str, float]]) -> tuple[list, list]:
@@ -62,7 +28,7 @@ def _compare(params: dict, events: list[dict[str, float]]) -> tuple[list, list]:
         rust.learn_one(event)
         assert rust.readiness == python.readiness
         assert rust.data_size == python.data_size
-    _assert_states_equal(python._export_state(), rust._export_state())
+        assert python._export_state() == rust._export_state()
     return py_scores, rs_scores
 
 
@@ -74,7 +40,7 @@ def _compare(params: dict, events: list[dict[str, float]]) -> tuple[list, list]:
 def test_recorded_cases_match_python(case):
     events = score_sequences.make_stream(**case["stream"])
     py_scores, rs_scores = _compare(case["params"], events)
-    np.testing.assert_array_equal(rs_scores, py_scores)
+    score_sequences.assert_scores_close(rs_scores, py_scores)
 
 
 STREAMS = [
@@ -140,7 +106,7 @@ STREAMS = [
 def test_random_streams_match_python(params, stream):
     events = score_sequences.make_stream(seed=301, n_events=200, **stream)
     py_scores, rs_scores = _compare(params, events)
-    np.testing.assert_array_equal(rs_scores, py_scores)
+    score_sequences.assert_scores_close(rs_scores, py_scores)
     assert any(score > 0.0 for score in rs_scores)
 
 
@@ -154,7 +120,7 @@ def test_auto_backend_uses_rust():
     [("adaptive", 2, 1.0), ("fixed", 3, 0.7)],
 )
 @pytest.mark.parametrize("stop", [0, 1, 15, 65])
-def test_cross_backend_pickles_continue_exactly(
+def test_cross_backend_pickles_preserve_state(
     tree_type, branching_factor, subsample, stop
 ):
     events = score_sequences.make_stream(seed=302, n_events=140, n_features=4)
@@ -191,13 +157,18 @@ def test_cross_backend_pickles_continue_exactly(
 
     for event in events[stop:]:
         expected = reference.score_one(event)
-        assert rust_to_py.score_one(event) == expected
-        assert py_to_rust.score_one(event) == expected
+        score_sequences.assert_scores_close(rust_to_py.score_one(event), expected)
+        score_sequences.assert_scores_close(py_to_rust.score_one(event), expected)
         assert rust_to_py.readiness == reference.readiness
         assert py_to_rust.readiness == reference.readiness
         reference.learn_one(event)
         rust_to_py.learn_one(event)
         py_to_rust.learn_one(event)
+    assert (
+        rust_to_py._export_state()
+        == py_to_rust._export_state()
+        == reference._export_state()
+    )
 
 
 def test_portable_state_round_trip_between_backends():
@@ -219,17 +190,17 @@ def test_portable_state_round_trip_between_backends():
 
     py_state = python._export_state()
     rs_state = rust._export_state()
-    _assert_states_equal(py_state, rs_state)
+    assert py_state == rs_state
 
     into_rust = OnlineIsolationForest(**params, backend="rust")
     into_rust._schema = copy.deepcopy(python._schema)
     into_rust._import_state(py_state)
-    _assert_states_equal(into_rust._export_state(), py_state)
+    assert into_rust._export_state() == py_state
 
     into_py = OnlineIsolationForest(**params, backend="python")
     into_py._schema = copy.deepcopy(rust._schema)
     into_py._import_state(rs_state)
-    _assert_states_equal(into_py._export_state(), rs_state)
+    assert into_py._export_state() == rs_state
 
 
 def test_rust_pickle_loaded_without_rust_raises():
