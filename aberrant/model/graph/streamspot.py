@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import struct
+import sys
 from collections import OrderedDict, deque
 from dataclasses import dataclass
+from types import ModuleType
+from typing import Any
 
 import numpy as np
 
+from aberrant._utils.backend import Backend
 from aberrant._utils.rng import Rng
 from aberrant._utils.validation import (
     MonotonicClock,
@@ -16,12 +21,33 @@ from aberrant._utils.validation import (
     coerce_event_number,
     coerce_integer_count,
 )
-from aberrant.base.model import BaseModel
 from aberrant.base.readiness import Readiness, ReadinessUnit
 from aberrant.exceptions import ValidationError
+from aberrant.model.graph._base import GraphModel
 
 _EDGE_TOKEN_STRUCT = struct.Struct("=cdcd")
 _TYPED_EDGE_TOKEN_STRUCT = struct.Struct("=cdcdcd")
+
+
+def _row_sums(squares: np.ndarray) -> np.ndarray:
+    """Keep NumPy's pairwise reduction order even for very wide sketches."""
+    width = squares.shape[1]
+    buffer_size = np.getbufsize()
+    if width <= buffer_size:
+        return np.sum(squares, axis=1)
+    if buffer_size < 128:
+        # NumPy's pairwise base case needs up to 128 values. Restore the
+        # caller's smaller ufunc buffer automatically on leaving errstate.
+        with np.errstate():
+            np.setbufsize(128)
+            return _row_sums(squares)
+    # NumPy 2.2 reduces each iterator buffer separately. Split as in
+    # NumPy's pairwise sum so that rounding cannot break a centroid tie
+    # differently from newer NumPy releases or the Rust implementation.
+    half = (width // 2) // 8 * 8
+    totals = _row_sums(squares[:, :half])
+    totals += _row_sums(squares[:, half:])
+    return totals
 
 
 @dataclass(slots=True)
@@ -43,7 +69,7 @@ class _PreparedGraphEvent:
     edge_type: float | None
 
 
-class StreamSpot(BaseModel):
+class StreamSpot(GraphModel):
     """
     Signed-sketch detector for graph-level structural anomalies.
 
@@ -74,6 +100,10 @@ class StreamSpot(BaseModel):
         warm_up: Number of active graph sketches required before
             scoring. It cannot exceed ``max_graphs``.
         seed: Seed for model-local shingle hashing.
+        backend: ``"auto"`` uses Rust when the matching ``aberrant-rs`` is
+            installed and Python otherwise. ``"python"`` always uses Python.
+            ``"rust"`` requires ``aberrant[rust]`` and raises ``ImportError``
+            if it is unavailable.
 
     References:
         Manzoor, E., Milajerdi, S. M., & Akoglu, L. (2016). Fast Memory-efficient
@@ -142,6 +172,7 @@ class StreamSpot(BaseModel):
         max_graphs: int = 4096,
         warm_up: int = 32,
         seed: int | None = None,
+        backend: Backend = "auto",
     ) -> None:
         sketch_dim = coerce_integer_count(sketch_dim, label="sketch_dim", minimum=1)
         n_clusters = coerce_integer_count(n_clusters, label="n_clusters", minimum=1)
@@ -180,18 +211,29 @@ class StreamSpot(BaseModel):
         self.max_graphs = max_graphs
         self.warm_up = warm_up
         self.seed = seed
+        self.backend = backend
 
-        self._reset_state()
+        self._reset_state(seed)
 
-    def _reset_state(self) -> None:
-        self._rng = Rng(self.seed)
+    def _init_sketches(self, rng: Rng, rust: ModuleType | None) -> None:
+        self._clock = MonotonicClock(integer_like=True)
+        if rust is not None:
+            self._rust = rust.StreamSpot(
+                sketch_dim=self.sketch_dim,
+                shingle_size=self.shingle_size,
+                n_clusters=self.n_clusters,
+                max_graphs=min(self.max_graphs, sys.maxsize),
+                token_size=self._token_size,
+                seed=rng.key[0],
+            )
+            return
         max_uint64 = int(np.iinfo(np.uint64).max)
         index_salt = int(
-            self._rng.integers(low=0, high=max_uint64, dtype=np.uint64)
+            rng.integers(low=0, high=max_uint64, dtype=np.uint64)
         ).to_bytes(16, byteorder="little", signed=False)
-        sign_salt = int(
-            self._rng.integers(low=0, high=max_uint64, dtype=np.uint64)
-        ).to_bytes(16, byteorder="little", signed=False)
+        sign_salt = int(rng.integers(low=0, high=max_uint64, dtype=np.uint64)).to_bytes(
+            16, byteorder="little", signed=False
+        )
         self._index_key = index_salt
         self._sign_key = sign_salt
 
@@ -205,13 +247,63 @@ class StreamSpot(BaseModel):
         self._cluster_counts = np.zeros(self.n_clusters, dtype=np.float64)
         self._initialized_clusters = 0
 
-        self._clock = MonotonicClock(integer_like=True)
-        self._samples_seen = 0
-
     @property
-    def n_samples_seen(self) -> int:
-        """Number of samples processed via ``learn_one``."""
-        return self._samples_seen
+    def _token_size(self) -> int:
+        if self.edge_type_key is None:
+            return _EDGE_TOKEN_STRUCT.size
+        return _TYPED_EDGE_TOKEN_STRUCT.size
+
+    def _export_python(self) -> dict[str, Any]:
+        graphs = []
+        for graph_id, seen in self._graph_last_seen.items():
+            state = self._graph_states[graph_id]
+            sketch = state.sketch.astype("<f8", copy=False).tobytes()
+            graphs.append((graph_id, seen, sketch, list(state.tail)))
+        n = self._initialized_clusters
+        return {
+            "centers": self._cluster_centers[:n].astype("<f8", copy=False).tobytes(),
+            "counts": self._cluster_counts[:n].astype("<f8", copy=False).tobytes(),
+            "graphs": graphs,
+        }
+
+    def _import_python(self, state: dict[str, Any]) -> None:
+        counts = np.frombuffer(state["counts"], dtype="<f8")
+        centers = np.frombuffer(state["centers"], dtype="<f8").reshape(
+            len(counts), self.sketch_dim
+        )
+        graphs = state["graphs"]
+        if (
+            len(graphs) > self.max_graphs
+            or bool(graphs) != bool(len(counts))
+            or len(counts) > self.n_clusters
+            or not np.isfinite(centers).all()
+            or not np.isfinite(counts).all()
+            or np.any(counts < 1)
+        ):
+            raise ValueError("Invalid StreamSpot state: inconsistent clusters")
+        states: dict[float, _GraphState] = {}
+        order: OrderedDict[float, int] = OrderedDict()
+        previous = -1
+        for graph_id, seen, data, tokens in graphs:
+            sketch = np.frombuffer(data, dtype="<f8")
+            if (
+                not math.isfinite(graph_id)
+                or graph_id in states
+                or seen <= previous
+                or len(sketch) != self.sketch_dim
+                or not np.isfinite(sketch).all()
+                or len(tokens) >= self.shingle_size
+                or any(len(token) != self._token_size for token in tokens)
+            ):
+                raise ValueError("Invalid StreamSpot state: inconsistent graph or tail")
+            tail = deque(tokens, maxlen=self.shingle_size - 1 or None)
+            states[graph_id] = _GraphState(sketch.astype(np.float64), tail)
+            order[graph_id] = previous = seen
+        self._graph_states = states
+        self._graph_last_seen = order
+        self._initialized_clusters = len(counts)
+        self._cluster_centers[: len(counts)] = centers
+        self._cluster_counts[: len(counts)] = counts
 
     def _prepare_sample(
         self,
@@ -374,7 +466,7 @@ class StreamSpot(BaseModel):
 
         active_centers = self._cluster_centers[: self._initialized_clusters]
         diff = active_centers - sketch
-        distances_sq = np.sum(diff * diff, axis=1)
+        distances_sq = _row_sums(diff * diff)
         nearest_index = int(np.argmin(distances_sq))
         nearest_dist_sq = float(distances_sq[nearest_index])
         if not np.isfinite(nearest_dist_sq):
@@ -402,17 +494,18 @@ class StreamSpot(BaseModel):
         )
         self._cluster_counts[nearest_index] = count
 
-    def _is_warm(self) -> bool:
-        return (
-            len(self._graph_states) >= self.warm_up and self._initialized_clusters > 0
-        )
+    def _active_graphs(self) -> int:
+        if self._rust is not None:
+            return int(self._rust.active_graphs)
+        return len(self._graph_states)
 
     @property
     def readiness(self) -> Readiness:
         """Ready once ``warm_up`` graphs are active and clustered."""
+        active = self._active_graphs()
         return Readiness(
-            self._is_warm(),
-            len(self._graph_states),
+            active >= self.warm_up,
+            active,
             self.warm_up,
             ReadinessUnit.ACTIVE_GRAPHS,
         )
@@ -420,30 +513,38 @@ class StreamSpot(BaseModel):
     def learn_one(self, x: dict[str, float]) -> None:
         """Update detector state with one edge event."""
         event = self._prepare_sample(x)
+        token = self._edge_token(event.source, event.destination, event.edge_type)
+        if self._rust is not None:
+            self._rust.learn_edge(event.graph_id, token)
+        else:
+            self._learn_token(event.graph_id, token)
+        self._samples_seen += 1
+        self._clock.commit(event.timestamp)
 
-        state = self._get_graph_state(event.graph_id, create=True)
+    def _learn_token(self, graph_id: float, token: bytes) -> None:
+        state = self._get_graph_state(graph_id, create=True)
         if state is None:
             raise RuntimeError("Graph state creation failed")
 
-        token = self._edge_token(event.source, event.destination, event.edge_type)
         shingle = self._candidate_shingle(state.tail, token)
         self._apply_shingle_update(state.sketch, shingle)
         if self.shingle_size > 1:
             state.tail.append(token)
 
         self._update_clusters(state.sketch)
-        self._touch_graph(event.graph_id)
+        self._touch_graph(graph_id)
         self._evict_graphs_if_needed()
-
-        self._samples_seen += 1
-        self._clock.commit(event.timestamp)
 
     def score_one(self, x: dict[str, float]) -> float:
         """Compute anomaly score for one edge event without mutating state."""
         event = self._prepare_sample(x)
 
-        if not self._is_warm():
+        if self._active_graphs() < self.warm_up:
             return 0.0
+
+        token = self._edge_token(event.source, event.destination, event.edge_type)
+        if self._rust is not None:
+            return float(self._rust.score_edge(event.graph_id, token))
 
         state = self._get_graph_state(event.graph_id, create=False)
         if state is None:
@@ -453,7 +554,6 @@ class StreamSpot(BaseModel):
             candidate_sketch = state.sketch.copy()
             tail = state.tail
 
-        token = self._edge_token(event.source, event.destination, event.edge_type)
         shingle = self._candidate_shingle(tail, token)
         novelty = 0.0
         if shingle is not None:

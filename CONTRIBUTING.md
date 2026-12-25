@@ -53,12 +53,19 @@ uv run python -m pytest tests/integration -m benchmark -q
 
 ## Performance work
 
-`benchmarks/detectors.py` measures every catalog detector: events per
-second, per-event latency, pickled state size, traced memory, the event at
-which it becomes ready, ROC-AUC, PR-AUC and a fingerprint of its exact
-scores. A kept change must be a Pareto improvement: better on at least one
-of these axes and worse on none, across every case it can affect. To judge
-one, edit the working tree and compare it with the last commit:
+`benchmarks/detectors.py` measures catalog detectors on tabular and time
+series data by default. Add `--suites graph` for the four graph detectors
+on discrete edge streams, or `--suites tabular,series,graph` for all three
+suites. To measure a Rust port, include `--extra rust` in `uv run`.
+
+The benchmark reports events per second, per-event latency, pickled state
+size, traced memory, the event at which the detector becomes ready, ROC-AUC,
+PR-AUC and a fingerprint of its exact scores. Python's `tracemalloc` misses
+Rust heap allocations, so its figures alone cannot establish memory savings
+for a native backend. A kept change must be a Pareto improvement. It must
+improve at least one of these axes without worsening any of them across all
+affected cases. To judge a change, edit the working tree and compare it with
+the last commit.
 
 ```bash
 uv run python benchmarks/detectors.py --cases loda --against HEAD \
@@ -126,19 +133,22 @@ random stream and `tests/test_*_rust.py` check for all seven forest models
 (`ASDIsolationForest`, `HalfSpaceTrees`, `MondrianIsolationForest`,
 `OnlineIsolationForest`, `RHF`, `RandomCutForest`, and `XStream`), the
 distance models (`CellNeighborhoodDetector`, `LocalOutlierFactor`, and
-`SDOStream`), and all three sketch models (`LODA`, `MStream`, and `RSHash`).
-Python code
-that a port mirrors therefore adds in a fixed order: left-to-right loops or
-`np.add.accumulate`, not `np.sum`, `np.mean` or `sum()`, whose pairwise or
-compensated sums are hard to reproduce. None of this is needed for Python-only
-changes; the tests that use `aberrant_rs` skip without it. With a Rust
-toolchain (`rustup`):
+`SDOStream`), all three sketch models (`LODA`, `MStream`, and `RSHash`), and
+the graph models (`AnoEdgeL`, `ISCONNA`, `MIDAS`, and `StreamSpot`).
+Use a fixed addition order in new code, such as left-to-right loops or
+`np.add.accumulate`. When porting existing reductions, match the reference
+order. For example, `StreamSpot` uses NumPy's pairwise reduction and
+`AnoEdgeL` uses Python's compensated sum. Tests that use `aberrant_rs` skip
+when the extension is missing. To work on the port, install a Rust toolchain
+with `rustup` and run the following commands.
 
 ```bash
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 uv sync --extra rust   # builds aberrant_rs; rebuilds when Rust files change
+uv run --extra rust python -m mypy.stubtest aberrant_rs \
+    --allowlist crates/aberrant-py/stubtest-allowlist.txt
 uv run --extra rust python -m pytest tests/test_*_rust.py -q
 ```
 

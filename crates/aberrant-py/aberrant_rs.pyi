@@ -1,13 +1,36 @@
 """Type stubs of the Rust extension module ``aberrant_rs``."""
 
-from typing import Any
+from typing import Any, Self, final
+
+__all__ = [
+    "ASDIsolationForest",
+    "AnoEdgeL",
+    "CellNeighborhoodDetector",
+    "HalfSpaceTrees",
+    "ISCONNA",
+    "LODA",
+    "LocalOutlierFactor",
+    "MIDAS",
+    "MStream",
+    "MondrianIsolationForest",
+    "OnlineIsolationForest",
+    "RHF",
+    "RSHash",
+    "RandomCutForest",
+    "Rng",
+    "SDOStream",
+    "StreamSpot",
+    "XStream",
+    "__version__",
+]
 
 __version__: str
 
+@final
 class Rng:
     """A seeded PCG64-DXSM stream, the Rust port of ``aberrant``'s ``Rng``."""
 
-    def __init__(self, seed: int | None = None, *, path: list[int] = ...) -> None: ...
+    def __new__(cls, seed: int | None = None, *, path: list[int] = ...) -> Self: ...
     def child(self, *path: int) -> Rng: ...
     @property
     def key(self) -> list[int]: ...
@@ -31,18 +54,19 @@ class Rng:
     def __copy__(self) -> Rng: ...
     def __deepcopy__(self, memo: Any) -> Rng: ...
 
+@final
 class RandomCutForest:
     """The Rust port of ``aberrant``'s ``RandomCutForest``."""
 
-    def __init__(
-        self,
+    def __new__(
+        cls,
         *,
         n_trees: int = 40,
         sample_size: int = 256,
         shingle_size: int = 1,
         warm_up: int | None = None,
         seed: int | None = None,
-    ) -> None: ...
+    ) -> Self: ...
     def learn_one(self, x: dict[str, float]) -> None: ...
     def score_one(self, x: dict[str, float]) -> float: ...
     def learn_values(self, values: list[float]) -> None: ...
@@ -57,18 +81,19 @@ class RandomCutForest:
     @property
     def feature_names(self) -> list[str] | None: ...
 
+@final
 class MondrianIsolationForest:
     """The Rust port of ``aberrant``'s ``MondrianIsolationForest``."""
 
-    def __init__(
-        self,
+    def __new__(
+        cls,
         *,
         n_trees: int = 100,
         subspace_size: int = 256,
         lifetime: float = 1.0,
         seed: int | None = None,
         window_size: int | None = None,
-    ) -> None: ...
+    ) -> Self: ...
     def learn_values(self, values: list[float]) -> None: ...
     def score_values(self, values: list[float]) -> float: ...
     def export_state(self) -> dict[str, Any]: ...
@@ -80,11 +105,12 @@ class MondrianIsolationForest:
     @property
     def n_samples(self) -> int: ...
 
+@final
 class OnlineIsolationForest:
     """The Rust port of ``aberrant``'s ``OnlineIsolationForest``."""
 
-    def __init__(
-        self,
+    def __new__(
+        cls,
         *,
         n_trees: int = 100,
         max_leaf_samples: int = 32,
@@ -93,7 +119,7 @@ class OnlineIsolationForest:
         window_size: int = 2048,
         branching_factor: int = 2,
         seed: int | None = None,
-    ) -> None: ...
+    ) -> Self: ...
     def learn_values(self, values: list[float]) -> None: ...
     def score_values(self, values: list[float]) -> float: ...
     def export_state(self) -> dict[str, Any]: ...
@@ -107,11 +133,12 @@ class OnlineIsolationForest:
     @property
     def normalization_factor(self) -> float: ...
 
+@final
 class XStream:
     """The Rust port of ``aberrant``'s ``XStream``."""
 
-    def __init__(
-        self,
+    def __new__(
+        cls,
         *,
         k: int = 100,
         n_chains: int = 100,
@@ -121,10 +148,10 @@ class XStream:
         window_size: int = 256,
         warm_up: int = 256,
         density: float = ...,
-        max_feature_cache_size: int | None = 10_000,
+        max_feature_cache_size: int | None = ...,
         seed: int | None = None,
         rng_seed: int | None = None,
-    ) -> None: ...
+    ) -> Self: ...
     def learn_items(self, items: list[tuple[str, float]]) -> None: ...
     def score_items(self, items: list[tuple[str, float]]) -> float: ...
     def export_state(self) -> dict[str, Any]: ...
@@ -134,18 +161,19 @@ class XStream:
     @property
     def readiness(self) -> tuple[bool, int, int]: ...
 
+@final
 class ASDIsolationForest:
     """The Rust port of ``aberrant``'s ``ASDIsolationForest``."""
 
-    def __init__(
-        self,
+    def __new__(
+        cls,
         *,
         n_trees: int = 100,
         max_samples: int = 256,
         window_size: int | None = None,
         retrain_interval: int | None = None,
         seed: int | None = None,
-    ) -> None: ...
+    ) -> Self: ...
     def learn_values(self, values: list[float]) -> None: ...
     def score_values(self, values: list[float]) -> float: ...
     def export_state(self) -> dict[str, Any]: ...
@@ -157,17 +185,18 @@ class ASDIsolationForest:
     @property
     def c_n(self) -> float: ...
 
+@final
 class HalfSpaceTrees:
     """The Rust port of ``aberrant``'s ``HalfSpaceTrees``."""
 
-    def __init__(
-        self,
+    def __new__(
+        cls,
         *,
         n_trees: int = 10,
         height: int = 8,
         window_size: int = 250,
         seed: int | None = None,
-    ) -> None: ...
+    ) -> Self: ...
     def learn_values(self, values: list[float]) -> None: ...
     def score_values(self, values: list[float]) -> float: ...
     def attribute_values(self, values: list[float]) -> list[float]: ...
@@ -178,17 +207,18 @@ class HalfSpaceTrees:
     @property
     def readiness(self) -> tuple[bool, int, int]: ...
 
+@final
 class RHF:
     """The Rust port of ``aberrant``'s ``RHF`` (STREamRHF)."""
 
-    def __init__(
-        self,
+    def __new__(
+        cls,
         *,
         n_trees: int = 25,
         max_depth: int = 5,
         window_size: int = 256,
         seed: int | None = None,
-    ) -> None: ...
+    ) -> Self: ...
     def learn_values(self, values: list[float]) -> None: ...
     def score_values(self, values: list[float]) -> float: ...
     def export_state(self) -> dict[str, Any]: ...
@@ -198,16 +228,17 @@ class RHF:
     @property
     def readiness(self) -> tuple[bool, int, int]: ...
 
+@final
 class LocalOutlierFactor:
     """The Rust port of ``aberrant``'s ``LocalOutlierFactor``."""
 
-    def __init__(
-        self,
+    def __new__(
+        cls,
         *,
         k: int = 10,
         window_size: int = 1000,
         distance: str = "euclidean",
-    ) -> None: ...
+    ) -> Self: ...
     def learn_values(self, values: list[float]) -> None: ...
     def score_values(self, values: list[float]) -> float: ...
     def export_state(self) -> dict[str, Any]: ...
@@ -219,11 +250,12 @@ class LocalOutlierFactor:
     @property
     def readiness(self) -> tuple[bool, int, int]: ...
 
+@final
 class CellNeighborhoodDetector:
     """The Rust port of ``aberrant``'s ``CellNeighborhoodDetector`` (NETS)."""
 
-    def __init__(
-        self,
+    def __new__(
+        cls,
         *,
         k: int = 50,
         radius: float = 1.5,
@@ -231,7 +263,7 @@ class CellNeighborhoodDetector:
         slide_size: int = 500,
         warm_up: int = 1,
         distance_tolerance: float = 1e-9,
-    ) -> None: ...
+    ) -> Self: ...
     def learn_values(self, values: list[float]) -> None: ...
     def score_values(self, values: list[float]) -> float: ...
     def reset(self) -> None: ...
@@ -244,11 +276,12 @@ class CellNeighborhoodDetector:
     @property
     def readiness(self) -> tuple[bool, int, int]: ...
 
+@final
 class SDOStream:
     """The Rust port of ``aberrant``'s ``SDOStream``."""
 
-    def __init__(
-        self,
+    def __new__(
+        cls,
         *,
         max_observers: int = 256,
         time_scale: float = 512.0,
@@ -258,7 +291,7 @@ class SDOStream:
         minkowski_p: float = 2.0,
         warm_up: int | None = None,
         seed: int | None = None,
-    ) -> None: ...
+    ) -> Self: ...
     def learn_values(self, values: list[float], current_time: float) -> None: ...
     def score_values(self, values: list[float], current_time: float) -> float: ...
     def reset(self, seed: int | None = None) -> None: ...
@@ -271,11 +304,12 @@ class SDOStream:
     @property
     def readiness(self) -> tuple[bool, int, int]: ...
 
+@final
 class LODA:
     """The Rust port of ``aberrant``'s ``LODA``."""
 
-    def __init__(
-        self,
+    def __new__(
+        cls,
         *,
         n_projections: int = 100,
         n_bins: int = 32,
@@ -284,7 +318,7 @@ class LODA:
         decay: float = 1.0,
         pseudocount: float = 1.0,
         seed: int | None = None,
-    ) -> None: ...
+    ) -> Self: ...
     def learn_values(self, values: list[float]) -> None: ...
     def score_values(self, values: list[float]) -> float: ...
     def attribute_values(self, values: list[float]) -> list[float]: ...
@@ -298,17 +332,18 @@ class LODA:
     @property
     def readiness(self) -> tuple[bool, int, int]: ...
 
+@final
 class MStream:
     """The Rust port of ``aberrant``'s ``MStream``."""
 
-    def __init__(
-        self,
+    def __new__(
+        cls,
         *,
         n_hashes: int = 2,
         sketch_width: int = 1024,
         alpha: float = 0.6,
         seed: int | None = None,
-    ) -> None: ...
+    ) -> Self: ...
     def learn_values(
         self,
         values: list[float],
@@ -332,11 +367,12 @@ class MStream:
     @property
     def n_samples_seen(self) -> int: ...
 
+@final
 class RSHash:
     """The Rust port of ``aberrant``'s ``RSHash``."""
 
-    def __init__(
-        self,
+    def __new__(
+        cls,
         *,
         n_members: int = 24,
         n_hashes: int = 4,
@@ -346,7 +382,7 @@ class RSHash:
         decay: float = 0.01,
         warm_up: int = 64,
         seed: int | None = None,
-    ) -> None: ...
+    ) -> Self: ...
     def learn_values(self, values: list[float], decay_factor: float) -> None: ...
     def score_values(self, values: list[float], decay_factor: float) -> float: ...
     def reset(self, seed: int | None = None) -> None: ...
@@ -360,3 +396,105 @@ class RSHash:
     def ready(self) -> bool: ...
     @property
     def readiness(self) -> tuple[bool, int, int]: ...
+
+@final
+class MIDAS:
+    """Fixed-size edge and optional endpoint sketches for MIDAS and MIDAS-R."""
+
+    def __new__(
+        cls,
+        *,
+        n_hashes: int,
+        sketch_width: int,
+        time_decay_factor: float,
+        use_relational: bool,
+        seed: int,
+    ) -> Self: ...
+    def learn_edge(
+        self, edge: bytes, src: bytes, dst: bytes, rollover: bool
+    ) -> None: ...
+    def score_edge(
+        self,
+        edge: bytes,
+        src: bytes,
+        dst: bytes,
+        rollover: bool,
+        index: float,
+        elapsed: float,
+    ) -> float: ...
+    def score_long_gap(
+        self,
+        edge: bytes,
+        src: bytes,
+        dst: bytes,
+        rollover: bool,
+        inverse: float,
+        log_index: float,
+    ) -> float: ...
+    def export_state(self) -> dict[str, Any]: ...
+    def import_state(self, state: dict[str, Any]) -> None: ...
+
+@final
+class ISCONNA:
+    """Frequency, width and gap components of the ISCONNA statistic."""
+
+    def __new__(
+        cls,
+        *,
+        n_hashes: int,
+        sketch_width: int,
+        time_decay_factor: float,
+        include_endpoints: bool,
+        seed: int,
+    ) -> Self: ...
+    def learn_edge(self, src: int, dst: int, rollover: bool) -> None: ...
+    def components(
+        self,
+        src: int,
+        dst: int,
+        rollover: bool,
+        elapsed: float,
+        log_elapsed: float | None,
+    ) -> tuple[float, float, float]: ...
+    def export_state(self) -> dict[str, Any]: ...
+    def import_state(self, state: dict[str, Any]) -> None: ...
+
+@final
+class AnoEdgeL:
+    """AnoEdge-L sketches and local dense submatrices."""
+
+    def __new__(
+        cls,
+        *,
+        sketch_rows: int,
+        sketch_cols: int,
+        n_hashes: int,
+        n_dense_submatrices: int,
+        time_decay_factor: float,
+        seed: int,
+    ) -> Self: ...
+    def score_edge(self, src: int, dst: int, rollover: bool) -> float: ...
+    def learn_edge(self, src: int, dst: int, rollover: bool) -> None: ...
+    def export_state(self) -> dict[str, Any]: ...
+    def import_state(self, state: dict[str, Any]) -> None: ...
+
+@final
+class StreamSpot:
+    """Signed shingle sketches and online Euclidean centroids."""
+
+    def __new__(
+        cls,
+        *,
+        sketch_dim: int,
+        shingle_size: int,
+        n_clusters: int,
+        max_graphs: int,
+        token_size: int,
+        seed: int,
+    ) -> Self: ...
+    @property
+    def active_graphs(self) -> int: ...
+    def score_edge(self, graph_id: float, token: bytes) -> float: ...
+    def learn_edge(self, graph_id: float, token: bytes) -> None: ...
+    def export_state(self) -> dict[str, Any]: ...
+    def import_state(self, state: dict[str, Any]) -> None: ...

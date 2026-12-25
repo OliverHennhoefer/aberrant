@@ -1,0 +1,3 @@
+# Maturin re-exports this internal binary module through aberrant_rs.
+# Its public classes, methods and __all__ are checked on that package.
+aberrant_rs\.aberrant_rs
