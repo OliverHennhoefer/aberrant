@@ -3,6 +3,13 @@
 from typing import Any, Self, final
 
 __all__ = [
+    "kitnet_preview",
+    "kitnet_groups",
+    "kitnet_residual",
+    "kitnet_propose",
+    "tensor_input_f32",
+    "tensor_finite_f32",
+    "tensor_finite_f64",
     "ProfileRows",
     "profile_center",
     "profile_transform",
@@ -644,3 +651,19 @@ def mass_prepare(
 def mass_minimum(
     products: Any, std: Any, query_std: float, length: int
 ) -> float | None: ...
+def kitnet_preview(
+    x: Any, state: tuple[Any, Any, Any], out: tuple[Any, Any, Any]
+) -> None: ...
+def kitnet_groups(
+    state: tuple[Any, Any, Any], count: float, limit: int, block: int
+) -> list[list[int]]: ...
+def kitnet_residual(error: Any, gradient: Any | None) -> float: ...
+def kitnet_propose(
+    state: tuple[Any, Any, Any, Any],
+    step: tuple[Any, Any, Any, Any],
+    rate: float,
+    out: tuple[Any, Any, Any, Any],
+) -> None: ...
+def tensor_input_f32(sample: Any, out: Any) -> None: ...
+def tensor_finite_f32(values: Any) -> bool: ...
+def tensor_finite_f64(values: Any) -> bool: ...

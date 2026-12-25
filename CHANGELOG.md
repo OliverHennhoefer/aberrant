@@ -9,6 +9,10 @@ Semantic Versioning.
 
 ### Added
 
+- Optional Rust feature mapping, model-local RNG, residual scaling and
+  weight updates for `OnlineAutoencoderEnsemble`. `Autoencoder` can use Rust
+  for dense float32 and float64 CPU input and finite checks while retaining
+  the supplied PyTorch components. Added the `deep` detector benchmark suite.
 - Optional Rust histories and distance bounds for `RollingMatrixProfile`
   and `MultivariateRollingMatrixProfile`, plus native sliding moments and
   distance reductions for `DAMP`. Checkpoints retain their Python layout.
