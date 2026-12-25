@@ -170,18 +170,18 @@ jobs:
         run: |
           uv run --locked --extra rust python -m pytest \
             tests/test_rng_rust.py \
+            tests/test_deep_rust.py \
+            tests/models/test_deep_*.py \
+            tests/test_stream_longevity_timeseries_deep_stat.py \
             tests/test_stream_longevity_forests_distance.py::test_bounded_models_retained_python_allocations_plateau \
             tests/test_timeseries_rust.py \
             tests/models/test_timeseries_*.py \
             tests/integration/test_timeseries_*matrix_profile.py \
             tests/integration/test_timeseries_damp.py \
-            tests/test_stream_longevity_timeseries_deep_stat.py::test_matrix_profiles_evict_samples_statistics_and_absolute_matches \
-            tests/test_stream_longevity_timeseries_deep_stat.py::test_damp_bounded_history_and_huge_lifetime_counters \
             tests/test_tails_rust.py \
             tests/models/test_svm_adaptive.py \
             tests/models/test_stat_ecdf.py \
             tests/test_baselines_rust.py \
-            tests/test_stream_longevity_timeseries_deep_stat.py::test_univariate_state_stays_bounded_through_hundreds_of_turnovers \
             tests/test_statistics_rust.py \
             tests/models/test_ensemble.py \
             tests/models/test_stat_moving.py \
