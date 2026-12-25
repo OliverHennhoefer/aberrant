@@ -3,6 +3,15 @@
 from typing import Any, Self, final
 
 __all__ = [
+    "residual_score",
+    "score_error",
+    "quantile_score",
+    "score_interval",
+    "quantile_interval",
+    "update_errors",
+    "lead_scales",
+    "seasonal_forecast",
+    "holt_update",
     "kitnet_preview",
     "kitnet_groups",
     "kitnet_residual",
@@ -667,3 +676,36 @@ def kitnet_propose(
 def tensor_input_f32(sample: Any, out: Any) -> None: ...
 def tensor_finite_f32(values: Any) -> bool: ...
 def tensor_finite_f64(values: Any) -> bool: ...
+def score_error(value: float, expected: float, spread: float | None) -> float: ...
+def residual_score(
+    value: float, expected: float, spread: float | None
+) -> tuple[float, float]: ...
+def quantile_score(
+    value: float, levels: tuple[float, ...], row: tuple[float, ...], alpha: float
+) -> float | None: ...
+def score_interval(
+    mean: float, spread: float | None, threshold: float
+) -> tuple[float, float]: ...
+def quantile_interval(
+    threshold: float, levels: tuple[float, ...], row: tuple[float, ...], alpha: float
+) -> tuple[float, float] | None: ...
+def update_errors(
+    mae: list[float],
+    y: float,
+    predictions: list[float | None],
+    alpha: float,
+    weights: list[float] | None,
+) -> list[float]: ...
+def lead_scales(mae: list[float], floor: float, stale: int) -> tuple[float, ...]: ...
+def seasonal_forecast(
+    values: list[float],
+    start: int,
+    horizon: int,
+    replacement: tuple[int, float] | None,
+    components: tuple[float, float] | None,
+) -> tuple[float, ...]: ...
+def holt_update(
+    state: tuple[float, float, float],
+    value: float | None,
+    rates: tuple[float, float, float],
+) -> tuple[float, float, float]: ...

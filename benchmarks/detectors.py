@@ -140,7 +140,12 @@ from typing import Any
 import numpy as np
 
 import aberrant
-from aberrant.catalog import MODEL_CATALOG, create_model, get_model_spec
+from aberrant.catalog import (
+    MODEL_CATALOG,
+    create_model,
+    get_forecaster_spec,
+    get_model_spec,
+)
 from aberrant.catalog import model_capabilities as capabilities_of
 from aberrant.datasets import Dataset, load, synthetic
 
@@ -302,7 +307,26 @@ def _model(model_id: str, params: dict[str, Any], backend: str) -> Any:
                 raise ValueError(f"{model_id} has no Rust backend in this checkout")
         else:
             params = {**params, "backend": backend}
+        if model_id == "residual_detector":
+            nested = params["model"]
+            cls = get_forecaster_spec(nested["id"]).load()
+            if "backend" in inspect.signature(cls).parameters:
+                params = {
+                    **params,
+                    "model": {
+                        **nested,
+                        "params": {**nested["params"], "backend": backend},
+                    },
+                }
+            elif backend == "rust":
+                raise ValueError(f"{nested['id']} has no Rust backend in this checkout")
     model = create_model(model_id, params)
+    if (
+        model_id == "residual_detector"
+        and backend != "auto"
+        and getattr(model.model, "active_backend", "python") != backend
+    ):
+        raise ValueError("the nested forecaster did not select the requested backend")
     if backend != "auto" and getattr(model, "active_backend", "python") != backend:
         raise ValueError(f"{model_id} did not select the requested {backend} backend")
     return model
@@ -359,6 +383,21 @@ def _variants(model_id: str) -> list[tuple[str, dict[str, object]]]:
     variants = [
         (model_id, SERIES_PARAMS.get(model_id, BASELINE_PARAMS.get(model_id, {})))
     ]
+    if model_id == "residual_detector":
+        for forecast_id in ("seasonal_naive", "holt_winters"):
+            variants.append(
+                (
+                    f"{model_id}@{forecast_id}",
+                    {
+                        "target": "f0",
+                        "lead": 6,
+                        "model": {
+                            "id": forecast_id,
+                            "params": {"season_length": 24, "horizon": 12},
+                        },
+                    },
+                )
+            )
     if model_id == "score_ensemble":
         variants.append(
             (

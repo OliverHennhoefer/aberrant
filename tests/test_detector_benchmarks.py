@@ -100,3 +100,16 @@ def test_deep_benchmark_adapts_to_stream_width_and_replays_seed(name):
     assert detectors.fingerprint(scores) == detectors.fingerprint(
         detectors.run_once(case, stream)[1]
     )
+
+
+def test_residual_benchmarks_pin_nested_forecaster():
+    for backend in ("python", "rust"):
+        if backend == "rust":
+            pytest.importorskip("aberrant_rs")
+        cases = detectors.catalog_cases({"series"}, backend)
+        for case in cases:
+            if case.name.startswith("residual_detector"):
+                detector = case.factory()
+                assert (
+                    detector.active_backend == detector.model.active_backend == backend
+                )

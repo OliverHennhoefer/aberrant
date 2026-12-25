@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+from aberrant._utils.backend import Backend
 from aberrant._utils.validation import coerce_event_number, coerce_integer_count
+from aberrant.base._backend import BackendSupport
 from aberrant.base.forecast import Forecast
 from aberrant.base.readiness import Readiness
 from aberrant.forecast._arithmetic import CycleWarmUp, LeadErrors, fsum
 from aberrant.forecast.base import BaseForecaster, check_spread_parameters
 
 
-class SeasonalNaive(BaseForecaster):
+class SeasonalNaive(BackendSupport, BaseForecaster):
     """Forecast each lead with the value one cycle earlier.
 
     Lead ``h`` repeats the value at the same position of the last observed
@@ -22,6 +24,7 @@ class SeasonalNaive(BaseForecaster):
         residual_alpha: Weight of each new absolute error in the faded mean
             absolute error kept for every lead, in (0, 1].
         min_scale: Positive floor for the reported spread, in target units.
+        backend: Select Python, require Rust, or use Rust when installed (auto).
 
     Notes:
         Two cycles warm the forecaster up. The spread of every lead starts at
@@ -51,8 +54,10 @@ class SeasonalNaive(BaseForecaster):
         horizon: int = 1,
         residual_alpha: float = 0.05,
         min_scale: float = 1e-6,
+        backend: Backend = "auto",
     ) -> None:
         super().__init__(horizon=horizon)
+        self._init_backend(backend)
         self.season_length = coerce_integer_count(season_length, label="season_length")
         self.residual_alpha, self.min_scale = check_spread_parameters(
             residual_alpha, min_scale
@@ -73,12 +78,19 @@ class SeasonalNaive(BaseForecaster):
         # The last cycle as a ring whose oldest value sits at ``_oldest``.
         self._values: list[float] = []
         self._oldest = 0
-        self._errors = LeadErrors(self.horizon, self.residual_alpha, self.min_scale)
+        self._errors = LeadErrors(
+            self.horizon, self.residual_alpha, self.min_scale, backend=self.backend
+        )
 
     def _means(self, oldest: int, replaced: float) -> tuple[float, ...]:
         """Forecasts once ``replaced`` overwrites the value at ``oldest``."""
         m = self.season_length
         start = (oldest + 1) % m
+        if self._rust is not None:
+            forecast: tuple[float, ...] = self._rust.seasonal_forecast(
+                self._values, start, self.horizon, (oldest, replaced), None
+            )
+            return forecast
         means = []
         for lead in range(1, self.horizon + 1):
             position = (start + (lead - 1) % m) % m

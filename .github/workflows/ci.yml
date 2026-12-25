@@ -170,6 +170,11 @@ jobs:
         run: |
           uv run --locked --extra rust python -m pytest \
             tests/test_rng_rust.py \
+            tests/test_forecast_rust.py \
+            tests/test_tooling_benchmarks.py \
+            tests/forecast/ \
+            tests/test_forecast_evaluation.py \
+            tests/integration/test_timeseries_seasonal_residual.py \
             tests/test_deep_rust.py \
             tests/models/test_deep_*.py \
             tests/test_stream_longevity_timeseries_deep_stat.py \

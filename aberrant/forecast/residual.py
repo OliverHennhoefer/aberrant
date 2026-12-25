@@ -5,18 +5,20 @@ from __future__ import annotations
 from collections import deque
 from typing import Literal
 
+from aberrant._utils.backend import Backend
 from aberrant._utils.validation import coerce_event_number, coerce_integer_count
+from aberrant.base._backend import BackendSupport
 from aberrant.base.forecast import Forecast
 from aberrant.base.model import BaseModel
 from aberrant.base.protocols import FeatureMap, ForecasterProtocol, RegressorProtocol
 from aberrant.base.readiness import Readiness
 from aberrant.exceptions import ValidationError
-from aberrant.forecast.scores import nonconformity
+from aberrant.forecast.scores import _spread, nonconformity
 
 _SCORES = ("absolute", "scaled")
 
 
-class ResidualDetector(BaseModel):
+class ResidualDetector(BackendSupport, BaseModel):
     """Score each event by how far its target misses a forecast or prediction.
 
     The detector splits each event into the target ``x[target]`` and, for a
@@ -35,6 +37,8 @@ class ResidualDetector(BaseModel):
             defaults to 1. Must be 0, the default, for a regressor.
         score: ``"scaled"`` divides the absolute residual by the forecast's
             spread at that lead; ``"absolute"`` keeps target units.
+        backend: Select Python, require Rust, or select automatically for the
+            residual score. The supplied forecaster or regressor keeps its backend.
 
     Notes:
         Scores are non-negative and higher is more anomalous. They are 0 until
@@ -61,6 +65,7 @@ class ResidualDetector(BaseModel):
         target: str,
         lead: int | None = None,
         score: Literal["absolute", "scaled"] = "scaled",
+        backend: Backend = "auto",
     ) -> None:
         if not isinstance(target, str) or not target:
             raise ValueError("target must be a non-empty string")
@@ -88,6 +93,7 @@ class ResidualDetector(BaseModel):
         self.target = target
         self.lead = resolved
         self.score = score
+        self._init_backend(backend)
         self._issued: deque[Forecast | None] = deque(maxlen=max(resolved, 1))
 
     @property
@@ -153,7 +159,15 @@ class ResidualDetector(BaseModel):
         if forecast is None:
             return 0.0, None, None
         expected = forecast.point(self.lead)
-        return nonconformity(forecast, self.lead, y, self.score), expected, y - expected
+        if self._rust is not None:
+            spread = _spread(forecast, self.lead) if self.score == "scaled" else None
+            score, residual = self._rust.residual_score(y, expected, spread)
+            return score, expected, residual
+        return (
+            nonconformity(forecast, self.lead, y, self.score, backend="python"),
+            expected,
+            y - expected,
+        )
 
     def score_one(self, x: FeatureMap) -> float:
         """Return the nonconformity of ``x[target]``, or 0 without a forecast."""

@@ -27,6 +27,25 @@ Every model in this family predicts first and learns afterwards, and reports
 a spread with every forecast. The spread is what lets a residual be compared
 across leads and series, and calibrated.
 
+## Selecting a backend
+
+`SeasonalNaive`, `HoltWinters` and `ResidualDetector` accept `backend="auto"`,
+`"python"` and `"rust"`. With `aberrant[rust]` installed, the default uses
+native seasonal projections, error updates and residual arithmetic.
+The same options apply to `nonconformity` and `interval`. Check
+`active_backend` on each component to see which implementation it uses.
+A detector keeps the model you pass to it, including its backend choice.
+
+```python
+from aberrant.forecast import HoltWinters, ResidualDetector
+
+model = HoltWinters(season_length=24, horizon=6, backend="python")
+detector = ResidualDetector(model, target="load", lead=6, backend="auto")
+```
+
+An `"auto"` checkpoint keeps its lead history, including missing events,
+across installations with and without Rust.
+
 ## The Forecast value
 
 `forecast_one()` and `predict_one(x)` return a `Forecast`, or `None` until

@@ -9,6 +9,10 @@ Semantic Versioning.
 
 ### Added
 
+- Optional Rust residual and quantile scores, intervals and seasonal
+  forecasts with `ResidualDetector`, `HoltWinters` and `SeasonalNaive`.
+  `benchmarks/tooling.py` pairs implementations in separate workers and
+  checks full output traces, including means and spreads at every lead.
 - Optional Rust feature mapping, model-local RNG, residual scaling and
   weight updates for `OnlineAutoencoderEnsemble`. `Autoencoder` can use Rust
   for dense float32 and float64 CPU input and finite checks while retaining
