@@ -10,12 +10,14 @@ from __future__ import annotations
 
 import copy
 import math
+import pickle
 
 import numpy as np
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from aberrant._utils import backend
 from aberrant._utils.rng import Rng
 
 aberrant_rs = pytest.importorskip("aberrant_rs")
@@ -145,3 +147,65 @@ def test_invalid_arguments_raise_value_error():
     ):
         with pytest.raises(ValueError):
             call()
+
+
+@pytest.mark.parametrize("seed", [0, 42, 2**64 - 1])
+def test_mixed_array_and_scalar_stream_survives_backend_switch(seed, monkeypatch):
+    """Check actual NumPy arrays and position after every operation, not just scalars."""
+    numpy = Rng(seed, backend="python").child(0, 2**64 - 1)
+    rust = Rng(seed, backend="auto").child(0, 2**64 - 1)
+    assert numpy.active_backend == "python"
+    assert rust.active_backend == "rust"
+    operations = [
+        lambda r: r.raw((7, 9)),
+        lambda r: r.random((3, 0)),
+        lambda r: r.raw(()),
+        lambda r: r.random((2, 11)),
+        lambda r: r.uniform(-1e308, 1e308),
+        lambda r: r.uniform(np.arange(3), np.arange(3) + 2, (9, 3)),
+        lambda r: r.integers(-(2**63), 2**63, size=(2, 11)),
+        lambda r: r.integers(2**63 + 1, size=513, dtype="uint64"),
+        lambda r: r.integers(-(2**63), 1),
+        lambda r: r.choice(101, size=(7, 11), replace=False),
+        lambda r: r.choice(["x", "y", "z"], size=7, p=[0.1, 0.6, 0.3]),
+        lambda r: r.normal(-2.0, 1.5, (9, 7)),
+        lambda r: r.standard_exponential(17),
+        lambda r: r.poisson(1250.0, (5, 6)),
+        lambda r: r.advance(2**148 + 7),
+        lambda r: r.advance(-(2**130 + 1)),
+        lambda r: r.raw(11),
+    ]
+    for index, operation in enumerate(operations):
+        np.testing.assert_array_equal(operation(rust), operation(numpy), strict=True)
+        assert rust.key == numpy.key
+        assert rust.state == numpy.state
+        if index == 8:
+            with monkeypatch.context() as patch:
+                patch.setattr(backend, "rust_module", lambda: None)
+                restored = pickle.loads(pickle.dumps(rust))
+                assert restored.active_backend == "python"
+                assert restored.raw() == numpy.raw()
+                checkpoint = pickle.dumps(restored)
+            rust = pickle.loads(checkpoint)
+            assert rust.active_backend == "rust"
+            assert rust.state == numpy.state
+    for clone in (copy.copy(rust), copy.deepcopy(rust)):
+        assert clone.state == rust.state
+        assert clone.active_backend == "rust"
+        clone.raw()
+        assert clone.state != rust.state
+
+
+@pytest.mark.parametrize(
+    "method, dtype",
+    [("fill_raw", "uint64"), ("fill_random", "float64"), ("fill_bounded", "uint64")],
+)
+def test_array_draw_failure_preserves_state(method, dtype):
+    rng = aberrant_rs.Rng(7)
+    before = rng.state
+    output = np.empty(10, dtype=dtype)
+    output.flags.writeable = False
+    extra = [137] if method == "fill_bounded" else []
+    with pytest.raises(BufferError):
+        getattr(rng, method)(output, *extra)
+    assert before == rng.state

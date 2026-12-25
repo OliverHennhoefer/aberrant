@@ -3,6 +3,8 @@
 //! The bindings mirror the Python `aberrant._utils.rng.Rng` closely enough
 //! that tests can run both side by side; they are not a public API yet.
 
+mod buffers;
+mod detectors;
 mod graph;
 
 use pyo3::pymodule;
@@ -24,6 +26,7 @@ mod aberrant_rs {
     use aberrant_core::sketch::loda;
     use aberrant_core::sketch::mstream;
     use aberrant_core::sketch::rshash;
+    use pyo3::buffer::PyBuffer;
     use pyo3::exceptions::{PyOverflowError, PyValueError};
     use pyo3::prelude::*;
     use pyo3::types::{PyBytes, PyDict, PyList, PyString};
@@ -35,6 +38,7 @@ mod aberrant_rs {
     fn init(module: &Bound<'_, PyModule>) -> PyResult<()> {
         // `aberrant` uses this module only when the versions are equal.
         module.add("__version__", env!("CARGO_PKG_VERSION"))?;
+        crate::detectors::register(module)?;
         crate::graph::register(module)
     }
 
@@ -110,6 +114,35 @@ mod aberrant_rs {
             (0..n).map(|_| self.inner.next_u64()).collect()
         }
 
+        fn fill_raw(&mut self, py: Python<'_>, output: PyBuffer<u64>) -> PyResult<()> {
+            let state = self.inner.state();
+            let values = self.raw_many(output.item_count());
+            output.copy_from_slice(py, &values).inspect_err(|_| {
+                self.inner.set_state(state.0, state.1);
+            })
+        }
+
+        fn fill_bounded(
+            &mut self,
+            py: Python<'_>,
+            output: PyBuffer<u64>,
+            span: u128,
+        ) -> PyResult<()> {
+            if span == TWO_64 as u128 {
+                return self.fill_raw(py, output);
+            }
+            if span == 0 || span > u128::from(u64::MAX) {
+                return Err(PyValueError::new_err("span must be in [1, 2**64]"));
+            }
+            let state = self.inner.state();
+            let values: Vec<_> = (0..output.item_count())
+                .map(|_| self.inner.below(span as u64))
+                .collect();
+            output.copy_from_slice(py, &values).inspect_err(|_| {
+                self.inner.set_state(state.0, state.1);
+            })
+        }
+
         /// A double in `[0, 1)`.
         fn random(&mut self) -> f64 {
             self.inner.random()
@@ -118,6 +151,14 @@ mod aberrant_rs {
         /// `n` doubles in `[0, 1)`.
         fn random_many(&mut self, n: usize) -> Vec<f64> {
             (0..n).map(|_| self.inner.random()).collect()
+        }
+
+        fn fill_random(&mut self, py: Python<'_>, output: PyBuffer<f64>) -> PyResult<()> {
+            let state = self.inner.state();
+            let values = self.random_many(output.item_count());
+            output.copy_from_slice(py, &values).inspect_err(|_| {
+                self.inner.set_state(state.0, state.1);
+            })
         }
 
         /// `low + (high - low) * random()`.

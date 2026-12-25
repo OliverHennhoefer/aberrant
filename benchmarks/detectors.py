@@ -38,7 +38,12 @@ made some axis worse and records the reason in the log; such a change needs
 review. With ``--cases``, only those cases are judged, so a change to shared
 code needs a final run without it.
 
-Without ``--against``, the script measures the working tree once and can
+``--compare-backends`` uses the same paired rounds to measure Python and Rust
+from one checkout. Both workers explicitly require their implementation.
+For a single measurement choose ``--backend python`` or ``--backend rust``.
+With ``--against``, ``--base-backend`` can override the baseline worker alone.
+
+Without a paired comparison, the script measures the working tree once and can
 compare with an earlier ``--json`` file through ``--baseline``.
 
 Cases come from the model catalog, so a new detector is measured without
@@ -46,8 +51,8 @@ editing this file. The ``tabular`` suite runs every tabular detector at its
 defaults (with ``seed=42`` where it takes one) on all features, except for the
 few overrides in ``TABULAR_PARAMS``. The ``series``
 suite runs the univariate, bivariate and matrix-profile detectors on the first
-one or two features. Graph detectors have no labelled stream yet and are left
-out. A few slow detectors stream fewer events; ``EVENT_CAPS`` lists them.
+one or two features. Graph detectors have a separate opt-in suite.
+A few slow detectors stream fewer events. ``EVENT_CAPS`` lists them.
 
 Every case scores and then learns each event of a fresh model, warm-up
 included. For each case the report holds:
@@ -144,8 +149,11 @@ EVENT_CAPS = {
     "random_cut_forest": 3_000,
     "rhf": 5_000,
 }
-# Detectors that need parameters, or that only wrap or threshold other models.
-SKIPPED = {"autoencoder", "null", "score_ensemble", "threshold"}
+# These need a user-supplied network or member models.
+SKIPPED = {"autoencoder", "score_ensemble"}
+BASELINE_PARAMS: dict[str, dict[str, object]] = {
+    "threshold": {"ceiling": 0.9, "floor": 0.1},
+}
 SERIES_PARAMS: dict[str, dict[str, object]] = {
     "damp": {"subsequence_length": 25},
     "multivariate_rolling_matrix_profile": {"subsequence_length": 25},
@@ -268,13 +276,30 @@ def make_stream(name: str, n_events: int) -> Stream:
     return Stream(name, [], scaled, labels).head(n_events)
 
 
-def _takes_seed(model_id: str) -> bool:
+def _signature(model_id: str) -> inspect.Signature:
     module, _, name = get_model_spec(model_id).import_path.rpartition(".")
     cls = getattr(importlib.import_module(module), name)
-    return "seed" in inspect.signature(cls).parameters
+    return inspect.signature(cls)
 
 
-def catalog_cases(suites: set[str]) -> list[Case]:
+def _model(model_id: str, params: dict[str, Any], backend: str) -> Any:
+    """Keep backend out of the case key so both workers compare the same job."""
+    if backend != "auto":
+        option = _signature(model_id).parameters.get("backend")
+        # A previous checkout can predate a port. KNN used to accept
+        # "numpy" and "faiss" only.
+        if option is None or (model_id == "knn" and option.default == "numpy"):
+            if backend == "rust":
+                raise ValueError(f"{model_id} has no Rust backend in this checkout")
+        else:
+            params = {**params, "backend": backend}
+    model = create_model(model_id, params)
+    if backend != "auto" and getattr(model, "active_backend", "python") != backend:
+        raise ValueError(f"{model_id} did not select the requested {backend} backend")
+    return model
+
+
+def catalog_cases(suites: set[str], backend: str = "auto") -> list[Case]:
     """One case per catalog detector, at its defaults."""
     cases = []
     for model_id in MODEL_CATALOG:
@@ -294,7 +319,9 @@ def catalog_cases(suites: set[str]) -> list[Case]:
             continue
         if suite not in suites:
             continue
-        variants = [(model_id, SERIES_PARAMS.get(model_id, {}))]
+        variants = [
+            (model_id, SERIES_PARAMS.get(model_id, BASELINE_PARAMS.get(model_id, {})))
+        ]
         if model_id in TABULAR_PARAMS:
             variants = [
                 (model_id, TABULAR_PARAMS[model_id]),
@@ -302,7 +329,7 @@ def catalog_cases(suites: set[str]) -> list[Case]:
             ]
         for name, overrides in variants:
             params = dict(overrides)
-            if _takes_seed(model_id):
+            if "seed" in _signature(model_id).parameters:
                 params["seed"] = SEED
             cases.append(
                 Case(
@@ -312,8 +339,8 @@ def catalog_cases(suites: set[str]) -> list[Case]:
                     parameters=json.dumps(params, sort_keys=True)
                     if params
                     else "defaults",
-                    factory=lambda model_id=model_id, params=params: create_model(
-                        model_id, params
+                    factory=lambda model_id=model_id, params=params: _model(
+                        model_id, params, backend
                     ),
                     n_features=n_features,
                     max_events=EVENT_CAPS.get(model_id),
@@ -604,6 +631,9 @@ def measure(
         "stream": stream.name,
         "case": case.name,
         "library": case.library,
+        "backend": getattr(
+            model, "active_backend", "python" if case.library == "aberrant" else None
+        ),
         "parameters": case.parameters,
         "events": len(labels),
         "features": stream.rows.shape[1],
@@ -662,10 +692,29 @@ def environment() -> dict[str, Any]:
         "commit": _git("rev-parse", "--short", "HEAD"),
         "dirty": bool(_git("status", "--porcelain", "--", "aberrant")),
     }
-    for distribution in ("river", "pysad"):
+    for distribution in ("aberrant-rs", "river", "pysad"):
         with contextlib.suppress(metadata.PackageNotFoundError):
             versions[distribution] = metadata.version(distribution)
     return versions
+
+
+def _write_json(filename: str, payload: dict[str, Any]) -> None:
+    """Make missing metrics and unbounded short-run intervals valid JSON."""
+
+    def finite(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {key: finite(item) for key, item in value.items()}
+        if isinstance(value, list | tuple):
+            return [finite(item) for item in value]
+        if isinstance(value, float) and not math.isfinite(value):
+            return None
+        return value
+
+    path = Path(filename)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(finite(payload), indent=1, allow_nan=False) + "\n", encoding="utf-8"
+    )
 
 
 def _key(row: dict[str, Any]) -> tuple[Any, ...]:
@@ -686,9 +735,9 @@ def _spread(row: dict[str, Any]) -> str:
 def report(results: Sequence[dict[str, Any]], runs: int) -> str:
     """Results as a Markdown table."""
     lines = [
-        f"| Suite | Stream | Detector | Library | Events | ev/s (median of {runs}) "
+        f"| Suite | Stream | Detector | Library | Backend | Events | ev/s (median of {runs}) "
         "| Spread | p99 us | State KiB | Ready at | ROC-AUC | PR-AUC | Scores |",
-        "| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
+        "| --- | --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
     ]
     for row in results:
         state = (
@@ -705,7 +754,7 @@ def report(results: Sequence[dict[str, Any]], runs: int) -> str:
             ready = f"{row['ready_at']:,}"
         lines.append(
             f"| {row['suite']} | {row['stream']} | {row['case']} | {row['library']} "
-            f"| {row['events']:,} | {row['events_per_second']:,.0f} | {_spread(row)} "
+            f"| {row['backend'] or ''} | {row['events']:,} | {row['events_per_second']:,.0f} | {_spread(row)} "
             f"| {row['p99_us']:,.0f} | {state} | {ready} | {row['roc_auc']:.4f} | {row['pr_auc']:.4f} "
             f"| `{scores}` |"
         )
@@ -788,18 +837,30 @@ def _median_interval(ratios: np.ndarray) -> tuple[float, float]:
 
 
 def _candidate_id(root: Path) -> str:
-    """``HEAD``'s short hash, plus a hash of uncommitted changes to ``aberrant``.
+    """``HEAD``'s short hash plus a hash of uncommitted Python and Rust changes.
 
     The second hash covers the diff against ``HEAD`` and untracked files, so
     log rows of the same edit share it and rows of different edits do not.
     """
     head = _git("rev-parse", "--short", "HEAD")
     diff = subprocess.run(
-        ["git", "-C", str(root), "diff", "HEAD", "--binary", "--", "aberrant"],
+        [
+            "git",
+            "-C",
+            str(root),
+            "diff",
+            "HEAD",
+            "--binary",
+            "--",
+            "aberrant",
+            "crates",
+        ],
         capture_output=True,
         check=False,
     ).stdout
-    untracked = _git("ls-files", "--others", "--exclude-standard", "--", "aberrant")
+    untracked = _git(
+        "ls-files", "--others", "--exclude-standard", "--", "aberrant", "crates"
+    )
     if not diff and not untracked:
         return head
     digest = hashlib.sha256(diff)
@@ -825,11 +886,19 @@ def against(args: argparse.Namespace) -> int:
         print("--pareto needs --rounds 6 or more for its intervals", file=sys.stderr)
         return 2
     root = Path(__file__).resolve().parent.parent
-    base_sha = _git("rev-parse", "--short", args.against)
-    if base_sha == "unknown":
+    candidate = _candidate_id(root)
+    base_sha = (
+        candidate
+        if args.compare_backends
+        else _git("rev-parse", "--short", args.against)
+    )
+    if not args.compare_backends and base_sha == "unknown":
         print(f"cannot resolve {args.against!r}", file=sys.stderr)
         return 2
-    candidate = _candidate_id(root)
+    baseline_backend = (
+        "python" if args.compare_backends else args.base_backend or args.backend
+    )
+    candidate_backend = "rust" if args.compare_backends else args.backend
     child = [
         sys.executable,
         str(Path(__file__).resolve()),
@@ -844,16 +913,32 @@ def against(args: argparse.Namespace) -> int:
     if args.cases:
         child += ["--cases", args.cases]
     min_seconds = 0.25 if args.min_seconds is None else args.min_seconds
-    rows = _alternate(root, child, args, min_seconds)
+    commands = {
+        "base": [*child, "--backend", baseline_backend],
+        "candidate": [*child, "--backend", candidate_backend],
+    }
+    rows = _alternate(root, commands, args, min_seconds)
     if rows is None:
         return 2
-    lines, log_rows, checks = _verdicts(rows, args, f"{args.against} ({base_sha})")
+    if baseline_backend != "auto" or candidate_backend != "auto":
+        base_sha = f"{base_sha}/{baseline_backend}"
+        candidate = f"{candidate}/{candidate_backend}"
+    lines, log_rows, checks = _verdicts(rows, args, base_sha)
     for entry in log_rows:
         entry[1:3] = [base_sha, candidate]
-    print(f"Candidate {candidate} against {args.against} ({base_sha}):\n")
+    print(f"Candidate {candidate} against {base_sha}:\n")
     print("\n".join(lines))
     if args.log:
         _append_log(Path(args.log), log_rows)
+    if args.json:
+        payload = {
+            "environment": environment(),
+            "base": base_sha,
+            "candidate": candidate,
+            "rows": rows,
+            "checks": checks,
+        }
+        _write_json(args.json, payload)
     failed = False
     changed = sum(not check["same_scores"] for check in checks)
     if args.require_same_scores and changed:
@@ -956,7 +1041,10 @@ class _Worker:
 
 
 def _alternate(
-    root: Path, child: list[str], args: argparse.Namespace, min_seconds: float
+    root: Path,
+    commands: dict[str, list[str]],
+    args: argparse.Namespace,
+    min_seconds: float,
 ) -> dict[str, list[list[dict[str, Any]]]] | None:
     """Run every job on a worktree of ``args.against`` and on ``root``, alternating.
 
@@ -966,6 +1054,10 @@ def _alternate(
     ``--memory`` or ``--pareto``, one traced run per side and job lands under
     ``base_memory`` and ``candidate_memory``.
     """
+    if args.compare_backends:
+        return _measure_sources(
+            {"base": root, "candidate": root}, commands, args, min_seconds
+        )
     with tempfile.TemporaryDirectory(prefix="aberrant-base-") as scratch:
         tree = Path(scratch) / "tree"
         subprocess.run(
@@ -974,29 +1066,41 @@ def _alternate(
             check=True,
         )
         try:
-            sources = {"base": tree, "candidate": root}
-            for side, source in sources.items():
-                probe = _Worker(child, source, min_seconds)
-                probe.close()
-                if not probe.imported_from_source:
-                    print(
-                        f"{side} imported aberrant from {probe.imported}",
-                        file=sys.stderr,
-                    )
-                    return None
-            return _paired_rounds(
-                lambda: {
-                    side: _Worker(child, source, min_seconds)
-                    for side, source in sources.items()
-                },
-                probe.jobs,
-                args,
+            return _measure_sources(
+                {"base": tree, "candidate": root}, commands, args, min_seconds
             )
         finally:
             subprocess.run(
                 ["git", "-C", str(root), "worktree", "remove", "--force", str(tree)],
                 check=False,
             )
+
+
+def _measure_sources(
+    sources: dict[str, Path],
+    commands: dict[str, list[str]],
+    args: argparse.Namespace,
+    min_seconds: float,
+) -> dict[str, list[list[dict[str, Any]]]] | None:
+    jobs = set()
+    for side, source in sources.items():
+        probe = _Worker(commands[side], source, min_seconds)
+        probe.close()
+        if not probe.imported_from_source:
+            print(f"{side} imported aberrant from {probe.imported}", file=sys.stderr)
+            return None
+        jobs.add(probe.jobs)
+    if len(jobs) != 1:
+        print("base and candidate have different job counts", file=sys.stderr)
+        return None
+    return _paired_rounds(
+        lambda: {
+            side: _Worker(commands[side], source, min_seconds)
+            for side, source in sources.items()
+        },
+        jobs.pop(),
+        args,
+    )
 
 
 def _paired_rounds(
@@ -1145,7 +1249,9 @@ def _pareto_axes(
 
     base_prints = {row["fingerprint"] for row in before}
     cand_prints = {row["fingerprint"] for row in cand}
-    same = len(base_prints | cand_prints) == 1
+    same = len(base_prints | cand_prints) == 1 and all(
+        row["deterministic"] for row in before + cand
+    )
     deltas = {}
     for metric in ("roc_auc", "pr_auc"):
         delta = float(
@@ -1154,7 +1260,11 @@ def _pareto_axes(
         )
         deltas[metric] = 0.0 if same or np.isnan(delta) else delta
         judge(metric.replace("_", "-").upper(), int(np.sign(deltas[metric])))
-    if len(cand_prints) > 1 and len(base_prints) == 1:
+    if (
+        (len(cand_prints) > 1 or any(not row["deterministic"] for row in cand))
+        and len(base_prints) == 1
+        and all(row["deterministic"] for row in before)
+    ):
         worse.append("determinism")
 
     def ready(row: dict[str, Any]) -> float:
@@ -1305,6 +1415,23 @@ def _append_log(log: Path, entries: list[list[str]]) -> None:
 def build_parser() -> argparse.ArgumentParser:
     """The command-line interface."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    backends = ("auto", "python", "rust")
+    parser.add_argument(
+        "--backend",
+        choices=backends,
+        default="auto",
+        help="implementation for catalog detectors",
+    )
+    parser.add_argument(
+        "--base-backend",
+        choices=backends,
+        help="override --backend for the --against checkout",
+    )
+    parser.add_argument(
+        "--compare-backends",
+        action="store_true",
+        help="pair Python and Rust from this checkout, using the --against timing and parity checks",
+    )
     parser.add_argument(
         "--suites", default="tabular,series", help="tabular, series, graph"
     )
@@ -1423,7 +1550,7 @@ def select(
 ) -> tuple[list[Case], list[Stream]]:
     """The cases and streams that ``args`` selects."""
     suites = {suite.strip() for suite in args.suites.split(",") if suite.strip()}
-    cases = catalog_cases(suites)
+    cases = catalog_cases(suites, args.backend)
     if args.peers:
         cases += peer_cases()
     if args.cases:
@@ -1464,10 +1591,35 @@ def worker(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     return 0
 
 
+def _validate_options(
+    args: argparse.Namespace, parser: argparse.ArgumentParser
+) -> None:
+    if args.base_backend and not args.against:
+        parser.error("--base-backend requires --against")
+    if args.compare_backends and (
+        args.against
+        or args.backend != "auto"
+        or args.peers
+        or args.baseline
+        or args.profile
+    ):
+        parser.error(
+            "--compare-backends selects both implementations in this checkout and cannot be combined with --against, --backend, --peers, --baseline or --profile"
+        )
+    if args.rounds < 1:
+        parser.error("--rounds must be at least one")
+    if args.compare_backends or args.backend == "rust" or args.base_backend == "rust":
+        try:
+            importlib.import_module("aberrant._utils.backend").resolve_backend("rust")
+        except ImportError as error:
+            parser.error(str(error))
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.against:
+    _validate_options(args, parser)
+    if args.against or args.compare_backends:
         return against(args)
     if args.worker:
         return worker(args, parser)

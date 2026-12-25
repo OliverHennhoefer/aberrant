@@ -15,10 +15,24 @@ import warnings
 from types import ModuleType
 from typing import Literal
 
+import numpy as np
+
 from aberrant import __version__
 
 Backend = Literal["auto", "python", "rust"]
 BACKENDS: tuple[Backend, ...] = ("auto", "python", "rust")
+
+
+def reduction_block() -> int:
+    """Return NumPy's contiguous sum block size, or zero for one full row.
+
+    NumPy 2.2 reduces one iterator buffer at a time. Since 2.3 a contiguous
+    axis uses a single pairwise sum. The buffer size is thread-local.
+    """
+    return np.getbufsize() if _BUFFERED_SUM else 0
+
+
+_BUFFERED_SUM = np.lib.NumpyVersion(np.__version__) < "2.3.0"
 
 
 @functools.cache
