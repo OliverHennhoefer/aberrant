@@ -170,6 +170,8 @@ jobs:
         run: |
           uv run --locked --extra rust python -m pytest \
             tests/test_rng_rust.py \
+            tests/test_baselines_rust.py \
+            tests/test_detector_benchmarks.py \
             tests/test_rng.py \
             tests/test_asd_rust.py \
             tests/test_graph_rust.py \
@@ -186,6 +188,10 @@ jobs:
             tests/test_sdostream_rust.py \
             tests/test_xstream_rust.py \
             tests/models/test_distance_lof.py \
+            tests/models/test_distance_knn.py \
+            tests/models/test_null.py \
+            tests/models/test_random.py \
+            tests/models/test_threshold.py \
             tests/models/test_distance_nets.py \
             tests/models/test_distance_sdostream.py \
             tests/models/test_forest_asd.py \

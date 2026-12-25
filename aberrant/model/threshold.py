@@ -1,10 +1,12 @@
 """Threshold model for simple boundary-based anomaly detection."""
 
+from aberrant._utils.backend import Backend
 from aberrant._utils.validation import coerce_feature_values
+from aberrant.base._backend import BackendSupport
 from aberrant.base.model import BaseModel
 
 
-class ThresholdModel(BaseModel):
+class ThresholdModel(BackendSupport, BaseModel):
     """
     Threshold model that detects anomalies based on boundary violations.
 
@@ -17,6 +19,7 @@ class ThresholdModel(BaseModel):
             or a dict mapping feature names to their upper thresholds.
         floor: Lower threshold(s). Can be a scalar (applies to all features)
             or a dict mapping feature names to their lower thresholds.
+        backend: Use Python, require Rust or select automatically.
 
     Note:
         At least one of ceiling or floor must be provided.
@@ -47,6 +50,7 @@ class ThresholdModel(BaseModel):
         *,
         ceiling: float | dict[str, float] | None = None,
         floor: float | dict[str, float] | None = None,
+        backend: Backend = "auto",
     ) -> None:
         """Initialize the threshold model."""
         super().__init__()
@@ -56,6 +60,7 @@ class ThresholdModel(BaseModel):
 
         self.ceiling = dict(ceiling) if isinstance(ceiling, dict) else ceiling
         self.floor = dict(floor) if isinstance(floor, dict) else floor
+        self._init_backend(backend)
 
     def learn_one(self, x: dict[str, float]) -> None:
         """
@@ -78,7 +83,10 @@ class ThresholdModel(BaseModel):
         Returns:
             1.0 if any feature violates its threshold(s), 0.0 otherwise.
         """
-        for feature, value in coerce_feature_values(x).items():
+        values = coerce_feature_values(x)
+        if self._rust is not None:
+            return float(self._rust.threshold_score(values, self.ceiling, self.floor))
+        for feature, value in values.items():
             # Check ceiling violation
             if self.ceiling is not None:
                 if isinstance(self.ceiling, dict):

@@ -1,0 +1,73 @@
+"""Check backend selection in-process and across the benchmark workers."""
+
+import json
+
+import pytest
+
+from benchmarks import detectors
+
+
+def test_catalog_comparisons_pair_the_same_parameters():
+    python = {c.name: c for c in detectors.catalog_cases({"tabular"}, "python")}
+    auto = {c.name: c for c in detectors.catalog_cases({"tabular"})}
+    for name in ("null", "threshold", "knn", "random"):
+        assert auto[name].parameters == python[name].parameters
+        assert python[name].factory().active_backend == "python"
+    assert json.loads(python["random"].parameters)["seed"] == detectors.SEED
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--base-backend", "rust"],
+        ["--compare-backends", "--backend", "rust"],
+        ["--compare-backends", "--against", "HEAD"],
+    ],
+)
+def test_conflicting_comparison_flags(flags):
+    with pytest.raises(SystemExit, match="2"):
+        detectors.main(flags)
+
+
+def test_paired_workers_require_both_backends_and_save_checks(tmp_path):
+    pytest.importorskip("aberrant_rs")
+    output = tmp_path / "comparison.json"
+    assert (
+        detectors.main(
+            [
+                "--compare-backends",
+                "--cases",
+                "knn,random",
+                "--events",
+                "1500",
+                "--rounds",
+                "1",
+                "--min-seconds",
+                "0",
+                "--require-same-scores",
+                "--json",
+                str(output),
+            ]
+        )
+        == 0
+    )
+    data = json.loads(output.read_text())
+    for side, expected in (("base", "python"), ("candidate", "rust")):
+        rows = data["rows"][side][0]
+        assert {row["case"] for row in rows} == {"knn", "random"}
+        assert {row["backend"] for row in rows} == {expected}
+    assert all(check["same_scores"] for check in data["checks"])
+
+
+def test_old_numpy_only_knn_cannot_be_mislabeled_as_rust(monkeypatch):
+    class Previous:
+        def __init__(self, *, backend="numpy"):
+            self.backend = backend
+
+    monkeypatch.setattr(
+        detectors, "_signature", lambda _: detectors.inspect.signature(Previous)
+    )
+    monkeypatch.setattr(detectors, "create_model", lambda _, params: Previous(**params))
+    assert detectors._model("knn", {}, "python").backend == "numpy"
+    with pytest.raises(ValueError, match="no Rust"):
+        detectors._model("knn", {}, "rust")
