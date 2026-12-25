@@ -22,8 +22,12 @@ decay geometrically, so its state is bounded however long the stream runs.
 from __future__ import annotations
 
 import math
+from types import ModuleType
+from typing import Any
 
 import numpy as np
+
+from aberrant._utils.backend import Backend, reduction_block, resolve_backend
 
 # Smallest exceedance weight for which a generalized Pareto tail is fitted;
 # below it the empirical tail probability is used.
@@ -44,6 +48,8 @@ def augmented_skew_signs(
     m2: np.ndarray,
     m3: np.ndarray,
     x: np.ndarray,
+    *,
+    rust: ModuleType | None = None,
 ) -> np.ndarray:
     """Return each feature's skewness sign after adding ``x`` with weight one.
 
@@ -53,6 +59,11 @@ def augmented_skew_signs(
     """
     total = weight + 1.0
     delta = x - mean
+    if rust is not None and not isinstance(weight, np.ndarray):
+        # NumPy's vector power and a scalar cube can differ at a skew tie.
+        return np.asarray(
+            rust.tail_moments(weight, (mean, m2, m3), delta, delta**3, True)
+        )
     new_mean = mean + delta / total
     new_m2 = m2 + delta * delta * weight / total
     new_m3 = (
@@ -70,10 +81,15 @@ def _add_moments(
     m2: np.ndarray,
     m3: np.ndarray,
     x: np.ndarray,
+    *,
+    rust: ModuleType | None = None,
 ) -> tuple[float, np.ndarray, np.ndarray, np.ndarray]:
     """Combine weighted central moment sums with one unit-weight point (Pebay)."""
     total = weight + 1.0
     delta = x - mean
+    if rust is not None:
+        rust.tail_moments(weight, (mean, m2, m3), delta, delta**3, False)
+        return total, mean, m2, m3
     new_mean = mean + delta / total
     new_m3 = (
         m3
@@ -171,9 +187,22 @@ def pareto_log_tail(
 class _BaseReference:
     """Shared tail-model plumbing for the window and sketch memories."""
 
-    def __init__(self, n_features: int, tail_quantile: float | None) -> None:
+    def __init__(
+        self, n_features: int, tail_quantile: float | None, backend: Backend
+    ) -> None:
         self.n_features = n_features
         self.tail_quantile = tail_quantile
+        self._backend = backend
+        self._rust = resolve_backend(backend)
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = vars(self).copy()
+        state.pop("_rust", None)
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        vars(self).update(state)
+        self._rust = resolve_backend(getattr(self, "_backend", "auto"))
 
     @property
     def size(self) -> float:
@@ -251,10 +280,17 @@ class _WindowReference(_BaseReference):
         n_features: int,
         window_size: int,
         tail_quantile: float | None = None,
+        *,
+        backend: Backend = "python",
     ) -> None:
-        super().__init__(n_features, tail_quantile)
+        super().__init__(n_features, tail_quantile, backend)
         self.window_size = window_size
-        self._sorted = np.empty((n_features, window_size), dtype=np.float64)
+        self._sorted = np.empty(
+            (n_features, window_size if self._rust is None else 0), dtype=np.float64
+        )
+        self._ranks: Any = None
+        if self._rust is not None:
+            self._ranks = self._rust.TailWindow([[] for _ in range(n_features)])
         self._arrivals = np.empty((window_size, n_features), dtype=np.float64)
         self._count = 0
         self._head = 0
@@ -267,35 +303,53 @@ class _WindowReference(_BaseReference):
     def size(self) -> float:
         return float(self._count)
 
+    def __getstate__(self) -> dict[str, Any]:
+        state = super().__getstate__()
+        state.pop("_ranks", None)
+        if self._ranks is not None:
+            state["_sorted"] = np.asarray(
+                [self._ranks.row(i) for i in range(self.n_features)]
+            )
+        else:
+            state["_sorted"] = self._sorted[:, : self._count].copy()
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        super().__setstate__(state)
+        occupied = self._sorted[:, : self._count]
+        self._ranks = None
+        if self._rust is not None:
+            self._ranks = self._rust.TailWindow(occupied.tolist())
+            self._sorted = np.empty((self.n_features, 0))
+        elif self._count < self.window_size:
+            self._sorted = np.empty((self.n_features, self.window_size))
+            self._sorted[:, : self._count] = occupied
+
     def learn(self, x: np.ndarray) -> np.ndarray | None:
         n = self._count
         if n < self.window_size:
-            positions = np.add.reduce(self._sorted[:, :n] < x[:, np.newaxis], axis=1)
-            for feature, position in enumerate(positions.tolist()):
-                row = self._sorted[feature]
-                row[position + 1 : n + 1] = row[position:n]
-                row[position] = x[feature]
+            if self._ranks is not None:
+                self._ranks.learn(x.tolist(), None)
+            else:
+                positions = np.add.reduce(
+                    self._sorted[:, :n] < x[:, np.newaxis], axis=1
+                )
+                for feature, position in enumerate(positions.tolist()):
+                    row = self._sorted[feature]
+                    row[position + 1 : n + 1] = row[position:n]
+                    row[position] = x[feature]
             self._arrivals[n] = x
             self._count = n + 1
             _, self._mean, self._m2, self._m3 = _add_moments(
-                float(n), self._mean, self._m2, self._m3, x
+                float(n), self._mean, self._m2, self._m3, x, rust=self._rust
             )
             return None
 
         evicted: np.ndarray = self._arrivals[self._head].copy()
-        window = self._sorted
-        removals = np.add.reduce(window < evicted[:, np.newaxis], axis=1)
-        insertions = np.add.reduce(window < x[:, np.newaxis], axis=1)
-        for feature, (removal, insertion) in enumerate(
-            zip(removals.tolist(), insertions.tolist(), strict=True)
-        ):
-            row = window[feature]
-            if insertion <= removal:
-                row[insertion + 1 : removal + 1] = row[insertion:removal]
-                row[insertion] = x[feature]
-            else:
-                row[removal : insertion - 1] = row[removal + 1 : insertion]
-                row[insertion - 1] = x[feature]
+        if self._ranks is not None:
+            self._ranks.learn(x.tolist(), evicted.tolist())
+        else:
+            self._replace(evicted, x)
         self._arrivals[self._head] = x
         self._head = (self._head + 1) % self.window_size
 
@@ -312,15 +366,35 @@ class _WindowReference(_BaseReference):
             weight, mean, m2, m3 = _remove_moments(
                 float(n), self._mean, self._m2, self._m3, evicted
             )
-            _, self._mean, self._m2, self._m3 = _add_moments(weight, mean, m2, m3, x)
+            _, self._mean, self._m2, self._m3 = _add_moments(
+                weight, mean, m2, m3, x, rust=self._rust
+            )
         return evicted
+
+    def _replace(self, evicted: np.ndarray, x: np.ndarray) -> None:
+        window = self._sorted
+        removals = np.add.reduce(window < evicted[:, np.newaxis], axis=1)
+        insertions = np.add.reduce(window < x[:, np.newaxis], axis=1)
+        for feature, (removal, insertion) in enumerate(
+            zip(removals.tolist(), insertions.tolist(), strict=True)
+        ):
+            row = window[feature]
+            if insertion <= removal:
+                row[insertion + 1 : removal + 1] = row[insertion:removal]
+                row[insertion] = x[feature]
+            else:
+                row[removal : insertion - 1] = row[removal + 1 : insertion]
+                row[insertion - 1] = x[feature]
 
     def skew_signs(self, x: np.ndarray) -> np.ndarray:
         return augmented_skew_signs(
-            float(self._count), self._mean, self._m2, self._m3, x
+            float(self._count), self._mean, self._m2, self._m3, x, rust=self._rust
         )
 
     def _masses(self, x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        if self._ranks is not None:
+            left, right = self._ranks.masses(x.tolist())
+            return np.asarray(left), np.asarray(right)
         window = self._sorted[:, : self._count]
         column = x[:, np.newaxis]
         at_most = np.add.reduce(window <= column, axis=1).astype(np.float64)
@@ -328,7 +402,11 @@ class _WindowReference(_BaseReference):
         return at_most, (self._count - below).astype(np.float64)
 
     def _tail_items(self, feature: int) -> tuple[np.ndarray, np.ndarray]:
-        values = self._sorted[feature, : self._count]
+        values = (
+            self._sorted[feature, : self._count]
+            if self._ranks is None
+            else np.asarray(self._ranks.row(feature))
+        )
         return values, np.ones(self._count, dtype=np.float64)
 
 
@@ -362,8 +440,10 @@ class _SketchReference(_BaseReference):
         half_life: float | None = None,
         tail_quantile: float | None = None,
         buffer_size: int = 128,
+        *,
+        backend: Backend = "python",
     ) -> None:
-        super().__init__(n_features, tail_quantile)
+        super().__init__(n_features, tail_quantile, backend)
         self.compression = compression
         self.half_life = half_life
         self.buffer_size = buffer_size
@@ -389,6 +469,18 @@ class _SketchReference(_BaseReference):
     def size(self) -> float:
         return self._stored_total / self._inflation
 
+    def __getstate__(self) -> dict[str, Any]:
+        # The query layout is derived entirely from the unpadded centroids.
+        return {
+            key: value
+            for key, value in super().__getstate__().items()
+            if not key.startswith("_query_")
+        }
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        super().__setstate__(state)
+        self._rebuild_query()
+
     @property
     def n_centroids(self) -> int:
         """Total number of centroids over all features."""
@@ -412,13 +504,13 @@ class _SketchReference(_BaseReference):
         if self._buffered == self.buffer_size:
             self._merge_buffer()
         self._moment_weight, self._mean, self._m2, self._m3 = _add_moments(
-            self._moment_weight, self._mean, self._m2, self._m3, x
+            self._moment_weight, self._mean, self._m2, self._m3, x, rust=self._rust
         )
         return None
 
     def skew_signs(self, x: np.ndarray) -> np.ndarray:
         return augmented_skew_signs(
-            self._moment_weight, self._mean, self._m2, self._m3, x
+            self._moment_weight, self._mean, self._m2, self._m3, x, rust=self._rust
         )
 
     def _renormalize(self, decay: float) -> None:
@@ -443,6 +535,7 @@ class _SketchReference(_BaseReference):
                 self.compression,
                 weight_scale=self._inflation,
                 descending=descending,
+                rust=self._rust,
             )
         self._buffered = 0
         self._rebuild_query()
@@ -456,6 +549,11 @@ class _SketchReference(_BaseReference):
         variance rather than spanning the whole range matters under decay: an
         old extreme keeps the range wide long after its weight has gone.
         """
+        if self._rust is not None:
+            self._query_index = self._rust.DigestIndex(
+                [c.arrays() for c in self._centroids]
+            )
+            return
         width = max(1, *(len(c.means) for c in self._centroids))
         shape = (self.n_features, width)
         lows = np.zeros(shape, dtype=np.float64)
@@ -504,7 +602,10 @@ class _SketchReference(_BaseReference):
         self._query_spread = ends > starts
         self._query_spans = np.where(self._query_spread, ends - starts, 1.0)
 
-    def _masses(self, x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    def _digest_masses(self, x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        if self._rust is not None:
+            left, right = self._query_index.masses(x.tolist(), reduction_block())
+            return np.asarray(left), np.asarray(right)
         column = x[:, np.newaxis]
         lows = self._query_lows
         highs = self._query_highs
@@ -533,6 +634,10 @@ class _SketchReference(_BaseReference):
             + interiors * above,
             axis=1,
         )
+        return at_most, at_least
+
+    def _masses(self, x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        at_most, at_least = self._digest_masses(x)
         buffered = self._buffered
         if buffered:
             values = self._buffer[:buffered]
@@ -618,6 +723,7 @@ class _Centroids:
         *,
         weight_scale: float,
         descending: bool,
+        rust: ModuleType | None = None,
     ) -> _Centroids:
         """Merge new points into these centroids with one compression pass.
 
@@ -641,6 +747,7 @@ class _Centroids:
             m2s=np.concatenate((self.m2s, np.zeros(len(values))))[order],
             compression=compression,
             weight_scale=weight_scale,
+            rust=rust,
         )
         if descending:
             merged = _Centroids(*(array[::-1] for array in merged.arrays()))
@@ -658,6 +765,7 @@ def _compress(
     m2s: np.ndarray,
     compression: float,
     weight_scale: float = 1.0,
+    rust: ModuleType | None = None,
 ) -> _Centroids:
     """Merge sorted centroids greedily under the ``k2`` scale function.
 
@@ -687,6 +795,15 @@ def _compress(
     effective = total / weight_scale
     normalizer = 4.0 * math.log(max(effective / compression, 1.0)) + 24.0
     step = normalizer / compression
+    if rust is not None:
+        output = np.empty((7, len(means)))
+        length = rust.compress_tail(
+            (means, weights, lows, highs, low_weights, high_weights, m2s),
+            total,
+            math.exp(step),
+            output,
+        )
+        return _Centroids(*(column[:length].copy() for column in output))
 
     def q_limit(q: float) -> float:
         if q <= 0.0:

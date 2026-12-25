@@ -360,7 +360,7 @@ variance under the reference restriction.
 
 ### Statistical detectors
 
-The five moving detectors accept `backend="auto"` (the default),
+All statistical detectors accept `backend="auto"` (the default),
 `"python"` and `"rust"`. Install `aberrant[rust]` to enable the Rust
 windows for z-scores and MAD. The multivariate detectors use Rust to
 center and scale their windows, then use the same NumPy matrix products
@@ -402,6 +402,12 @@ as independent, as the batch methods do. Scores are non-negative and `0.0`
 until `warm_up` samples have been learned. A tail probability counts the
 candidate itself, `(#{r <= x} + 1) / (n + 1)`, so it is never zero and each
 feature contributes at most `log(n + 1)`.
+
+The Rust backend maintains exact window ranks and evaluates weighted
+t-digest queries. It also handles compression, skew signs and score
+aggregation. Both backends use the same NumPy operations for powers and
+logarithms and the same Pareto fit. The selected memory policy still
+determines which observations count towards each tail.
 
 | `memory` | Reference | Forgetting | State |
 | --- | --- | --- | --- |
@@ -445,6 +451,12 @@ heuristic with running standardization and adaptive gamma. It returns the
 negative decision function, so higher values are more anomalous, and bounds
 support-vector state with `sv_budget`. It is experimental and does not claim
 parity with a published one-class SVM solver.
+
+Set `backend="rust"` to require native running statistics, support-vector
+selection and kernel preparation. Both implementations use NumPy for
+matrix products and the RBF exponential. Gamma updates sample the same
+recent events for a given seed. The default `backend="auto"` uses Rust
+if available and `backend="python"` always uses the Python implementation.
 
 ### Reconstruction detectors
 

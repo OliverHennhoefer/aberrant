@@ -10,7 +10,19 @@ from benchmarks import detectors
 def test_catalog_comparisons_pair_the_same_parameters():
     python = {c.name: c for c in detectors.catalog_cases({"tabular"}, "python")}
     auto = {c.name: c for c in detectors.catalog_cases({"tabular"})}
-    for name in ("null", "threshold", "knn", "random"):
+    for name in (
+        "null",
+        "threshold",
+        "knn",
+        "random",
+        "adaptive_one_class_svm",
+        "online_ecod",
+        "online_ecod@window",
+        "online_ecod@hybrid",
+        "online_copod",
+        "online_copod@window",
+        "online_copod@hybrid",
+    ):
         assert auto[name].parameters == python[name].parameters
         assert python[name].factory().active_backend == "python"
     assert json.loads(python["random"].parameters)["seed"] == detectors.SEED
