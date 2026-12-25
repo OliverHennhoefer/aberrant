@@ -7,7 +7,9 @@ from typing import ClassVar, Literal
 
 import numpy as np
 
+from aberrant._utils.backend import Backend, reduction_block
 from aberrant._utils.validation import NumericEventBoundary, coerce_integer_count
+from aberrant.base._backend import BackendSupport
 from aberrant.base.model import BaseModel
 from aberrant.base.readiness import Readiness
 from aberrant.model.stat._tail_reference import (
@@ -31,7 +33,7 @@ def _positive_finite(value: object, label: str) -> float:
     return result
 
 
-class _OnlineTailDetector(BaseModel):
+class _OnlineTailDetector(BackendSupport, BaseModel):
     """Shared state and scoring for ``OnlineECOD`` and ``OnlineCOPOD``."""
 
     _pyod_variant: ClassVar[Literal["ecod", "copod"]]
@@ -48,6 +50,7 @@ class _OnlineTailDetector(BaseModel):
         warm_up: int = 64,
         aggregation: Literal["paper", "pyod"] = "paper",
         time_key: str | None = None,
+        backend: Backend = "auto",
     ) -> None:
         if memory not in ("sketch", "window", "hybrid"):
             raise ValueError("memory must be 'sketch', 'window' or 'hybrid'")
@@ -111,6 +114,7 @@ class _OnlineTailDetector(BaseModel):
         self.warm_up = warm_up
         self.aggregation = aggregation
         self.time_key = time_key
+        self._init_backend(backend)
         self._reset_state()
 
     def _reset_state(self) -> None:
@@ -138,11 +142,15 @@ class _OnlineTailDetector(BaseModel):
                 self.compression,
                 half_life=self.half_life,
                 tail_quantile=self.tail_quantile,
+                backend=self.backend,
             )
             return
         assert self.window_size is not None
         self._primary = _WindowReference(
-            n_features, self.window_size, tail_quantile=self.tail_quantile
+            n_features,
+            self.window_size,
+            tail_quantile=self.tail_quantile,
+            backend=self.backend,
         )
         if self.memory == "hybrid":
             assert self.compression is not None
@@ -151,6 +159,7 @@ class _OnlineTailDetector(BaseModel):
                 self.compression,
                 half_life=self.half_life,
                 tail_quantile=self.tail_quantile,
+                backend=self.backend,
             )
 
     def learn_one(self, x: dict[str, float]) -> None:
@@ -206,9 +215,15 @@ class _OnlineTailDetector(BaseModel):
         self, reference: _BaseReference, vector: np.ndarray
     ) -> tuple[float, np.ndarray]:
         log_left, log_right = reference.tail_log_probabilities(vector)
+        signs = reference.skew_signs(vector)
+        if self._rust is not None:
+            mode = "paper" if self.aggregation == "paper" else self._pyod_variant
+            score, terms = self._rust.aggregate_tails(
+                log_left, log_right, signs, mode, reduction_block()
+            )
+            return float(score), np.asarray(terms)
         left = -log_left
         right = -log_right
-        signs = reference.skew_signs(vector)
 
         if self.aggregation == "paper":
             # Both papers: a negative skewness selects the left tail, any other
@@ -288,6 +303,8 @@ class OnlineECOD(_OnlineTailDetector):
         aggregation: ``"paper"`` takes the largest of the left-tail,
             right-tail and skewness-corrected sums. ``"pyod"`` reproduces
             PyOD's implementation, which sums a per-feature maximum instead.
+        backend: Use Python, require Rust or select automatically for ranks,
+            centroid compression, skewness and tail aggregation.
         time_key: Event-time field to exclude from the features. Explicit
             times must be finite and non-decreasing.
 
@@ -382,6 +399,8 @@ class OnlineCOPOD(_OnlineTailDetector):
         aggregation: ``"paper"`` takes the largest of the left-tail,
             right-tail and skewness-corrected sums. ``"pyod"`` reproduces
             PyOD's implementation, which sums a per-feature maximum instead.
+        backend: Use Python, require Rust or select automatically for ranks,
+            centroid compression, skewness and tail aggregation.
         time_key: Event-time field to exclude from the features. Explicit
             times must be finite and non-decreasing.
 

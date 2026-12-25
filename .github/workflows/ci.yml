@@ -170,6 +170,9 @@ jobs:
         run: |
           uv run --locked --extra rust python -m pytest \
             tests/test_rng_rust.py \
+            tests/test_tails_rust.py \
+            tests/models/test_svm_adaptive.py \
+            tests/models/test_stat_ecdf.py \
             tests/test_baselines_rust.py \
             tests/test_stream_longevity_timeseries_deep_stat.py::test_univariate_state_stays_bounded_through_hundreds_of_turnovers \
             tests/test_statistics_rust.py \
