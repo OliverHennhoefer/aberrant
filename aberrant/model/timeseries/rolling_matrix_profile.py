@@ -30,6 +30,7 @@ class RollingMatrixProfile(_BaseRollingMatrixProfile[float, tuple[int, float, fl
             positions of the query start. Defaults to
             ``ceil(subsequence_length / 4)``. Set to
             ``subsequence_length - 1`` to require nonoverlapping matches.
+        backend: Select Python, require Rust, or use Rust when installed (auto).
 
     Notes:
         - Input contains exactly one consistently named finite numeric feature.
@@ -82,6 +83,6 @@ class RollingMatrixProfile(_BaseRollingMatrixProfile[float, tuple[int, float, fl
             return 0.0, None
         series, query, statistics, window_start = self._query(float(prepared.values[0]))
         distance, local_start = _nearest_match(
-            series, query, statistics, normalize=self.normalize
+            series, query, statistics, normalize=self.normalize, rust=self._rust
         )
         return distance, window_start + local_start

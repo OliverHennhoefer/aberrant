@@ -3,6 +3,12 @@
 from typing import Any, Self, final
 
 __all__ = [
+    "ProfileRows",
+    "profile_center",
+    "profile_transform",
+    "profile_bounds",
+    "mass_prepare",
+    "mass_minimum",
     "svm_update",
     "svm_scales",
     "svm_support",
@@ -608,3 +614,33 @@ def svm_differences(raw: Any, query: Any, mean: Any, std: Any, out: Any) -> None
 def svm_pairs(raw: Any, mean: Any, std: Any, out: Any) -> None: ...
 def svm_rho(values: Any) -> float: ...
 def svm_eviction(alpha: list[float], ages: list[float]) -> int: ...
+
+@final
+class ProfileRows:
+    def __new__(cls, width: int, capacity: int) -> Self: ...
+    def __len__(self) -> int: ...
+    def append(self, values: list[float]) -> None: ...
+    def read(self, start: int, out: Any) -> None: ...
+
+def profile_center(values: Any, out: Any, block: int) -> tuple[int, float]: ...
+def profile_transform(
+    series: Any,
+    query: Any,
+    stats: tuple[int, float, float],
+    normalize: bool,
+    out: tuple[Any, Any],
+) -> tuple[int, int, float, float]: ...
+def profile_bounds(
+    inputs: tuple[Any, Any, Any],
+    params: tuple[int, int, float, float],
+    reduction: float,
+    normalize: bool,
+    joint: bool,
+    out: tuple[Any, Any],
+) -> None: ...
+def mass_prepare(
+    series: Any, query: Any, eps: float, block: int, out: tuple[Any, Any, Any]
+) -> float | None: ...
+def mass_minimum(
+    products: Any, std: Any, query_std: float, length: int
+) -> float | None: ...

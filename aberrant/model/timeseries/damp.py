@@ -7,7 +7,9 @@ from collections import deque
 
 import numpy as np
 
+from aberrant._utils.backend import Backend, reduction_block
 from aberrant._utils.validation import coerce_finite_number
+from aberrant.base._backend import BackendSupport
 from aberrant.base.model import BaseModel
 from aberrant.base.readiness import Readiness
 from aberrant.exceptions import ValidationError
@@ -113,7 +115,7 @@ def _mass_distance_profile(
     return distances
 
 
-class DAMP(BaseModel):
+class DAMP(BackendSupport, BaseModel):
     """
     Pure-online X-Lag Amnesic Discord Aware Matrix Profile detector.
 
@@ -145,6 +147,7 @@ class DAMP(BaseModel):
         min_std: Population standard deviation at or below which a
             subsequence counts as constant and is rejected. It is absolute, so
             lower it for series on a very small scale.
+        backend: Select Python, require Rust, or use Rust when installed (auto).
 
     Notes:
         - Input must contain exactly one consistently named numeric feature.
@@ -172,6 +175,7 @@ class DAMP(BaseModel):
         x_lag: int | None = None,
         start_index: int | None = None,
         min_std: float = 1e-12,
+        backend: Backend = "auto",
     ) -> None:
         if subsequence_length < 2:
             raise ValueError("subsequence_length must be at least 2")
@@ -193,6 +197,7 @@ class DAMP(BaseModel):
         self.x_lag = resolved_x_lag
         self.start_index = resolved_start_index
         self.min_std = min_std
+        self._init_backend(backend)
 
         self._initial_search_length = _next_power_of_two(8 * self.subsequence_length)
         self._history_capacity = self.x_lag + self.subsequence_length - 1
@@ -273,6 +278,26 @@ class DAMP(BaseModel):
         series: np.ndarray,
         query: np.ndarray,
     ) -> float:
+        if self._rust is not None:
+            n, m = series.size, query.size
+            centered, padded = np.empty(n), np.empty(n)
+            deviations = np.empty(n - m + 1)
+            query_std = self._rust.mass_prepare(
+                series,
+                query,
+                self.min_std,
+                reduction_block(),
+                (centered, padded, deviations),
+            )
+            if query_std is not None:
+                # The FFT affects both the reported score and early abandonment.
+                products = np.fft.ifft(np.fft.fft(centered) * np.fft.fft(padded)).real[
+                    m - 1 : n
+                ]
+                minimum = self._rust.mass_minimum(products, deviations, query_std, m)
+                if minimum is not None:
+                    return float(minimum)
+            return float(np.min(_stable_distance_profile(series, query, self.min_std)))
         profile = _mass_distance_profile(series, query, eps=self.min_std)
         return float(np.min(profile))
 
