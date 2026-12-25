@@ -1,0 +1,335 @@
+"""Measure paired Python and Rust runs of online components.
+
+    uv run --locked --extra rust python benchmarks/tooling.py --suites forecast
+    uv run --locked --extra rust python benchmarks/tooling.py --against HEAD
+
+Each case starts with a fresh component and the same deterministic inputs.
+Time one step at a time. Compare all returned values after timing, including
+every forecast lead and spread. A differing or nonrepeatable trace fails the
+run. The detector harness supplies fresh alternating workers, revision
+isolation, confirmation rounds and sign-test intervals.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import inspect
+import json
+import pickle
+import statistics
+import sys
+import time
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from aberrant import forecast
+
+if __package__:
+    from . import detectors
+else:
+    import detectors
+
+type Step = Callable[[int], Any]
+
+
+@dataclass(frozen=True)
+class Case:
+    """One deterministic sequence of component calls."""
+
+    suite: str
+    name: str
+    build: Callable[[], Step]
+
+
+def _options(component: Callable[..., Any], backend: str) -> dict[str, Any]:
+    if "backend" in inspect.signature(component).parameters:
+        return {"backend": backend}
+    if backend != "python":
+        raise ValueError(f"{component.__name__} has no Rust implementation")
+    # Earlier revisions predate the optional backend.
+    return {}
+
+
+def _component(cls: Callable[..., Any], backend: str, *args: Any, **kwargs: Any) -> Any:
+    obj = cls(*args, **kwargs, **_options(cls, backend))
+    if getattr(obj, "active_backend", "python") != backend:
+        raise ValueError(f"{cls.__name__} did not select {backend}")
+    return obj
+
+
+def _forecast_step(model: Any, values: list[float]) -> Step:
+    def step(i: int) -> Any:
+        model.learn_one(None if i % 43 in (1, 2) else values[i])
+        return model.forecast_one()
+
+    return step
+
+
+def _score_step(
+    backend: str, values: list[float], mode: str, *, dense: bool = False
+) -> Step:
+    levels = tuple(i / 1024 for i in range(1, 1024)) if dense else (0.025, 0.5, 0.975)
+    issued = forecast.Forecast(
+        0, (1,), (0.5,), (1.5,), levels, (tuple(3 * p - 1 for p in levels),)
+    )
+    options = _options(forecast.nonconformity, backend)
+
+    def step(i: int) -> Any:
+        score = forecast.nonconformity(issued, 1, values[i], mode, alpha=0.1, **options)
+        return score, forecast.interval(issued, 1, score, mode, alpha=0.1, **options)
+
+    return step
+
+
+def _forecasts(backend: str, values: list[float]) -> Iterator[Case]:
+    for cls in (forecast.SeasonalNaive, forecast.HoltWinters):
+        for horizon in (1, 24):
+            yield Case(
+                "forecast",
+                f"{cls.__name__}@{horizon}",
+                lambda cls=cls, horizon=horizon: _forecast_step(
+                    _component(cls, backend, season_length=24, horizon=horizon), values
+                ),
+            )
+    yield Case(
+        "forecast",
+        "score_interval@cqr-dense",
+        lambda: _score_step(backend, values, "cqr", dense=True),
+    )
+    for mode in ("absolute", "scaled", "cqr"):
+        yield Case(
+            "forecast",
+            f"score_interval@{mode}",
+            lambda mode=mode: _score_step(backend, values, mode),
+        )
+
+
+def cases(backend: str, events: int) -> Iterator[Case]:
+    rng = np.random.default_rng(42)
+    values = (
+        np.sin(np.arange(events) * np.pi / 12) + rng.normal(0.0, 0.1, events)
+    ).tolist()
+    yield from _forecasts(backend, values)
+
+
+def _trace(results: list[Any]) -> str:
+    """Hash each output independently of object sharing across steps."""
+    digest = hashlib.sha256()
+    for result in results:
+        digest.update(pickle.dumps(result, protocol=5))
+    return digest.hexdigest()
+
+
+def _measure(case: Case, events: int, min_seconds: float) -> dict[str, Any]:
+    samples = []
+    first = None
+    duration = 0
+    while not samples or (
+        duration < min_seconds * 1e9 and len(samples) < detectors.MAX_RUNS
+    ):
+        step = case.build()
+        elapsed = np.empty(events, dtype=np.int64)
+        results = [None] * events
+        clock = time.perf_counter_ns
+        for i in range(events):
+            start = clock()
+            output = step(i)
+            elapsed[i] = clock() - start
+            results[i] = output
+        trace = _trace(results)
+        if first is not None and trace != first:
+            raise ValueError(f"nonrepeatable output in {case.name}")
+        first = trace
+        duration += int(elapsed.sum())
+        samples.append(elapsed)
+    rates = [events * 1e9 / int(v.sum()) for v in samples]
+    return {
+        "case": case.name,
+        "suite": case.suite,
+        "events_per_second": statistics.median(rates),
+        "p99_us": float(np.percentile(np.concatenate(samples), 99) / 1000),
+        "trace": first,
+        "runs": len(samples),
+    }
+
+
+def _select(args: argparse.Namespace) -> list[Case]:
+    suites = {s.strip() for s in args.suites.split(",")} if args.suites else set()
+    names = {s.strip() for s in args.cases.split(",")} if args.cases else set()
+    selected = [
+        c
+        for c in cases(args.backend, args.events)
+        if (not suites or c.suite in suites) and (not names or c.name in names)
+    ]
+    if len({c.name for c in selected}) != len(selected):
+        raise ValueError("benchmark case names must be unique")
+    if (
+        not selected
+        or suites - {c.suite for c in selected}
+        or names - {c.name for c in selected}
+    ):
+        raise ValueError("unknown or empty suite or case selection")
+    return selected
+
+
+def _worker(args: argparse.Namespace) -> int:
+    selected = _select(args)
+    print(
+        json.dumps({"jobs": len(selected), "environment": detectors.environment()}),
+        flush=True,
+    )
+    for line in sys.stdin:
+        request = json.loads(line)
+        row = _measure(selected[request["job"]], args.events, request["min_seconds"])
+        print(json.dumps(row), flush=True)
+    return 0
+
+
+def _summary(rows: dict[str, Any], args: argparse.Namespace) -> list[dict[str, Any]]:
+    summary = []
+    for i, job in enumerate(rows["base"][0]):
+        pair = [
+            [run[i] for run in rows[side]] + rows[side + "_extra"][i]
+            for side in ("base", "candidate")
+        ]
+        if len({(r["suite"], r["case"]) for runs in pair for r in runs}) != 1:
+            raise ValueError("benchmark workers selected different cases")
+        equal = len({r["trace"] for runs in pair for r in runs}) == 1
+        timing = detectors._timing(*pair, args)
+        rates = [
+            statistics.median(r["events_per_second"] for r in runs) for runs in pair
+        ]
+        ratio, lo, hi, direction = timing["speed"]
+        latency, lat_low, lat_high, lat_direction = timing["p99 latency"]
+        summary.append(
+            {
+                "case": job["case"],
+                "suite": job["suite"],
+                "python": rates[0],
+                "rust": rates[1],
+                "ratio": ratio,
+                "low": lo,
+                "high": hi,
+                "p99_ratio": latency,
+                "p99_low": lat_low,
+                "p99_high": lat_high,
+                "p99_direction": lat_direction,
+                "direction": direction,
+                "same": equal,
+                "rounds": len(pair[0]),
+            }
+        )
+    return summary
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--suites", default="", help="comma-separated component suites")
+    parser.add_argument("--cases", default="", help="comma-separated exact case names")
+    parser.add_argument("--events", type=int, default=3000)
+    parser.add_argument("--rounds", type=int, default=7)
+    parser.add_argument("--min-seconds", type=float, default=0.02)
+    parser.add_argument(
+        "--against", help="compare an earlier Python revision with current Rust"
+    )
+    parser.add_argument(
+        "--json", help="write every paired timing and complete-trace hash"
+    )
+    parser.add_argument(
+        "--forbid-slower",
+        action="store_true",
+        help="also fail on a confirmed loss of speed or increase in p99 latency",
+    )
+    parser.add_argument(
+        "--list",
+        action="store_true",
+        help="list matching suites and case names without running them",
+    )
+    parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--backend",
+        default="python",
+        choices=("rust", "python"),
+        help=argparse.SUPPRESS,
+    )
+    args = parser.parse_args(argv)
+    if args.rounds < 6 or args.events < 1 or not 0 <= args.min_seconds < float("inf"):
+        parser.error(
+            "need at least six rounds, positive events and a finite nonnegative minimum duration"
+        )
+    if args.worker:
+        return _worker(args)
+    try:
+        selected = _select(args)
+    except ValueError as error:
+        parser.error(str(error))
+    if args.list:
+        for case in selected:
+            print(case.suite, case.name, sep="\t")
+        return 0
+    root = Path(__file__).resolve().parent.parent
+    args.compare_backends = not args.against
+    args.memory = args.pareto = False
+    args.min_gain, args.latency_tolerance = 0.05, 0.25
+    child = [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        "--worker",
+        "--suites",
+        args.suites,
+        "--cases",
+        args.cases,
+        "--events",
+        str(args.events),
+    ]
+    commands = {
+        "base": [*child, "--backend", "python"],
+        "candidate": [*child, "--backend", "rust"],
+    }
+    rows = detectors._alternate(root, commands, args, args.min_seconds)
+    if rows is None:
+        return 2
+    checks = _summary(rows, args)
+    if args.json:
+        detectors._write_json(
+            args.json,
+            {
+                "environment": detectors.environment(),
+                "events": args.events,
+                "base": detectors._git("rev-parse", "--short", args.against)
+                if args.against
+                else detectors._candidate_id(root),
+                "candidate": detectors._candidate_id(root),
+                "rows": rows,
+                "checks": checks,
+            },
+        )
+    print(
+        "| Case | Python steps/s | Rust steps/s | Speedup | 95% interval | p99 change | Pairs | Outputs |"
+    )
+    print("| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |")
+    for item in checks:
+        print(
+            f"| {item['case']} | {item['python']:,.0f} | {item['rust']:,.0f} | {item['ratio']:.2f}× "
+            f"| {item['low']:.2f}×–{item['high']:.2f}× | {item['p99_ratio'] - 1:+.1%} "
+            f"| {item['rounds']} | {'same' if item['same'] else 'different'} |"
+        )
+    return int(
+        any(
+            not item["same"]
+            or (
+                args.forbid_slower
+                and (item["direction"] < 0 or item["p99_direction"] < 0)
+            )
+            for item in checks
+        )
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
