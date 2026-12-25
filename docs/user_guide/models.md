@@ -233,6 +233,15 @@ Primary references are linked from each class, including
 
 ### Time-series discord detection
 
+The two rolling matrix profiles and `DAMP` accept `backend="auto"`,
+`"python"` and `"rust"`. With `aberrant[rust]` installed, the default
+`"auto"` uses Rust to store rolling matrix-profile rows and screen possible
+matches. For DAMP, Rust computes the rolling deviations and reduces the
+distance profile. NumPy still computes the FFT. Both implementations
+refine ambiguous or extreme distances using the same reference operations.
+The matching index, the earliest tie and DAMP's early abandonment decisions
+are preserved. An `"auto"` checkpoint works with or without the extension.
+
 `RollingMatrixProfile` gives an exact nearest-subsequence distance on every
 event after warm-up, using only the current event and previously learned
 values. It accepts exactly one consistently named finite numeric feature.

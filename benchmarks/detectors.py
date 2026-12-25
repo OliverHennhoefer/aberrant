@@ -334,6 +334,12 @@ def _variants(model_id: str) -> list[tuple[str, dict[str, object]]]:
                 ),
             ]
         )
+    if model_id in {"rolling_matrix_profile", "multivariate_rolling_matrix_profile"}:
+        variants.append(
+            (f"{model_id}@raw", {**SERIES_PARAMS[model_id], "normalize": False})
+        )
+    if model_id == "damp":
+        variants.append((f"{model_id}@long", {"subsequence_length": 64, "x_lag": 2048}))
     if model_id in TABULAR_PARAMS:
         variants = [
             (model_id, TABULAR_PARAMS[model_id]),
