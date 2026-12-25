@@ -4,8 +4,10 @@
 //! that tests can run both side by side; they are not a public API yet.
 
 mod buffers;
+mod covariance;
 mod detectors;
 mod graph;
+mod stats;
 
 use pyo3::pymodule;
 
@@ -39,6 +41,8 @@ mod aberrant_rs {
         // `aberrant` uses this module only when the versions are equal.
         module.add("__version__", env!("CARGO_PKG_VERSION"))?;
         crate::detectors::register(module)?;
+        crate::stats::register(module)?;
+        crate::covariance::register(module)?;
         crate::graph::register(module)
     }
 

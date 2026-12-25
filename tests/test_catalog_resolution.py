@@ -144,7 +144,7 @@ def test_runtime_values_remain_buildable_but_cannot_be_fingerprinted():
                 ComponentConfig("moving_zscore", {"window_size": 8}),
                 (ComponentConfig("min_max_scaler", {"feature_range": [0, 1]}),),
             ),
-            "0b63cd9d5255d483b116e3c503685b379c707d7ba8780eb2e548905ad0f50283",
+            "4f5432f1a8f109d243bbaab55024b1ea51bdf294243a30b9f8e5a0e35008565c",
         ),
     ],
 )

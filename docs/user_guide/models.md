@@ -360,6 +360,13 @@ variance under the reference restriction.
 
 ### Statistical detectors
 
+The five moving detectors accept `backend="auto"` (the default),
+`"python"` and `"rust"`. Install `aberrant[rust]` to enable the Rust
+windows for z-scores and MAD. The multivariate detectors use Rust to
+center and scale their windows, then use the same NumPy matrix products
+and linear solvers as the Python implementation. `"auto"` checkpoints
+can resume with or without the extension.
+
 `MovingZScore` and `MovingMAD` accept exactly one feature and compare a value
 with the last `window_size` learned values. `MovingZScore` returns
 `|x - mean| / std`. `MovingMAD` returns the robust z-score
@@ -486,6 +493,11 @@ detector = ScoreEnsemble(
 | `normalize="zscore"` | Distance from the mean of the member's recent scores in standard deviations; 0 when they are all equal. Keeps how far out a score is. |
 | `combine` | `"mean"` lets members vote, `"max"` raises an alarm when any member is sure, `"median"` ignores a single member that disagrees. |
 | `warm_up` | Scores each member's history needs, after the member itself is ready, before the ensemble scores anything but 0.0. |
+
+`ScoreEnsemble(backend="rust")` runs the rolling score histories and
+normalization in Rust. Each supplied detector keeps its own backend. The
+default `"auto"` uses Rust when installed, and `"python"` always uses
+the Python histories.
 
 Every member learns every event and must take the same kind of event. An
 event costs the members' own work plus O(M W) for M members and window W.
