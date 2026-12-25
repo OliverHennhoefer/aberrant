@@ -149,10 +149,17 @@ EVENT_CAPS = {
     "random_cut_forest": 3_000,
     "rhf": 5_000,
 }
-# These need a user-supplied network or member models.
-SKIPPED = {"autoencoder", "score_ensemble"}
+# The custom autoencoder needs a user-supplied network.
+SKIPPED = {"autoencoder"}
 BASELINE_PARAMS: dict[str, dict[str, object]] = {
     "threshold": {"ceiling": 0.9, "floor": 0.1},
+    # Isolate the histories and normalization by holding member cost fixed.
+    "score_ensemble": {
+        "models": [
+            {"id": "random", "params": {"seed": seed, "backend": "python"}}
+            for seed in (SEED, SEED + 1)
+        ],
+    },
 }
 SERIES_PARAMS: dict[str, dict[str, object]] = {
     "damp": {"subsequence_length": 25},
@@ -322,6 +329,13 @@ def catalog_cases(suites: set[str], backend: str = "auto") -> list[Case]:
         variants = [
             (model_id, SERIES_PARAMS.get(model_id, BASELINE_PARAMS.get(model_id, {})))
         ]
+        if model_id == "score_ensemble":
+            variants.append(
+                (
+                    f"{model_id}@zscore",
+                    {**BASELINE_PARAMS[model_id], "normalize": "zscore"},
+                )
+            )
         if model_id in TABULAR_PARAMS:
             variants = [
                 (model_id, TABULAR_PARAMS[model_id]),

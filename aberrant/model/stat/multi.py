@@ -6,7 +6,9 @@ from itertools import chain
 
 import numpy as np
 
+from aberrant._utils.backend import Backend, reduction_block
 from aberrant._utils.validation import FeatureSchema, coerce_integer_count
+from aberrant.base._backend import BackendSupport
 from aberrant.base.model import BaseModel
 from aberrant.base.readiness import Readiness
 
@@ -77,7 +79,14 @@ def _initialize_bivariate_windows(
         window.setdefault(name, deque(maxlen=window_size))
 
 
-class _BivariateWindowModel(BaseModel):
+def _centered_covariance(rows: np.ndarray, bias: bool) -> np.ndarray:
+    """Finish np.cov on centered feature rows with NumPy's BLAS."""
+    covariance: np.ndarray = np.dot(rows, rows.T)
+    covariance *= 1.0 / (rows.shape[1] - (0 if bias else 1))
+    return covariance
+
+
+class _BivariateWindowModel(BackendSupport, BaseModel):
     """Shared bounded two-feature window state for bivariate statistical models."""
 
     def __init__(
@@ -86,6 +95,7 @@ class _BivariateWindowModel(BaseModel):
         window_size: int = 256,
         bias: bool = True,
         features: list[str] | None = None,
+        backend: Backend = "auto",
     ) -> None:
         super().__init__()
         window_size = coerce_integer_count(window_size, label="window_size")
@@ -94,6 +104,7 @@ class _BivariateWindowModel(BaseModel):
         self.features = None if features is None else list(features)
         self._schema = FeatureSchema(names=features, expected_size=2)
         self.bias = bias
+        self._init_backend(backend)
         if self._schema.names is not None:
             _initialize_bivariate_windows(
                 self.window,
@@ -120,6 +131,21 @@ class _BivariateWindowModel(BaseModel):
             self.window[name].append(float(value))
         self._schema.commit(prepared)
 
+    def _covariances(
+        self, names: tuple[str, ...], values: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Center both windows together and keep NumPy's exact dot order."""
+        assert self._rust is not None
+        x, y = self.window[names[0]], self.window[names[1]]
+        before = np.empty((2, len(x)))
+        after = np.empty((2, len(x) + 1))
+        self._rust.centered_preview(
+            x, y, (values[0], values[1]), before, after, reduction_block()
+        )
+        return _centered_covariance(before, self.bias), _centered_covariance(
+            after, self.bias
+        )
+
 
 class MovingCovariance(_BivariateWindowModel):
     """
@@ -132,6 +158,7 @@ class MovingCovariance(_BivariateWindowModel):
         window_size: Number of recent values to consider.
         bias: If False, applies Bessel correction (ddof=1).
         features: Feature names for the two variables. If None, uses the first learned names.
+        backend: Use Python, require Rust or select automatically.
 
     Raises:
         ValueError: If window_size is not positive.
@@ -165,6 +192,9 @@ class MovingCovariance(_BivariateWindowModel):
 
         if len(self.window[names[0]]) != len(self.window[names[1]]):
             raise ValueError("Window lengths must match.")
+        if self._rust is not None:
+            before, after = self._covariances(names, prepared.values)
+            return abs(float(after[0, 1]) - float(before[0, 1]))
         window_0 = _float_array(self.window[names[0]])
         window_1 = _float_array(self.window[names[1]])
 
@@ -197,6 +227,7 @@ class MovingCorrelationCoefficient(_BivariateWindowModel):
             also applied consistently to covariance and standard deviations.
         features: Explicit names for the two features. If omitted, the first
             successfully learned mapping establishes a sorted schema.
+        backend: Use Python, require Rust or select automatically.
     """
 
     def _correlation_coefficient(
@@ -211,6 +242,10 @@ class MovingCorrelationCoefficient(_BivariateWindowModel):
         if len_0 < 2:
             return 0.0
         cov_matrix = np.cov(window_0, window_1, ddof=0 if self.bias else 1)
+        return self._correlation(cov_matrix)
+
+    @staticmethod
+    def _correlation(cov_matrix: np.ndarray) -> float:
         var_0 = float(cov_matrix[0, 0])
         var_1 = float(cov_matrix[1, 1])
         if var_0 <= 0.0 or var_1 <= 0.0:
@@ -230,6 +265,9 @@ class MovingCorrelationCoefficient(_BivariateWindowModel):
         names = self._schema.names
         if names is None or not self.readiness.ready:
             return 0.0
+        if self._rust is not None:
+            before, after = self._covariances(names, prepared.values)
+            return abs(self._correlation(after) - self._correlation(before))
         window_0 = _float_array(self.window[names[0]])
         window_1 = _float_array(self.window[names[1]])
         score_0 = np.append(window_0, prepared.values[0])
@@ -240,7 +278,7 @@ class MovingCorrelationCoefficient(_BivariateWindowModel):
         return abs(corr_coeff_diff)
 
 
-class MovingMahalanobisDistance(BaseModel):
+class MovingMahalanobisDistance(BackendSupport, BaseModel):
     """Score squared Mahalanobis distance from a recent reference window.
 
     The score uses the retained observations' feature mean and covariance
@@ -254,6 +292,7 @@ class MovingMahalanobisDistance(BaseModel):
             use sample normalization when false.
         features: Explicit feature order. If omitted, the first successfully
             learned mapping establishes a sorted schema.
+        backend: Use Python, require Rust or select automatically.
     """
 
     def __init__(
@@ -262,6 +301,7 @@ class MovingMahalanobisDistance(BaseModel):
         window_size: int = 256,
         bias: bool = True,
         features: list[str] | None = None,
+        backend: Backend = "auto",
     ) -> None:
         """Initialize the bounded multivariate window."""
         window_size = coerce_integer_count(window_size, label="window_size")
@@ -270,6 +310,7 @@ class MovingMahalanobisDistance(BaseModel):
         self.features = None if features is None else list(features)
         self._schema = FeatureSchema(names=features)
         self.bias = bias
+        self._init_backend(backend)
         self._cached_decomp: (
             tuple[np.ndarray, float, float, np.ndarray, np.ndarray | None] | None
         ) = None
@@ -337,6 +378,19 @@ class MovingMahalanobisDistance(BaseModel):
         if cached is not None:
             return cached
         previous_points = _window_rows(self.window, n_features)
+        if self._rust is not None:
+            origin = previous_points[0].copy()
+            offset_factor, scale, means = self._rust.center_window(
+                previous_points, reduction_block()
+            )
+            if scale == 0.0:
+                cached = (origin, 1.0, 0.0, origin, None)
+                self._cached_decomp = cached
+                return cached
+            cov_matrix = _centered_covariance(previous_points.T, self.bias)
+            return self._factor(
+                origin, offset_factor, scale, np.asarray(means), cov_matrix
+            )
         origin = previous_points[0]
         if np.all(previous_points == origin):
             # Preserve the absolute 1e-6 covariance floor for constant windows,
@@ -358,6 +412,18 @@ class MovingMahalanobisDistance(BaseModel):
         scaled_points = offsets / scale
 
         cov_matrix = np.atleast_2d(np.cov(scaled_points, rowvar=False, bias=self.bias))
+        return self._factor(
+            origin, offset_factor, scale, np.mean(scaled_points, axis=0), cov_matrix
+        )
+
+    def _factor(
+        self,
+        origin: np.ndarray,
+        offset_factor: float,
+        scale: float,
+        mean: np.ndarray,
+        cov_matrix: np.ndarray,
+    ) -> tuple[np.ndarray, float, float, np.ndarray, np.ndarray | None]:
         eigenvalues = np.linalg.eigvalsh(cov_matrix)
         if eigenvalues[0] <= 1e-12 * eigenvalues[-1]:
             regularization = 1e-6 * float(np.trace(cov_matrix)) / len(cov_matrix)
@@ -366,7 +432,6 @@ class MovingMahalanobisDistance(BaseModel):
         # Solving through a positive-definite factor yields a squared norm,
         # avoiding unstable explicit inverses and negative squared distances.
         factor = np.linalg.cholesky(cov_matrix)
-        mean = np.mean(scaled_points, axis=0)
         cached = (origin, offset_factor, scale, mean, factor)
         self._cached_decomp = cached
         return cached
@@ -385,16 +450,20 @@ class MovingMahalanobisDistance(BaseModel):
             whitened = (values - origin) / 1e-3
             return whitened, whitened, whitened
 
-        with np.errstate(over="ignore"):
-            query_offset = values * offset_factor - origin * offset_factor
-        scaled_query = query_offset / scale
-        overflowed = np.isinf(query_offset)
-        if np.any(overflowed):
-            scaled_query[overflowed] = (
-                values[overflowed] * offset_factor / scale
-                - origin[overflowed] * offset_factor / scale
-            )
-        diff = scaled_query - mean
+        if self._rust is not None:
+            diff = values.copy()
+            self._rust.query_difference(diff, origin, offset_factor, scale, mean)
+        else:
+            with np.errstate(over="ignore"):
+                query_offset = values * offset_factor - origin * offset_factor
+            scaled_query = query_offset / scale
+            overflowed = np.isinf(query_offset)
+            if np.any(overflowed):
+                scaled_query[overflowed] = (
+                    values[overflowed] * offset_factor / scale
+                    - origin[overflowed] * offset_factor / scale
+                )
+            diff = scaled_query - mean
         whitened = np.linalg.solve(factor, diff)
         weighted = np.linalg.solve(factor.T, whitened) if compute_weighted else None
         return diff, whitened, weighted

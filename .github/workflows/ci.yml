@@ -171,6 +171,10 @@ jobs:
           uv run --locked --extra rust python -m pytest \
             tests/test_rng_rust.py \
             tests/test_baselines_rust.py \
+            tests/test_statistics_rust.py \
+            tests/models/test_ensemble.py \
+            tests/models/test_stat_moving.py \
+            tests/models/test_stat_multi.py \
             tests/test_detector_benchmarks.py \
             tests/test_rng.py \
             tests/test_asd_rust.py \
