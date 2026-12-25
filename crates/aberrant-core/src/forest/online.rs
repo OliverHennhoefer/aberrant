@@ -122,11 +122,12 @@ impl Node {
 }
 
 fn union_into(target_min: &mut [f64], target_max: &mut [f64], min: &[f64], max: &[f64]) {
+    // NumPy keeps the incoming bound on ties, including signed zeros.
     for d in 0..target_min.len() {
-        if min[d] < target_min[d] {
+        if min[d] <= target_min[d] {
             target_min[d] = min[d];
         }
-        if max[d] > target_max[d] {
+        if max[d] >= target_max[d] {
             target_max[d] = max[d];
         }
     }
@@ -1102,7 +1103,9 @@ impl OnlineIsolationForest {
             total += (depth as f64) + adj;
         }
         let mean_depth = total / (self.trees.len() as f64);
-        Ok(2.0_f64.powf(-mean_depth / self.normalization_factor))
+        Ok(super::isolation_score(
+            -mean_depth / self.normalization_factor,
+        ))
     }
 
     /// Export learned state in the portable layout shared with Python.

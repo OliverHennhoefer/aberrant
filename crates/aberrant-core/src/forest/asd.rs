@@ -442,7 +442,7 @@ impl ASDIsolationForest {
             }
         }
         let average_path = total / (self.roots.len() as f64);
-        Ok(2.0_f64.powf(-average_path / self.c_n))
+        Ok(super::isolation_score(-average_path / self.c_n))
     }
 
     /// Export learned state in the portable layout shared with Python.

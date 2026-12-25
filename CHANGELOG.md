@@ -236,6 +236,10 @@ Semantic Versioning.
 
 ### Fixed
 
+- Python and Rust now use the same scalar logarithm for Mondrian split
+  times. Mondrian and Online isolation forests keep the same signed zeros
+  in tree bounds. Rust isolation forests use Python's exponentiation
+  rounding for scores.
 - `MondrianIsolationForest` keeps the `subspace_size` it was built with.
   Learning used to lower it to the number of features, so `reset()` and
   `clone()` after a narrow stream sampled too few features from a wider one.

@@ -27,7 +27,10 @@ def test_restored_single_feature_window_can_evict(source, monkeypatch):
     for x in (2.0, 4.0, 8.0):
         restored.learn_one({"x": x})
         model.learn_one({"x": x})
-        assert restored.score_one({"x": 3.0}) == model.score_one({"x": 3.0})
+        assert restored._export_state() == model._export_state()
+        score_sequences.assert_scores_close(
+            restored.score_one({"x": 3.0}), model.score_one({"x": 3.0})
+        )
 
 
 def _events(
@@ -58,7 +61,7 @@ def test_recorded_cases_match_python(case: dict[str, Any]) -> None:
 
     py_scores = score_sequences.score_then_learn(py_model, events)
     rs_scores = score_sequences.score_then_learn(rs_model, events)
-    np.testing.assert_allclose(rs_scores, py_scores, rtol=1e-14, atol=0)
+    score_sequences.assert_scores_close(rs_scores, py_scores)
     assert rs_model.n_points == py_model.n_points
     assert rs_model.readiness == py_model.readiness
     assert rs_model._export_state() == py_model._export_state()
@@ -87,20 +90,18 @@ def test_diverse_streams_match_python(
     for event in events:
         py_score = py_model.score_one(event)
         rs_score = rs_model.score_one(event)
-        if kind == "normal":
-            assert rs_score == py_score
-        else:
-            np.testing.assert_allclose(rs_score, py_score, rtol=1e-13, atol=0)
+        score_sequences.assert_scores_close(rs_score, py_score)
         py_model.learn_one(event)
         rs_model.learn_one(event)
         assert rs_model.n_points == py_model.n_points
         assert rs_model.readiness == py_model.readiness
+        assert rs_model._export_state() == py_model._export_state()
 
 
 @pytest.mark.parametrize("stop", [0, 1, 5, 16, 35])
 @pytest.mark.parametrize("source_backend", ["python", "rust"])
 @pytest.mark.parametrize("distance", ["euclidean", "manhattan"])
-def test_cross_backend_pickles_continue_identically(
+def test_cross_backend_pickles_preserve_state(
     stop: int,
     source_backend: str,
     distance: str,
@@ -130,10 +131,14 @@ def test_cross_backend_pickles_continue_identically(
             restored = pickle.loads(blob)
             assert restored.active_backend == "python"
 
+    assert restored._export_state() == orig._export_state()
     for event in events[stop:]:
-        assert restored.score_one(event) == orig.score_one(event)
+        score_sequences.assert_scores_close(
+            restored.score_one(event), orig.score_one(event)
+        )
         orig.learn_one(event)
         restored.learn_one(event)
+        assert restored._export_state() == orig._export_state()
         assert restored.n_points == orig.n_points
 
 
@@ -172,3 +177,18 @@ def test_import_state_rejects_corrupted_state(target_backend: str) -> None:
     bad_uninit = {"dim": None, "window": np.zeros(2, dtype="<f8").tobytes()}
     with pytest.raises(ValueError):
         model._import_state(bad_uninit)
+
+
+def test_tied_distances_preserve_window_across_eviction():
+    # Sorting just the ties, sorting the whole window and using arrival
+    # order can give different sums for these non-uniform neighborhoods.
+    python = LocalOutlierFactor(k=3, window_size=31, backend="python")
+    rust = LocalOutlierFactor(k=3, window_size=31, backend="rust")
+    for i in range(120):
+        x = {"a": i % 7 + 0.1, "b": i % 3 + 0.2}
+        score_sequences.assert_scores_close(rust.score_one(x), python.score_one(x))
+        python.learn_one(x)
+        rust.learn_one(x)
+        if i == 64:
+            rust = pickle.loads(pickle.dumps(rust))
+        assert rust._export_state() == python._export_state()

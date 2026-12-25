@@ -5,9 +5,10 @@
 
 Each case starts with a fresh component and the same deterministic inputs.
 Time one step at a time. Compare all returned values after timing, including
-every forecast lead and spread. A differing or nonrepeatable trace fails the
-run. The detector harness supplies fresh alternating workers, revision
-isolation, confirmation rounds and sign-test intervals.
+every forecast lead and spread. Require exact repeats and forecast traces.
+Detector scores and attribution values may differ by floating-point rounding.
+The detector harness supplies fresh alternating workers, revision isolation,
+confirmation rounds and sign-test intervals.
 """
 
 from __future__ import annotations
@@ -28,6 +29,8 @@ from typing import Any
 import numpy as np
 
 from aberrant import forecast
+from aberrant.model.distance import LocalOutlierFactor
+from aberrant.model.sketch import LODA
 
 if __package__:
     from . import detectors
@@ -109,12 +112,38 @@ def _forecasts(backend: str, values: list[float]) -> Iterator[Case]:
         )
 
 
+def _lof_ties(backend: str, events: int) -> Step:
+    model = _component(LocalOutlierFactor, backend, k=3, window_size=31)
+    rows = [{"a": i % 7 + 0.1, "b": i % 3 + 0.2} for i in range(events)]
+
+    def step(i: int) -> float:
+        score = model.score_one(rows[i])
+        model.learn_one(rows[i])
+        return score
+
+    return step
+
+
+def _loda_attribution(backend: str, events: int, width: int = 8) -> Step:
+    model = _component(LODA, backend, seed=7)
+    values = np.random.default_rng(42).standard_normal((events + model.warm_up, width))
+    names = [f"f{i}" for i in range(width)]
+    rows = [dict(zip(names, row, strict=True)) for row in values.tolist()]
+    for row in rows[: model.warm_up]:
+        model.learn_one(row)
+    queries = rows[model.warm_up :]
+    return lambda i: model.attribute_one(queries[i])
+
+
 def cases(backend: str, events: int) -> Iterator[Case]:
     rng = np.random.default_rng(42)
     values = (
         np.sin(np.arange(events) * np.pi / 12) + rng.normal(0.0, 0.1, events)
     ).tolist()
     yield from _forecasts(backend, values)
+    yield Case("parity", "lof@ties", lambda: _lof_ties(backend, events))
+    yield Case("parity", "loda@attribute", lambda: _loda_attribution(backend, events))
+    yield Case("parity", "loda@256", lambda: _loda_attribution(backend, events, 256))
 
 
 def _trace(results: list[Any]) -> str:
@@ -125,7 +154,9 @@ def _trace(results: list[Any]) -> str:
     return digest.hexdigest()
 
 
-def _measure(case: Case, events: int, min_seconds: float) -> dict[str, Any]:
+def _measure(
+    case: Case, events: int, min_seconds: float, *, include_scores: bool = False
+) -> dict[str, Any]:
     samples = []
     first = None
     duration = 0
@@ -148,7 +179,7 @@ def _measure(case: Case, events: int, min_seconds: float) -> dict[str, Any]:
         duration += int(elapsed.sum())
         samples.append(elapsed)
     rates = [events * 1e9 / int(v.sum()) for v in samples]
-    return {
+    row = {
         "case": case.name,
         "suite": case.suite,
         "events_per_second": statistics.median(rates),
@@ -156,6 +187,9 @@ def _measure(case: Case, events: int, min_seconds: float) -> dict[str, Any]:
         "trace": first,
         "runs": len(samples),
     }
+    if include_scores and case.suite == "parity":
+        row["scores"] = results
+    return row
 
 
 def _select(args: argparse.Namespace) -> list[Case]:
@@ -185,7 +219,12 @@ def _worker(args: argparse.Namespace) -> int:
     )
     for line in sys.stdin:
         request = json.loads(line)
-        row = _measure(selected[request["job"]], args.events, request["min_seconds"])
+        row = _measure(
+            selected[request["job"]],
+            args.events,
+            request["min_seconds"],
+            include_scores=request["include_scores"],
+        )
         print(json.dumps(row), flush=True)
     return 0
 
@@ -199,7 +238,9 @@ def _summary(rows: dict[str, Any], args: argparse.Namespace) -> list[dict[str, A
         ]
         if len({(r["suite"], r["case"]) for runs in pair for r in runs}) != 1:
             raise ValueError("benchmark workers selected different cases")
-        equal = len({r["trace"] for runs in pair for r in runs}) == 1
+        exact = len({r["trace"] for runs in pair for r in runs}) == 1
+        repeatable = all(len({r["trace"] for r in runs}) == 1 for runs in pair)
+        equal = repeatable and pair[1][0].get("close_scores", exact)
         timing = detectors._timing(*pair, args)
         rates = [
             statistics.median(r["events_per_second"] for r in runs) for runs in pair
@@ -221,6 +262,7 @@ def _summary(rows: dict[str, Any], args: argparse.Namespace) -> list[dict[str, A
                 "p99_direction": lat_direction,
                 "direction": direction,
                 "same": equal,
+                "exact": exact,
                 "rounds": len(pair[0]),
             }
         )
@@ -314,10 +356,11 @@ def main(argv: list[str] | None = None) -> int:
     )
     print("| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |")
     for item in checks:
+        outputs = "same" if item["exact"] else "close"
         print(
             f"| {item['case']} | {item['python']:,.0f} | {item['rust']:,.0f} | {item['ratio']:.2f}× "
             f"| {item['low']:.2f}×–{item['high']:.2f}× | {item['p99_ratio'] - 1:+.1%} "
-            f"| {item['rounds']} | {'same' if item['same'] else 'different'} |"
+            f"| {item['rounds']} | {outputs if item['same'] else 'different'} |"
         )
     return int(
         any(

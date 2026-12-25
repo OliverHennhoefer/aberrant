@@ -36,6 +36,9 @@ def test_comparison_rejects_mismatched_traces():
     }
     args = tooling.argparse.Namespace(min_gain=0.05, latency_tolerance=0.25)
     assert tooling._summary(rows, args)[0]["same"] is False
+    # A close first pair cannot hide a nonrepeatable candidate.
+    rows["candidate"][0] = [{**row, "trace": "c", "close_scores": True}]
+    assert tooling._summary(rows, args)[0]["same"] is False
 
 
 def test_tooling_workers_pair_both_implementations(tmp_path):
@@ -45,7 +48,7 @@ def test_tooling_workers_pair_both_implementations(tmp_path):
         tooling.main(
             [
                 "--cases",
-                "SeasonalNaive@24",
+                "SeasonalNaive@24,lof@ties,loda@attribute",
                 "--events",
                 "112",
                 "--rounds",
@@ -59,7 +62,8 @@ def test_tooling_workers_pair_both_implementations(tmp_path):
         == 0
     )
     data = json.loads(path.read_text())
-    assert data["checks"][0]["same"]
+    assert all(check["same"] for check in data["checks"])
+    assert data["checks"][0]["exact"]
     assert data["checks"][0]["case"] == "SeasonalNaive@24"
     assert len(data["rows"]["base"]) == len(data["rows"]["candidate"]) == 6
 
@@ -104,3 +108,28 @@ def test_latency_loss_is_visible_even_without_a_speed_change(monkeypatch):
     rows["candidate"] = [[{**row, "suite": "different"}]] * 7
     with pytest.raises(ValueError, match="different cases"):
         tooling.main(["--suites", "forecast"])
+
+
+@pytest.mark.parametrize("name", ["lof@ties", "loda@attribute", "loda@256"])
+def test_scoring_parity_benchmarks_use_fitted_models(name):
+    pytest.importorskip("aberrant_rs")
+
+    def outputs(backend):
+        case = next(c for c in tooling.cases(backend, 120) if c.name == name)
+        step = case.build()
+        return [step(i) for i in range(120)]
+
+    results = outputs("python")
+    if name == "lof@ties":
+        assert any(score > 0.0 for score in results)
+    else:
+        assert len(results[0]) == (256 if name == "loda@256" else 8)
+        assert any(v != 0.0 for v in results[0].values())
+    assert tooling.detectors.scores_close(outputs("rust"), results)
+
+
+def test_scoring_parity_requires_exact_feature_names_and_order():
+    scores = [{"a": 1.0, "b": 0.0}]
+    assert tooling.detectors.scores_close([{"a": 1.0 + 2e-16, "b": 0.0}], scores)
+    assert not tooling.detectors.scores_close([{"b": 0.0, "a": 1.0}], scores)
+    assert not tooling.detectors.scores_close([{"a": 1.0, "c": 0.0}], scores)
