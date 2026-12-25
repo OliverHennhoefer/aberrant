@@ -52,19 +52,30 @@ class _UnivariateWindow(BackendSupport, BaseModel):
         self._init_backend(backend)
         self._native: Any = None
         self._feature: str | None = None
-        self._window: deque[float] = deque()
+        self._values: deque[float] = deque()
+
+    @property
+    def _window(self) -> deque[float]:
+        """Learned values in arrival order, including native window evictions."""
+        return self._values if self._native is None else deque(self._native.recent)
 
     def __getstate__(self) -> dict[str, Any]:
         state = super().__getstate__()
         state.pop("_native", None)
-        if self._native is not None:
-            state["_window"] = deque(self._native.recent)
+        state.pop("_values")
+        state["_window"] = self._window
         return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        # Keep the original checkpoint layout for both implementations.
+        restored = state.copy()
+        restored["_values"] = restored.pop("_window")
+        super().__setstate__(restored)
 
     @property
     def n_samples_seen(self) -> int:
         """Number of values in the window."""
-        return len(self._window) if self._native is None else len(self._native)
+        return len(self._values) if self._native is None else len(self._native)
 
     @property
     def readiness(self) -> Readiness:
@@ -86,9 +97,9 @@ class _UnivariateWindow(BackendSupport, BaseModel):
         feature, value = self._value(x)
         self._feature = feature
         evicted = (
-            self._window.popleft() if len(self._window) == self.window_size else None
+            self._values.popleft() if len(self._values) == self.window_size else None
         )
-        self._window.append(value)
+        self._values.append(value)
         return value, evicted
 
 
@@ -131,9 +142,9 @@ class MovingZScore(_UnivariateWindow):
         if self._rust is not None:
             self._native = self._rust.RollingMoments(min(self.window_size, maxsize))
             self._native.restore(
-                list(self._window), self._mean, self._m2, self._updates
+                list(self._values), self._mean, self._m2, self._updates
             )
-            self._window = deque()
+            self._values = deque()
 
     def __getstate__(self) -> dict[str, Any]:
         state = super().__getstate__()
@@ -155,17 +166,17 @@ class MovingZScore(_UnivariateWindow):
         value, evicted = self._push(x)
         self._updates += 1
         if self._updates >= self.window_size:
-            values = np.fromiter(self._window, dtype=np.float64)
+            values = np.fromiter(self._values, dtype=np.float64)
             self._mean = float(values.mean())
             self._m2 = float(((values - self._mean) ** 2).sum())
             self._updates = 0
             return
         if evicted is not None:
-            count = len(self._window) - 1
+            count = len(self._values) - 1
             delta = evicted - self._mean
             self._mean -= delta / count
             self._m2 -= delta * (evicted - self._mean)
-        count = len(self._window)
+        count = len(self._values)
         delta = value - self._mean
         self._mean += delta / count
         self._m2 += delta * (value - self._mean)
@@ -177,7 +188,7 @@ class MovingZScore(_UnivariateWindow):
             return 0.0
         if self._native is not None:
             return float(self._native.score(value, self.min_std))
-        count = len(self._window)
+        count = len(self._values)
         std = math.sqrt(max(self._m2, 0.0) / count)
         return abs(value - self._mean) / max(std, self.min_std)
 
@@ -226,8 +237,8 @@ class MovingMAD(_UnivariateWindow):
         self._native = None
         if self._rust is not None:
             self._native = self._rust.ScoreWindow(min(self.window_size, maxsize), True)
-            self._native.extend(list(self._window))
-            self._window = deque()
+            self._native.extend(list(self._values))
+            self._values = deque()
             self._sorted = []
 
     def __getstate__(self) -> dict[str, Any]:
