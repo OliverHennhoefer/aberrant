@@ -125,6 +125,20 @@ Timings are noisy on shared machines: run nothing else meanwhile, and treat
 functions, but cProfile inflates code that makes many small Python calls.
 The repository needs uv 0.12.18 or later.
 
+### Retained allocations
+
+The bounded forest and distance fixtures use a standalone interpreter so
+`tracemalloc` cannot include test-runner traffic. Each JSON line records
+traced bytes after 1,500 and 3,000 learned events and the difference.
+A positive difference below 64 KiB allows for bounded topology changes.
+The measurement covers Python allocations, including calls to other
+libraries. Use a separate heap profiler to investigate native storage.
+
+```bash
+uv run --locked python -m benchmarks.retention --backend python
+uv run --locked --extra rust python -m benchmarks.retention --backend rust
+```
+
 ## Randomness
 
 Every seeded draw goes through `aberrant._utils.rng.Rng`, never through

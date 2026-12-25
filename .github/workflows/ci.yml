@@ -170,6 +170,7 @@ jobs:
         run: |
           uv run --locked --extra rust python -m pytest \
             tests/test_rng_rust.py \
+            tests/test_stream_longevity_forests_distance.py::test_bounded_models_retained_python_allocations_plateau \
             tests/test_timeseries_rust.py \
             tests/models/test_timeseries_*.py \
             tests/integration/test_timeseries_*matrix_profile.py \
