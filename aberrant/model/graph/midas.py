@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import hashlib
 import math
+from types import ModuleType
+from typing import Any
 
 import numpy as np
 
+from aberrant._utils.backend import Backend
 from aberrant._utils.rng import Rng
-from aberrant._utils.validation import EdgeEventBoundary, coerce_integer_count
-from aberrant.base.model import BaseModel
+from aberrant._utils.validation import coerce_integer_count
 from aberrant.base.readiness import Readiness
+from aberrant.model.graph._base import EdgeModel
 
 
 class _CountMinSketch:
@@ -74,7 +77,7 @@ class _CountMinSketch:
         self.table *= factor
 
 
-class MIDAS(BaseModel):
+class MIDAS(EdgeModel):
     """
     MIDAS or MIDAS-R detector for dynamic edge streams.
 
@@ -114,6 +117,10 @@ class MIDAS(BaseModel):
         use_relational: Use MIDAS-R endpoint sketches and decayed current
             counts. ``False`` selects the edge-only NormalCore.
         seed: Seed for model-local sketch hash generation.
+        backend: ``"auto"`` uses Rust when the matching ``aberrant-rs`` is
+            installed and Python otherwise. ``"python"`` always uses Python.
+            ``"rust"`` requires ``aberrant[rust]`` and raises ``ImportError``
+            if it is unavailable.
 
     References:
         Bhatia, S., Hooi, B., Yoon, M., Shin, K., & Faloutsos, C. (2020).
@@ -134,14 +141,13 @@ class MIDAS(BaseModel):
         warm_up: int = 0,
         use_relational: bool = True,
         seed: int | None = None,
+        backend: Backend = "auto",
     ) -> None:
         n_hashes = coerce_integer_count(n_hashes, label="n_hashes", minimum=1)
         sketch_width = coerce_integer_count(
             sketch_width, label="sketch_width", minimum=1
         )
         warm_up = coerce_integer_count(warm_up, label="warm_up", minimum=0)
-        if not (0.0 < time_decay_factor <= 1.0):
-            raise ValueError("time_decay_factor must be in (0, 1]")
 
         self.source_key = source_key
         self.destination_key = destination_key
@@ -152,42 +158,81 @@ class MIDAS(BaseModel):
         self.warm_up = warm_up
         self.use_relational = use_relational
         self.seed = seed
+        self.backend = backend
 
-        self._reset_state()
+        self._reset_state(seed)
 
-    def _new_sketch_pair(self) -> tuple[_CountMinSketch, _CountMinSketch]:
+    def _new_sketch_pair(self, rng: Rng) -> tuple[_CountMinSketch, _CountMinSketch]:
         current = _CountMinSketch(
             rows=self.n_hashes,
             cols=self.sketch_width,
-            rng=self._rng,
+            rng=rng,
         )
         return current, current.empty_copy()
 
-    def _reset_state(self) -> None:
-        self._boundary = EdgeEventBoundary(
-            source_key=self.source_key,
-            destination_key=self.destination_key,
-            time_key=self.time_key,
-        )
-        self._rng = Rng(self.seed)
-        self._edge_current, self._edge_total = self._new_sketch_pair()
+    def _init_sketches(self, rng: Rng, rust: ModuleType | None) -> None:
+        if rust is not None:
+            self._rust = rust.MIDAS(
+                n_hashes=self.n_hashes,
+                sketch_width=self.sketch_width,
+                time_decay_factor=self.time_decay_factor,
+                use_relational=bool(self.use_relational),
+                seed=rng.key[0],
+            )
+            return
+        self._edge_current, self._edge_total = self._new_sketch_pair(rng)
 
         self._source_current: _CountMinSketch | None = None
         self._source_total: _CountMinSketch | None = None
         self._destination_current: _CountMinSketch | None = None
         self._destination_total: _CountMinSketch | None = None
         if self.use_relational:
-            self._source_current, self._source_total = self._new_sketch_pair()
-            self._destination_current, self._destination_total = self._new_sketch_pair()
+            self._source_current, self._source_total = self._new_sketch_pair(rng)
+            self._destination_current, self._destination_total = self._new_sketch_pair(
+                rng
+            )
 
-        self._current_bucket: int | None = None
-        self._first_bucket: int | None = None
-        self._samples_seen = 0
+    def _sketch_pairs(self) -> list[tuple[_CountMinSketch, _CountMinSketch]]:
+        pairs = [(self._edge_current, self._edge_total)]
+        if self.use_relational:
+            assert self._source_current is not None and self._source_total is not None
+            assert (
+                self._destination_current is not None
+                and self._destination_total is not None
+            )
+            pairs.extend(
+                [
+                    (self._source_current, self._source_total),
+                    (self._destination_current, self._destination_total),
+                ]
+            )
+        return pairs
 
-    @property
-    def n_samples_seen(self) -> int:
-        """Number of observed samples processed via learn_one."""
-        return self._samples_seen
+    def _export_python(self) -> dict[str, Any]:
+        pairs = self._sketch_pairs()
+        return {
+            "current": b"".join(
+                c.table.astype("<f8", copy=False).tobytes() for c, _ in pairs
+            ),
+            "total": b"".join(
+                t.table.astype("<f8", copy=False).tobytes() for _, t in pairs
+            ),
+        }
+
+    def _import_python(self, state: dict[str, Any]) -> None:
+        pairs = self._sketch_pairs()
+        shape = (len(pairs), self.n_hashes, self.sketch_width)
+        current = np.frombuffer(state["current"], dtype="<f8").reshape(shape)
+        total = np.frombuffer(state["total"], dtype="<f8").reshape(shape)
+        if not (
+            np.all(current >= 0)
+            and np.all(current <= total)
+            and np.isfinite(total).all()
+        ):
+            raise ValueError("Invalid MIDAS state: inconsistent sketch counts")
+        for i, (c, t) in enumerate(pairs):
+            c.table[:] = current[i]
+            t.table[:] = total[i]
 
     @staticmethod
     def _integer_bytes(value: int) -> bytes:
@@ -217,19 +262,13 @@ class MIDAS(BaseModel):
             + int(dst).to_bytes(8, byteorder="little", signed=True)
         )
 
-    def _time_index(self, bucket: int) -> int:
-        if self._first_bucket is None:
-            return 1
-        return bucket - self._first_bucket + 1
+    def _payloads(self, src: int, dst: int) -> tuple[bytes, bytes, bytes]:
+        edge = self._edge_payload(src, dst)
+        if not self.use_relational:
+            return edge, b"", b""
+        return edge, self._source_payload(src), self._destination_payload(dst)
 
-    def _rollover_for_learning(self, bucket: int) -> None:
-        if self._current_bucket is None:
-            self._current_bucket = bucket
-            self._first_bucket = bucket
-            return
-        if bucket == self._current_bucket:
-            return
-
+    def _rollover_sketches(self) -> None:
         if self.use_relational:
             self._edge_current.decay(self.time_decay_factor)
             if (
@@ -240,7 +279,6 @@ class MIDAS(BaseModel):
                 self._destination_current.decay(self.time_decay_factor)
         else:
             self._edge_current.clear()
-        self._current_bucket = bucket
 
     @staticmethod
     def _compute_score(current: float, total: float, time_index: int) -> float:
@@ -299,11 +337,12 @@ class MIDAS(BaseModel):
         """Ready once ``warm_up`` edges have been learned."""
         return Readiness.after(self._samples_seen, self.warm_up)
 
-    def learn_one(self, x: dict[str, float]) -> None:
-        """Update detector state with one edge."""
-        event = self._boundary.preview(x)
-        bucket, src, dst = event.bucket, event.source, event.destination
-        self._rollover_for_learning(bucket)
+    def _learn_edge(self, src: int, dst: int, rollover: bool) -> None:
+        if self._rust is not None:
+            self._rust.learn_edge(*self._payloads(src, dst), rollover)
+            return
+        if rollover:
+            self._rollover_sketches()
         self._update_pair(
             self._edge_current,
             self._edge_total,
@@ -327,9 +366,6 @@ class MIDAS(BaseModel):
                 self._destination_payload(dst),
             )
 
-        self._samples_seen += 1
-        self._boundary.commit(event)
-
     def score_one(self, x: dict[str, float]) -> float:
         """Preview the candidate-inclusive MIDAS or MIDAS-R score."""
         event = self._boundary.preview(x)
@@ -337,8 +373,19 @@ class MIDAS(BaseModel):
         if self._samples_seen < self.warm_up:
             return 0.0
 
-        rollover = self._current_bucket is not None and bucket > self._current_bucket
+        rollover = self._rollover(bucket)
         time_index = self._time_index(bucket)
+        if self._rust is not None:
+            payloads = self._payloads(src, dst)
+            if time_index > 1e150:
+                return float(
+                    self._rust.score_long_gap(
+                        *payloads, rollover, 1 / time_index, math.log(time_index)
+                    )
+                )
+            return float(
+                self._rust.score_edge(*payloads, rollover, time_index, time_index - 1)
+            )
         scores = [
             self._candidate_score(
                 self._edge_current,

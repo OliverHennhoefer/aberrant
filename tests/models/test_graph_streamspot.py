@@ -190,6 +190,7 @@ class TestStreamSpot(unittest.TestCase):
 
     def test_graph_state_is_bounded(self) -> None:
         model = self.create_model(
+            backend="python",
             edge_type_key=None,
             shingle_size=1,
             max_graphs=5,
@@ -211,7 +212,7 @@ class TestStreamSpot(unittest.TestCase):
 
     def test_eviction_drops_the_least_recently_seen_graph(self) -> None:
         model = self.create_model(
-            edge_type_key=None, max_graphs=8, n_clusters=2, warm_up=1
+            backend="python", edge_type_key=None, max_graphs=8, n_clusters=2, warm_up=1
         )
         rng = np.random.default_rng(4)
         last_seen: dict[float, int] = {}

@@ -13,8 +13,10 @@ aberrant stays pure Python and uses this module when it is installed in the
 same version. All forest detectors (`ASDIsolationForest`, `HalfSpaceTrees`,
 `MondrianIsolationForest`, `OnlineIsolationForest`, `RHF`, `RandomCutForest`,
 and `XStream`), the non-FAISS distance detectors (`CellNeighborhoodDetector`,
-`LocalOutlierFactor`, and `SDOStream`), and all sketch detectors (`LODA`,
-`MStream`, and `RSHash`) then run in Rust and reproduce their Python models
+`LocalOutlierFactor`, and `SDOStream`), the sketch detectors (`LODA`,
+`MStream`, and `RSHash`), and the graph detectors (`AnoEdgeL`, `ISCONNA`,
+`MIDAS`, and `StreamSpot`) then run in Rust and reproduce their Python models
 (bit for bit on arithmetic scores, and up to last-bit `log`/`pow` rounding
-otherwise). Nothing else changes: the models keep their API, and their
-pickles load with or without this package.
+otherwise). Models using the default `backend="auto"` can resume from
+pickles with or without this package. Explicit `backend="rust"` requires
+the matching package when creating or restoring a model.
