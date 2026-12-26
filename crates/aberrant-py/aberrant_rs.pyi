@@ -3,6 +3,12 @@
 from typing import Any, Self, final
 
 __all__ = [
+    "kalman_ratios",
+    "kalman_tangents",
+    "kalman_correct",
+    "kalman_predict",
+    "kalman_scales",
+    "finite_arrays",
     "ForecastPath",
     "echo_drive",
     "echo_readout",
@@ -906,3 +912,30 @@ class ForecastPath:
 
 def echo_drive(projected: Any, inputs: Any, biases: Any, u: float) -> None: ...
 def echo_readout(state: Any, driven: Any, leak: float, u: float, out: Any) -> None: ...
+def kalman_ratios(
+    params: tuple[Any, Any],
+    derivatives: tuple[Any, Any],
+    innovation: tuple[float, float, float],
+    options: tuple[float, float, float, float],
+    out: tuple[Any, Any],
+) -> None: ...
+def kalman_tangents(
+    tangents: tuple[Any, Any],
+    derivatives: tuple[Any, Any, Any],
+    m: Any,
+    innovation: tuple[float, float, float],
+    out: tuple[Any, Any],
+) -> None: ...
+def kalman_correct(
+    prior: tuple[Any, Any], m: Any, error: float, f: float, out: tuple[Any, Any]
+) -> None: ...
+def kalman_predict(matrix: Any, noise: Any, groups: list[int] | None) -> None: ...
+def kalman_scales(
+    projected: Any,
+    leads: Any,
+    paths: Any,
+    options: tuple[float, float],
+    block: int,
+    out: Any,
+) -> None: ...
+def finite_arrays(arrays: tuple[Any, ...]) -> bool: ...

@@ -215,3 +215,14 @@ def test_recursive_cases_compare_every_forecast_lead():
         for i in range(105):
             issued = step(i)
         assert len(issued.mean) == int(case.name.split("@")[1])
+
+
+def test_kalman_cases_reach_a_fitted_model():
+    cases = [c for c in tooling.cases("python", 105) if c.suite == "kalman"]
+    assert len(cases) == 4
+    for case in cases:
+        step = case.build()
+        for i in range(105):
+            issued = step(i)
+        assert issued is not None
+        assert len(issued.mean) == (24 if "seasonal" in case.name else 1)
