@@ -10,6 +10,7 @@ mod detectors;
 mod drift;
 mod forecast;
 mod graph;
+mod sequence;
 mod stats;
 mod svm;
 mod tails;
@@ -57,6 +58,7 @@ mod aberrant_rs {
         crate::forecast::register(module)?;
         crate::drift::register(module)?;
         crate::transform::register(module)?;
+        crate::sequence::register(module)?;
         crate::graph::register(module)
     }
 

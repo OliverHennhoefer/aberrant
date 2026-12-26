@@ -13,6 +13,7 @@ pub mod forecast;
 pub mod forest;
 pub mod graph;
 pub mod rng;
+pub mod sequence;
 pub mod sketch;
 pub mod stats;
 pub mod svm;

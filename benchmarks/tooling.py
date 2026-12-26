@@ -212,6 +212,66 @@ def _transforms(backend: str, values: list[float]) -> Iterator[Case]:
     yield Case("transform", "RandomProjection@init", prepare)
 
 
+def _sequence_step(component: Any, values: list[float]) -> Step:
+    rows = [{"x": v + 2.0, "y": 0.5 * v + 3.0, "z": v * 2.0} for v in values]
+
+    def step(i: int) -> Any:
+        x = rows[i]
+        component.learn_one(x)
+        return component.transform_one(x)
+
+    return step
+
+
+def _sequences(backend: str, values: list[float]) -> Iterator[Case]:
+    settings = [
+        (transform.Lags, "Lags", {"lags": [1, 4, 12, 24]}),
+        (transform.Difference, "Difference", {"lag": 12}),
+        (
+            transform.Difference,
+            "Difference@percent",
+            {"kind": "percent", "apply_to": ["x", "y"]},
+        ),
+        (transform.ExponentialSmoother, "ExponentialSmoother", {}),
+        (transform.Deseasonalize, "Deseasonalize", {"season_length": 24}),
+        (transform.Despike, "Despike", {"window_size": 64}),
+    ]
+    for name in (
+        "sum",
+        "mean",
+        "std",
+        "min",
+        "max",
+        "range",
+        "median",
+        "quantile",
+        "iqr",
+        "mad",
+        "slope",
+        "zscore",
+        "robust_zscore",
+        "rank",
+        "rms",
+        "skewness",
+        "kurtosis",
+    ):
+        settings.append(
+            (
+                transform.RollingStatistic,
+                f"RollingStatistic@{name}",
+                {"window_size": 64, "statistic": name, "quantile": 0.91},
+            )
+        )
+    for cls, label, options in settings:
+        yield Case(
+            "sequence",
+            label,
+            lambda cls=cls, options=options: _sequence_step(
+                _component(cls, backend, **options), values
+            ),
+        )
+
+
 def cases(backend: str, events: int) -> Iterator[Case]:
     rng = np.random.default_rng(42)
     values = (
@@ -223,6 +283,7 @@ def cases(backend: str, events: int) -> Iterator[Case]:
     yield Case("parity", "loda@256", lambda: _loda_attribution(backend, events, 256))
     yield from _drift(backend, values)
     yield from _transforms(backend, values)
+    yield from _sequences(backend, values)
 
 
 def _trace(results: list[Any]) -> str:

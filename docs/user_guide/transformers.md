@@ -180,6 +180,13 @@ stage rejects an event. See the standalone
 
 ## Sequences
 
+The six sequence transformers also support `backend="auto"`, `"rust"`
+and `"python"`. Both implementations accept and return the same tuples
+and double arrays for `step`. Applications can resume a state from either
+backend. During `learn_one` a rejected feature leaves the other histories
+unchanged. Use `python benchmarks/tooling.py --suites sequence` to compare
+all 17 rolling statistics and the other sequence transformations.
+
 Point detectors score each event as if it had no past. On a series that
 follows its past, they score the level unless a step before them carries
 time. The sequence transformers do that, one feature at a time: `Lags` adds
