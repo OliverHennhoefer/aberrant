@@ -3,6 +3,9 @@
 from typing import Any, Self, final
 
 __all__ = [
+    "ForecastPath",
+    "echo_drive",
+    "echo_readout",
     "regression_histogram",
     "regression_split",
     "regression_scale",
@@ -888,3 +891,18 @@ def regression_histogram(
 def regression_split(
     stats: Any, totals: Any, total: float, minimum: float, epsilon: float, tau: float
 ) -> tuple[int, int, list[float], list[float]] | None: ...
+
+@final
+class ForecastPath:
+    def __new__(
+        cls,
+        lags: tuple[int, ...],
+        coefficients: tuple[tuple[int, float], ...],
+        values: list[float],
+        lagged: list[float],
+    ) -> Self: ...
+    def design(self, out: Any) -> None: ...
+    def advance(self, step: float) -> float: ...
+
+def echo_drive(projected: Any, inputs: Any, biases: Any, u: float) -> None: ...
+def echo_readout(state: Any, driven: Any, leak: float, u: float, out: Any) -> None: ...
