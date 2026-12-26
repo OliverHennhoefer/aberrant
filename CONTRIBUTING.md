@@ -56,7 +56,9 @@ uv run python -m pytest tests/integration -m benchmark -q
 `benchmarks/detectors.py` measures catalog detectors on tabular and time
 series data by default. Add `--suites graph` for the four graph detectors
 on discrete edge streams, or `--suites tabular,series,graph` for all three
-suites. To measure a Rust port, include `--extra rust` in `uv run`.
+suites. Use `--suites deep` for the separate PyTorch wrapper benchmark with
+a seeded network, SGD and a mean squared error loss. Include both
+`--extra dl` and `--extra rust` for that comparison. To measure a Rust port, include `--extra rust` in `uv run`.
 
 Use `--compare-backends` for a paired comparison from the same checkout.
 It requires the extension and pins the two workers to `python` and `rust`.

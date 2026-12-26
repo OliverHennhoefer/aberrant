@@ -51,7 +51,7 @@ editing this file. The ``tabular`` suite runs every tabular detector at its
 defaults (with ``seed=42`` where it takes one) on all features, except for the
 few overrides in ``TABULAR_PARAMS``. The ``series``
 suite runs the univariate, bivariate and matrix-profile detectors on the first
-one or two features. Graph detectors have a separate opt-in suite.
+one or two features. Graph detectors and the PyTorch wrapper have separate opt-in suites.
 A few slow detectors stream fewer events. ``EVENT_CAPS`` lists them.
 
 Every case scores and then learns each event of a fresh model, warm-up
@@ -85,6 +85,10 @@ correlated features, every injected anomaly kind, no download); any
 ``aberrant.datasets.Dataset`` name, such as ``shuttle`` or ``http``, replays
 that dataset. Every stream is min-max scaled to ``[0, 1]`` with its global
 ranges before the clock starts, because Half-Space Trees expects that range.
+
+``--suites deep`` trains a fresh seeded PyTorch VanillaAutoencoder with SGD
+and mean squared error, in float32 and float64. It takes the input width
+from each stream. Torch is imported only for this suite.
 
 ``--suites graph`` replays the same labels on discrete edges. The first
 two scaled features give 128 possible vertex IDs each. A one-feature
@@ -149,8 +153,6 @@ EVENT_CAPS = {
     "random_cut_forest": 3_000,
     "rhf": 5_000,
 }
-# The custom autoencoder needs a user-supplied network.
-SKIPPED = {"autoencoder"}
 BASELINE_PARAMS: dict[str, dict[str, object]] = {
     "threshold": {"ceiling": 0.9, "floor": 0.1},
     # Isolate the histories and normalization by holding member cost fixed.
@@ -263,7 +265,7 @@ class Case:
     name: str
     library: str
     parameters: str
-    factory: Callable[[], Any]
+    factory: Callable[..., Any]
     n_features: int | None = None  # None keeps every feature
     max_events: int | None = None
     input_kind: str = "dict"  # "row" for PySAD's fit_score_partial
@@ -306,6 +308,52 @@ def _model(model_id: str, params: dict[str, Any], backend: str) -> Any:
     return model
 
 
+def _deep_cases(backend: str) -> list[Case]:
+    """Supply a reproducible architecture, optimizer and loss for the PyTorch wrapper."""
+
+    def make(width: int, dtype: str) -> Any:
+        from torch import nn, optim  # noqa: PLC0415
+
+        from aberrant.model.deep import VanillaAutoencoder  # noqa: PLC0415
+
+        net = VanillaAutoencoder(input_size=width, seed=SEED)
+        if dtype == "float64":
+            net = net.double()
+        return _model(
+            "autoencoder",
+            {
+                "model": net,
+                "optimizer": optim.SGD(net.parameters(), lr=0.01),
+                "criterion": nn.MSELoss(),
+            },
+            backend,
+        )
+
+    return [
+        Case(
+            "deep",
+            name,
+            "aberrant",
+            json.dumps(
+                {
+                    "architecture": "VanillaAutoencoder",
+                    "seed": SEED,
+                    "dtype": dtype,
+                    "optimizer": "SGD",
+                    "lr": 0.01,
+                    "loss": "MSELoss",
+                },
+                sort_keys=True,
+            ),
+            lambda width=8, dtype=dtype: make(width, dtype),
+        )
+        for name, dtype in (
+            ("autoencoder", "float32"),
+            ("autoencoder@double", "float64"),
+        )
+    ]
+
+
 def _variants(model_id: str) -> list[tuple[str, dict[str, object]]]:
     """Exercise different memory and normalization policies separately."""
     variants = [
@@ -345,14 +393,25 @@ def _variants(model_id: str) -> list[tuple[str, dict[str, object]]]:
             (model_id, TABULAR_PARAMS[model_id]),
             (f"{model_id}@defaults", {}),
         ]
+    if model_id == "online_autoencoder_ensemble":
+        variants.append(
+            (
+                f"{model_id}@adaptive",
+                {
+                    **TABULAR_PARAMS[model_id],
+                    "max_ae_size": 3,
+                    "adaptive_after_warm_up": True,
+                },
+            )
+        )
     return variants
 
 
 def catalog_cases(suites: set[str], backend: str = "auto") -> list[Case]:
     """Create deterministic cases for all catalog detectors in the given suites."""
-    cases = []
+    cases = _deep_cases(backend) if "deep" in suites else []
     for model_id in MODEL_CATALOG:
-        if model_id in SKIPPED:
+        if model_id == "autoencoder":
             continue
         event_kind = capabilities_of(model_id).event_kind.value
         if event_kind == "tabular" and model_id not in TIME_SERIES_IDS:
@@ -541,7 +600,9 @@ def run_once(
     Returns the model, the scores, the nanoseconds each event took, and the
     number of events learned when the model first reported itself ready.
     """
-    model = case.factory()
+    model = (
+        case.factory(stream.rows.shape[1]) if case.suite == "deep" else case.factory()
+    )
     n_events = len(stream.labels)
     scores = np.empty(n_events, dtype=np.float64)
     elapsed = np.empty(n_events, dtype=np.int64)
@@ -1474,7 +1535,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="pair Python and Rust from this checkout, using the --against timing and parity checks",
     )
     parser.add_argument(
-        "--suites", default="tabular,series", help="tabular, series, graph"
+        "--suites",
+        default="tabular,series",
+        help="tabular, series, graph, deep (PyTorch)",
     )
     parser.add_argument(
         "--cases", default="", help="comma-separated catalog ids or names to keep"

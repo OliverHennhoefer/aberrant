@@ -83,3 +83,20 @@ def test_old_numpy_only_knn_cannot_be_mislabeled_as_rust(monkeypatch):
     assert detectors._model("knn", {}, "python").backend == "numpy"
     with pytest.raises(ValueError, match="no Rust"):
         detectors._model("knn", {}, "rust")
+
+
+@pytest.mark.parametrize("name", ["autoencoder", "autoencoder@double"])
+def test_deep_benchmark_adapts_to_stream_width_and_replays_seed(name):
+    torch = pytest.importorskip("torch")
+    cases = {case.name: case for case in detectors.catalog_cases({"deep"}, "python")}
+    state = torch.random.get_rng_state().clone()
+    case = cases[name]
+    stream = detectors.make_stream("synthetic", 2500).head(8, 3)
+    model, scores, _, _ = detectors.run_once(case, stream)
+    assert model.active_backend == "python"
+    assert model.model.input_size == 3
+    assert (model.x_tensor.dtype == torch.float64) == name.endswith("@double")
+    assert torch.equal(state, torch.random.get_rng_state())
+    assert detectors.fingerprint(scores) == detectors.fingerprint(
+        detectors.run_once(case, stream)[1]
+    )

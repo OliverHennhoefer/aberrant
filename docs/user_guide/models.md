@@ -469,7 +469,13 @@ if available and `backend="python"` always uses the Python implementation.
 
 ### Reconstruction detectors
 
-`OnlineAutoencoderEnsemble` is NumPy-backed and available in the base install.
+`OnlineAutoencoderEnsemble` uses NumPy in the base install. With
+`aberrant[rust]`, `backend="auto"` uses Rust for feature moments, correlation
+grouping, seeded initialization draws, residual scaling and staged weight
+updates. NumPy still computes the matrix products, activation and norm.
+The same seed selects the same feature groups and initial weights.
+Use `"python"` to select the original implementation or `"rust"` to require
+the extension.
 It has three observable phases:
 
 1. `feature_map_warm_up`: collect correlation statistics for that many
@@ -489,6 +495,12 @@ the authors' normalized denoising implementation. The source method is
 `Architecture`, a PyTorch optimizer, and a reconstruction loss. It has no
 built-in warm-up policy; `score_one` returns the supplied criterion's loss and
 `learn_one` performs one optimizer step.
+
+This wrapper accepts the same `backend` choices. Rust can convert float32
+inputs and check dense CPU float32 or float64 loss and gradient tensors for
+overflow. PyTorch handles other tensor types and devices, the network, loss,
+autograd and optimizer in both implementations. The `dl` extra is required
+even when `backend="rust"` is selected.
 
 ### Combining detectors
 

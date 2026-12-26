@@ -5,6 +5,7 @@
 
 mod buffers;
 mod covariance;
+mod deep;
 mod detectors;
 mod graph;
 mod stats;
@@ -49,6 +50,7 @@ mod aberrant_rs {
         crate::tails::register(module)?;
         crate::svm::register(module)?;
         crate::timeseries::register(module)?;
+        crate::deep::register(module)?;
         crate::graph::register(module)
     }
 

@@ -5,11 +5,15 @@ from __future__ import annotations
 import math
 from copy import deepcopy
 from dataclasses import dataclass
+from types import ModuleType
+from typing import Protocol
 
 import numpy as np
 
+from aberrant._utils.backend import Backend, reduction_block, rust_module
 from aberrant._utils.rng import Rng
 from aberrant._utils.validation import FeatureSchema, coerce_integer_count
+from aberrant.base._backend import BackendSupport
 from aberrant.base.model import BaseModel
 from aberrant.base.readiness import Readiness
 
@@ -24,8 +28,20 @@ def _finite_array(values: np.ndarray, label: str) -> np.ndarray:
     return values
 
 
-def _rmse(error: np.ndarray) -> float:
+def _rmse(
+    error: np.ndarray,
+    *,
+    rust: ModuleType | None = None,
+    gradient: np.ndarray | None = None,
+) -> float:
     """Avoid squaring unscaled residuals when the RMSE is representable."""
+    if rust is not None:
+        # The residual is a fresh array. Rust normalizes it in place after
+        # computing the optional gradient from the unscaled values.
+        scale = rust.kitnet_residual(error, gradient)
+        if scale == 0.0:
+            return 0.0
+        return float(np.linalg.norm(error) / math.sqrt(error.size) * scale)
     _finite_array(error, "residual")
     scale = float(np.max(np.abs(error)))
     if scale == 0.0:
@@ -44,6 +60,14 @@ class _AutoencoderUpdate:
     b2: np.ndarray
 
 
+class _Initializer(Protocol):
+    """Uniform weight draws supplied by the ensemble or an existing caller."""
+
+    def uniform(
+        self, *, low: float, high: float, size: tuple[int, int]
+    ) -> np.ndarray: ...
+
+
 @dataclass
 class _NumpyAutoencoder:
     """Single-hidden-layer online autoencoder trained with SGD."""
@@ -51,7 +75,7 @@ class _NumpyAutoencoder:
     input_dim: int
     hidden_dim: int
     learning_rate: float
-    rng: Rng
+    rng: _Initializer
 
     def __post_init__(self) -> None:
         if self.input_dim <= 0:
@@ -76,6 +100,13 @@ class _NumpyAutoencoder:
         )
         self.b2 = np.zeros(self.input_dim, dtype=np.float64)
 
+    @property
+    def _rust(self) -> ModuleType | None:
+        # Subnetworks follow their own portable generator after a restore.
+        if isinstance(self.rng, Rng) and self.rng.active_backend == "rust":
+            return rust_module()
+        return None
+
     def _forward(self, x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Run a forward pass and return hidden/output vectors."""
         hidden_linear = self.w1 @ x + self.b1
@@ -87,7 +118,7 @@ class _NumpyAutoencoder:
         """Compute RMSE reconstruction error without updating parameters."""
         _, output = self._forward(x)
         error = output - x
-        return _rmse(error)
+        return _rmse(error, rust=self._rust)
 
     def learn(self, x: np.ndarray) -> float:
         """Update parameters on one sample and return RMSE."""
@@ -99,6 +130,20 @@ class _NumpyAutoencoder:
         """Compute a complete finite training step without changing parameters."""
         hidden, output = self._forward(x)
         error = output - x
+        rust = self._rust
+        if rust is not None:
+            grad_output = np.empty_like(error)
+            rmse = _rmse(error, rust=rust, gradient=grad_output)
+            grad_hidden = self.w2.T @ grad_output
+            w1, b1 = np.empty_like(self.w1), np.empty_like(self.b1)
+            w2, b2 = np.empty_like(self.w2), np.empty_like(self.b2)
+            rust.kitnet_propose(
+                (self.w1, self.b1, self.w2, self.b2),
+                (x, hidden, grad_output, grad_hidden),
+                self.learning_rate,
+                (w1, b1, w2, b2),
+            )
+            return _AutoencoderUpdate(rmse, w1, b1, w2, b2)
         rmse = _rmse(error)
 
         # 0.5 * mean squared error -> gradient: (output - x) / input_dim
@@ -128,7 +173,7 @@ class _NumpyAutoencoder:
         self.w2, self.b2 = update.w2, update.b2
 
 
-class OnlineAutoencoderEnsemble(BaseModel):
+class OnlineAutoencoderEnsemble(BackendSupport, BaseModel):
     """
     Online anomaly detector using an ensemble of lightweight autoencoders.
 
@@ -168,8 +213,9 @@ class OnlineAutoencoderEnsemble(BaseModel):
             capped below the input width.
         adaptive_after_warm_up: Continue training on calls to ``learn_one``
             after the model reaches the ready phase.
-        seed: Seed for model-local NumPy generators. ``None`` selects
+        seed: Seed for model-local generators. ``None`` selects
             nondeterministic generator initialization.
+        backend: Select Python, require Rust, or use Rust when installed (auto).
 
     References:
         Mirsky, Y., Doitshman, T., Elovici, Y., & Shabtai, A. (2018).
@@ -188,6 +234,7 @@ class OnlineAutoencoderEnsemble(BaseModel):
         hidden_ratio: float = 0.75,
         adaptive_after_warm_up: bool = False,
         seed: int | None = None,
+        backend: Backend = "auto",
     ) -> None:
         max_ae_size = coerce_integer_count(max_ae_size, label="max_ae_size", minimum=1)
         feature_map_warm_up = coerce_integer_count(
@@ -208,12 +255,13 @@ class OnlineAutoencoderEnsemble(BaseModel):
         self.hidden_ratio = hidden_ratio
         self.adaptive_after_warm_up = adaptive_after_warm_up
         self.seed = seed
+        self._init_backend(backend)
 
         self._reset_state()
 
     def _reset_state(self) -> None:
         """Reset learned state while preserving hyperparameters."""
-        self.rng = Rng(self.seed)
+        self.rng = Rng(self.seed, backend=self.backend)
         self._schema = FeatureSchema()
         self._phase = _PHASE_FEATURE_MAP
 
@@ -247,6 +295,17 @@ class OnlineAutoencoderEnsemble(BaseModel):
             previous_sum, previous_sq = self._sum, self._sum_sq
             previous_cross = self._sum_cross
 
+        if self._rust is not None:
+            next_state = (
+                np.empty_like(previous_sum),
+                np.empty_like(previous_sq),
+                np.empty_like(previous_cross),
+            )
+            self._rust.kitnet_preview(
+                x_vec, (previous_sum, previous_sq, previous_cross), next_state
+            )
+            return next_state
+
         with np.errstate(over="ignore", invalid="ignore"):
             total = _finite_array(previous_sum + x_vec, "feature sum")
             squared = _finite_array(previous_sq + x_vec * x_vec, "feature moment")
@@ -264,6 +323,14 @@ class OnlineAutoencoderEnsemble(BaseModel):
     ) -> list[np.ndarray]:
         """Build feature groups from absolute Pearson correlations."""
         count = float(samples)
+        if self._rust is not None:
+            indices = self._rust.kitnet_groups(
+                (total, squared, cross),
+                count,
+                min(self.max_ae_size, total.size),
+                reduction_block(),
+            )
+            return [np.asarray(group, dtype=np.int32) for group in indices]
         means = total / count
         variances = (squared / count) - (means * means)
         variances = np.clip(variances, 1e-12, None)
@@ -317,7 +384,7 @@ class OnlineAutoencoderEnsemble(BaseModel):
     def _spawn_rng(parent: Rng) -> Rng:
         """Spawn a deterministic child RNG from model RNG state."""
         seed = int(parent.integers(0, np.iinfo(np.int32).max))
-        return Rng(seed)
+        return Rng(seed, backend=parent.backend)
 
     def _create_detector(
         self, groups: list[np.ndarray], rng: Rng

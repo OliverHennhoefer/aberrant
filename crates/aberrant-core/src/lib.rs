@@ -6,6 +6,7 @@
 //! [`forest::random_cut`].
 
 mod blake2b;
+pub mod deep;
 pub mod distance;
 pub mod forest;
 pub mod graph;

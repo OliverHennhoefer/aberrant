@@ -2,17 +2,20 @@
 
 from itertools import chain
 
+import numpy as np
 import torch
 from torch import nn, optim
 
+from aberrant._utils.backend import Backend
 from aberrant._utils.validation import FeatureSchema, PreparedFeatures
+from aberrant.base._backend import BackendSupport
 from aberrant.base.model import BaseModel
 from aberrant.model.deep._architecture import Architecture
 
 AutoencoderLoss = nn.MSELoss | nn.L1Loss | nn.SmoothL1Loss | nn.HuberLoss
 
 
-class Autoencoder(BaseModel):
+class Autoencoder(BackendSupport, BaseModel):
     """
     Online autoencoder for anomaly detection.
 
@@ -29,6 +32,9 @@ class Autoencoder(BaseModel):
         model: The neural network architecture (encoder-decoder).
         optimizer: PyTorch optimizer for training.
         criterion: Loss function for reconstruction error.
+        backend: Select Python, require Rust, or select automatically for CPU
+            data conversion and finite checks. The supplied PyTorch components
+            still own the forward pass, automatic differentiation and training.
 
     Examples:
         ```python
@@ -51,8 +57,10 @@ class Autoencoder(BaseModel):
         model: Architecture,
         optimizer: optim.Optimizer,
         criterion: AutoencoderLoss,
+        backend: Backend = "auto",
     ) -> None:
         super().__init__()
+        self._init_backend(backend)
         self.model = model
         self.criterion = criterion
         self.optimizer = optimizer
@@ -100,11 +108,11 @@ class Autoencoder(BaseModel):
         self.optimizer.zero_grad(set_to_none=True)
         output = self.model(x_tensor)
         loss = self.criterion(output, x_tensor)
-        if not torch.isfinite(loss).all():
+        if not self._finite(loss):
             raise OverflowError("Autoencoder loss exceeds the model's numeric range")
         loss.backward()
         for parameter in self.model.parameters():
-            if parameter.grad is not None and not torch.isfinite(parameter.grad).all():
+            if parameter.grad is not None and not self._finite(parameter.grad):
                 self.optimizer.zero_grad(set_to_none=True)
                 raise OverflowError("Autoencoder gradient exceeds the numeric range")
         self.optimizer.step()
@@ -132,12 +140,29 @@ class Autoencoder(BaseModel):
         with torch.no_grad():
             output = self.model(x_tensor)
             loss = self.criterion(output, x_tensor)
-        if not torch.isfinite(loss).all():
+        if not self._finite(loss):
             raise OverflowError("Autoencoder loss exceeds the model's numeric range")
         return float(loss.item())
 
-    @staticmethod
-    def _fill_tensor(prepared: PreparedFeatures, tensor: torch.Tensor) -> None:
+    def _finite(self, tensor: torch.Tensor) -> bool:
+        """Check dense CPU tensors through a read-only view, keeping device checks on device."""
+        if (
+            self._rust is not None
+            and tensor.device.type == "cpu"
+            and tensor.layout == torch.strided
+            and tensor.dtype in (torch.float32, torch.float64)
+            and not tensor.is_neg()
+            and not tensor.is_conj()
+        ):
+            view = tensor.detach().numpy()
+            if view.ndim == 0:
+                view = view.reshape(1)
+            if tensor.dtype == torch.float32:
+                return bool(self._rust.tensor_finite_f32(view))
+            return bool(self._rust.tensor_finite_f64(view))
+        return bool(torch.isfinite(tensor).all())
+
+    def _fill_tensor(self, prepared: PreparedFeatures, tensor: torch.Tensor) -> None:
         """
         Efficiently convert dictionary to tensor without creating intermediate tensors.
 
@@ -145,6 +170,17 @@ class Autoencoder(BaseModel):
             prepared: Validated feature values in stable schema order.
             tensor: Pre-allocated tensor to fill (modified in-place).
         """
+        if (
+            self._rust is not None
+            and tensor.device.type == "cpu"
+            and tensor.dtype == torch.float32
+        ):
+            # Convert outside the live tensor and let PyTorch own the copy
+            # and its autograd version counter.
+            typed = np.empty(prepared.values.size, dtype=np.float32)
+            self._rust.tensor_input_f32(prepared.values, typed)
+            tensor[0].copy_(torch.from_numpy(typed))
+            return
         tensor[0].copy_(torch.as_tensor(prepared.values, device=tensor.device))
-        if not torch.isfinite(tensor).all():
+        if not self._finite(tensor):
             raise OverflowError("Input exceeds the autoencoder tensor's numeric range")
