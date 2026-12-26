@@ -291,7 +291,8 @@ class _WindowReference(_BaseReference):
         self._ranks: Any = None
         if self._rust is not None:
             self._ranks = self._rust.TailWindow([[] for _ in range(n_features)])
-        self._arrivals = np.empty((window_size, n_features), dtype=np.float64)
+        # Checkpoints include every row, even before the window fills.
+        self._arrivals = np.zeros((window_size, n_features), dtype=np.float64)
         self._count = 0
         self._head = 0
         self._evictions = 0
@@ -455,8 +456,9 @@ class _SketchReference(_BaseReference):
 
         empty = _Centroids.empty()
         self._centroids: list[_Centroids] = [empty] * n_features
-        self._buffer = np.empty((buffer_size, n_features), dtype=np.float64)
-        self._buffer_weights = np.empty(buffer_size, dtype=np.float64)
+        # Both full arrays are serialized before the first merge.
+        self._buffer = np.zeros((buffer_size, n_features), dtype=np.float64)
+        self._buffer_weights = np.zeros(buffer_size, dtype=np.float64)
         self._buffered = 0
         self._rebuild_query()
 

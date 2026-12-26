@@ -152,6 +152,26 @@ def test_scoring_and_explaining_never_change_state(params: dict) -> None:
     assert pickle.dumps(model) == before
 
 
+def test_partial_checkpoints_zero_unused_storage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Make the contents of any uninitialized storage predictable.
+    with monkeypatch.context() as patch:
+        patch.setattr(np, "empty", lambda shape, **kw: np.full(shape, 7.0, **kw))
+        window = _WindowReference(2, 4, backend="auto")
+        sketch = _SketchReference(2, 150, buffer_size=4, backend="auto")
+    row = np.array([3.0, -2.0])
+    window.learn(row)
+    sketch.learn(row)
+
+    restored, digest = pickle.loads(pickle.dumps((window, sketch)))
+    expected = np.zeros((4, 2))
+    expected[0] = row
+    np.testing.assert_array_equal(restored._arrivals, expected)
+    np.testing.assert_array_equal(digest._buffer, expected)
+    np.testing.assert_array_equal(digest._buffer_weights, [1.0, 0.0, 0.0, 0.0])
+
+
 def test_scoring_before_learning_does_not_lock_the_schema() -> None:
     model = OnlineECOD()
     assert model.score_one({"a": 1.0}) == 0.0
