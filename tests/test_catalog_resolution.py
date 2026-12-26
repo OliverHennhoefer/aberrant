@@ -173,6 +173,31 @@ def test_canonical_fingerprint_ignores_backend():
     assert built._terminal.backend == "python"
 
 
+@pytest.mark.parametrize(
+    ("nested", "numpy_digest", "faiss_digest"),
+    [
+        (
+            False,
+            "c33f49a2cb5143049385eb3fba1ce488c233b4355f93fbddd6d39e0e700c426e",
+            "bc7cfe963a4be619bc5e594bc936f671acee48b783c027f3ddd35990a1307557",
+        ),
+        (
+            True,
+            "552865f4e52193e61d1532c1c814e08705052321ce7c596e2a1d3de82464e5f1",
+            "ffcb257586693c5ac2472bf360fae39edae75ad17e0ba5fea4d31f906bf44c9c",
+        ),
+    ],
+)
+def test_knn_preserves_legacy_fingerprints(nested, numpy_digest, faiss_digest):
+    for backend in (None, "auto", "numpy", "python", "rust", "faiss"):
+        model = ComponentConfig("knn", {"backend": backend} if backend else {})
+        if nested:
+            models = [model.as_dict(), ComponentConfig("null").as_dict()]
+            model = ComponentConfig("score_ensemble", {"models": models})
+        expected = faiss_digest if backend == "faiss" else numpy_digest
+        assert DetectorConfig(model).fingerprint() == expected
+
+
 class AnnotatedParameters:
     def __init__(
         self,

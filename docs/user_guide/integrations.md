@@ -191,9 +191,14 @@ available for direct construction, but are intentionally rejected by
 
 `config.normalized()` validates parameter types and materializes constructor
 defaults. The fingerprint is a SHA-256 digest of that canonical configuration,
-so omitting a default and specifying it explicitly produce the same value. It
-is useful checkpoint metadata, but it is not a serialization format for learned
-model state and does not replace the package version in a checkpoint envelope.
+so omitting a default and specifying it explicitly produce the same value.
+The execution choices `auto`, `python` and `rust` share a fingerprint. For KNN
+they also share the original `numpy` fingerprint. FAISS uses float32 distances
+and retains its own fingerprint, even inside an ensemble. The normalized
+configuration still records the requested backend.
+
+Store the fingerprint alongside the package version and learned model state
+in a checkpoint envelope.
 
 ## Enforce an event schema
 
