@@ -7,9 +7,12 @@ from bisect import bisect_left, bisect_right, insort
 from collections import deque
 from collections.abc import Iterator, Sequence
 from contextlib import ExitStack, contextmanager
-from typing import Literal, cast
+from sys import maxsize
+from typing import Any, Literal, cast
 
+from aberrant._utils.backend import Backend
 from aberrant._utils.validation import coerce_integer_count
+from aberrant.base._backend import BackendSupport
 from aberrant.base.model import BaseModel
 from aberrant.base.protocols import ModelProtocol, TransactionalLearnerProtocol
 from aberrant.base.readiness import Readiness, ReadinessUnit
@@ -28,6 +31,9 @@ class _History:
         self.keep_ordered = keep_ordered
         self.recent: deque[float] = deque()
         self.ordered: list[float] = []
+
+    def __len__(self) -> int:
+        return len(self.recent)
 
     def add(self, score: float) -> None:
         if len(self.recent) == self.size:
@@ -58,7 +64,7 @@ class _History:
         return (score - mean) / spread if spread > 0 else 0.0
 
 
-class ScoreEnsemble(BaseModel):
+class ScoreEnsemble(BackendSupport, BaseModel):
     """Combine the scores of several detectors on one scale.
 
     Every member learns every event. Each member's score is put on a common
@@ -85,6 +91,8 @@ class ScoreEnsemble(BaseModel):
         window_size: Learned scores each member's normalization keeps.
         warm_up: Learned scores each member needs before the ensemble scores,
             at most ``window_size``.
+        backend: Select Python, Rust or automatic selection for the score
+            histories and normalization. Members retain their own backends.
     """
 
     def __init__(
@@ -95,6 +103,7 @@ class ScoreEnsemble(BaseModel):
         combine: Combination = "mean",
         window_size: int = 1000,
         warm_up: int = 50,
+        backend: Backend = "auto",
     ) -> None:
         if isinstance(models, str | bytes) or not isinstance(models, Sequence):
             raise TypeError("models must be a sequence of detectors")
@@ -116,12 +125,36 @@ class ScoreEnsemble(BaseModel):
         self.warm_up = coerce_integer_count(warm_up, label="warm_up")
         if self.warm_up > self.window_size:
             raise ValueError("warm_up must be at most window_size")
-        keep_ordered = normalize == "rank"
-        self._histories = [
-            _History(self.window_size, keep_ordered=keep_ordered) for _ in members
-        ]
+        self._init_backend(backend)
+        self._histories = [self._history() for _ in members]
         self._scored: tuple[dict[str, float], list[float | None]] | None = None
         self._seen = 0
+
+    def _history(self) -> Any:
+        keep_ordered = self.normalize == "rank"
+        if self._rust is not None:
+            return self._rust.ScoreWindow(min(self.window_size, maxsize), keep_ordered)
+        return _History(self.window_size, keep_ordered=keep_ordered)
+
+    def _python_history(self, window: Any) -> _History:
+        history = _History(self.window_size, keep_ordered=self.normalize == "rank")
+        history.recent = deque(window.recent)
+        history.ordered = window.ordered
+        return history
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = super().__getstate__()
+        if self._rust is not None:
+            state["_histories"] = [self._python_history(h) for h in self._histories]
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        super().__setstate__(state)
+        if self._rust is not None:
+            histories = [self._history() for _ in self.models]
+            for native, saved in zip(histories, self._histories, strict=True):
+                native.extend(list(saved.recent))
+            self._histories = histories
 
     @property
     def readiness(self) -> Readiness:
@@ -139,7 +172,7 @@ class ScoreEnsemble(BaseModel):
         )
         ready = (
             all(state.ready for state in states)
-            and min(len(history.recent) for history in self._histories) >= self.warm_up
+            and min(map(len, self._histories)) >= self.warm_up
         )
         return Readiness(ready, self._seen, required)
 
@@ -157,17 +190,22 @@ class ScoreEnsemble(BaseModel):
         self._scored = (dict(x), scores)
         if not (
             all(score is not None for score in scores)
-            and min(len(history.recent) for history in self._histories) >= self.warm_up
+            and min(map(len, self._histories)) >= self.warm_up
         ):
             return 0.0
         normalized = []
         for history, score in zip(self._histories, scores, strict=True):
             assert score is not None
-            normalized.append(
+            value = (
                 history.rank(score)
                 if self.normalize == "rank"
                 else history.zscore(score)
             )
+            if value is None:
+                # Preserve math.fsum's exceptions on nonfinite scores or
+                # intermediate overflow from a user-supplied member.
+                value = self._python_history(history).zscore(score)
+            normalized.append(value)
         return _combined(normalized, self.combine)
 
     def learn_one(self, x: dict[str, float]) -> None:

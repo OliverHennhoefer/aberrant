@@ -9,6 +9,11 @@ Semantic Versioning.
 
 ### Added
 
+- Optional Rust windows for `MovingZScore`, `MovingMAD` and `ScoreEnsemble`,
+  and Rust centering and scaling for `MovingCovariance`,
+  `MovingCorrelationCoefficient` and `MovingMahalanobisDistance`.
+  Their normalized catalog configurations now include `backend`.
+
 - Optional Rust backends for `KNN`, `RandomModel`, `ThresholdModel` and
   `NullModel.score_many`. With `backend="auto"`, checkpoints can move
   between installations with and without the matching extension.
