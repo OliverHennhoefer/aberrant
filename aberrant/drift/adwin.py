@@ -165,7 +165,11 @@ class ADWIN(BackendSupport, BaseDriftDetector):
             ]
             if [len(row) for row in rows] != counts:
                 raise ValueError("invalid ADWIN bucket counts")
-            self._native.restore(rows, (self._width, self._total, self._variance))
+            self._native.restore(
+                rows,
+                (self._width, self._total, self._variance),
+                samples=min(self._samples_since_reset, sys.maxsize),
+            )
             self._counts, self._sums, self._variances = [], [], []
 
     def _soft_reset(self) -> None:
