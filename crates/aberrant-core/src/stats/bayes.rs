@@ -92,14 +92,14 @@ pub struct Run {
 /// `None` before any Python state changes.
 #[must_use]
 pub fn observe(
-    mut runs: Vec<Run>,
+    previous: impl IntoIterator<Item = Run>,
     prior: Prior,
     x: f64,
     hazard: f64,
     limit: usize,
     minimum: f64,
 ) -> Option<Vec<Run>> {
-    if runs.is_empty() || !(0.0..=1.0).contains(&hazard) || hazard == 0. {
+    if !(0.0..=1.0).contains(&hazard) || hazard == 0. {
         return None;
     }
     let base = Observations::default();
@@ -113,19 +113,33 @@ pub fn observe(
     } else {
         f64::NEG_INFINITY
     };
+    let previous = previous.into_iter();
+    let mut runs = Vec::new();
+    runs.try_reserve_exact(previous.size_hint().0.checked_add(1)?)
+        .ok()?;
+    runs.push(Run {
+        source: None,
+        weight: log_new,
+        prior,
+        observations: base,
+        prediction: initial,
+    });
     let mut top = log_new;
-    for run in &mut runs {
+    for mut run in previous {
         if run.weight <= 0. || !run.prediction.valid() {
             return None;
         }
         run.weight = run.weight.ln() + stay + run.prediction.log_pdf(x);
         top = top.max(run.weight);
+        runs.push(run);
     }
-    if !top.is_finite() {
+    if runs.len() == 1 || !top.is_finite() {
         return None;
     }
+    // The new run comes first for pruning ties, but last in the Python sum.
+    let (fresh, continuing) = runs.split_first_mut()?;
     let mut total = 0.;
-    for run in &mut runs {
+    for run in continuing.iter_mut().chain([fresh]) {
         run.weight = (run.weight - top).exp();
         total += run.weight;
         run.observations = run.observations.with(x);
@@ -134,26 +148,9 @@ pub fn observe(
             return None;
         }
     }
-    let weight = (log_new - top).exp();
-    total += weight;
     if !total.is_finite() || total <= 0. {
         return None;
     }
-    let observations = base.with(x);
-    let prediction = observations.predictive(prior);
-    if !prediction.valid() {
-        return None;
-    }
-    runs.insert(
-        0,
-        Run {
-            source: None,
-            weight,
-            prior,
-            prediction,
-            observations,
-        },
-    );
     let mut kept = 0.;
     runs.retain_mut(|run| {
         run.weight /= total;
@@ -298,7 +295,9 @@ mod tests {
             observations,
             prediction: observations.predictive(prior),
         };
-        let next = observe(vec![run], prior, 1., 1., 32, 0.0001).unwrap();
+        let oversized = std::iter::repeat_n(run, usize::MAX);
+        assert!(observe(oversized, prior, 1., 1., 32, 0.0001).is_none());
+        let next = observe([run], prior, 1., 1., 32, 0.0001).unwrap();
         assert_eq!(next.len(), 1);
         assert!(next[0].source.is_none());
         assert_eq!(next[0].weight, 1.);

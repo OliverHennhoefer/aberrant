@@ -20,10 +20,7 @@ impl CalibrationWindow {
             .map_err(PyValueError::new_err)
     }
     fn push(&mut self, score: f64, maximum: f64) -> PyResult<f64> {
-        if !score.is_finite() {
-            return Err(PyValueError::new_err("score must be finite"));
-        }
-        Ok(self.0.push(score, maximum))
+        self.0.push(score, maximum).map_err(PyValueError::new_err)
     }
     #[getter]
     fn ordered(&self) -> Vec<f64> {

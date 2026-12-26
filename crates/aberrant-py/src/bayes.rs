@@ -19,11 +19,10 @@ fn prior((mean, k, a, b): Parameters) -> Prior {
 #[pyfunction]
 #[pyo3(signature=(components, p, guess=None))]
 fn bayes_quantile(components: Vec<Parameters>, p: f64, guess: Option<f64>) -> Option<f64> {
-    let mixture: Vec<_> = components
+    let mixture = components
         .into_iter()
-        .map(|(nu, mu, sigma, w)| (Student { nu, mu, sigma }, w))
-        .collect();
-    student::quantile(&mixture, p, guess)
+        .map(|(nu, mu, sigma, w)| (Student { nu, mu, sigma }, w));
+    student::quantile(mixture, p, guess)
 }
 
 #[pyfunction]
@@ -35,23 +34,19 @@ fn bayes_update(
     limit: usize,
     minimum: f64,
 ) -> Option<Vec<Next>> {
-    let runs = previous
-        .into_iter()
-        .enumerate()
-        .map(
-            |(index, (weight, (count, mean, squares), initial, (nu, mu, sigma)))| Run {
-                source: Some(index),
-                weight,
-                observations: Observations {
-                    count,
-                    mean,
-                    squares,
-                },
-                prior: prior(initial),
-                prediction: Student { nu, mu, sigma },
+    let runs = previous.into_iter().enumerate().map(
+        |(index, (weight, (count, mean, squares), initial, (nu, mu, sigma)))| Run {
+            source: Some(index),
+            weight,
+            observations: Observations {
+                count,
+                mean,
+                squares,
             },
-        )
-        .collect();
+            prior: prior(initial),
+            prediction: Student { nu, mu, sigma },
+        },
+    );
     let result = bayes::observe(runs, prior(base), x, hazard, limit, minimum)?;
     Some(
         result

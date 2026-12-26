@@ -162,7 +162,11 @@ impl Student {
 /// Nonpositive weights do not participate. Invalid components and overflows
 /// return `None` so the caller can retain Python's exception semantics.
 #[must_use]
-pub fn quantile(components: &[(Student, f64)], p: f64, guess: Option<f64>) -> Option<f64> {
+pub fn quantile(
+    components: impl IntoIterator<Item = (Student, f64)>,
+    p: f64,
+    guess: Option<f64>,
+) -> Option<f64> {
     if p.is_nan() {
         return Some(f64::NAN);
     }
@@ -172,13 +176,15 @@ pub fn quantile(components: &[(Student, f64)], p: f64, guess: Option<f64>) -> Op
     if p >= 1. {
         return Some(f64::INFINITY);
     }
-    let mut active = Vec::with_capacity(components.len());
+    let components = components.into_iter();
+    let mut active = Vec::new();
+    active.try_reserve_exact(components.size_hint().0).ok()?;
     let mut mean = 0.;
     let mut scale = 0_f64;
     let mut weight_sum = 0.;
-    for &(component, weight) in components {
+    for (component, weight) in components {
         if weight > 0. {
-            if !weight.is_finite() || !component.valid() {
+            if !component.valid() {
                 return None;
             }
             active.push((component, weight, component.log_norm()));
@@ -191,6 +197,9 @@ pub fn quantile(components: &[(Student, f64)], p: f64, guess: Option<f64>) -> Op
         return Some(f64::NAN);
     }
     mean /= weight_sum;
+    if !weight_sum.is_finite() || !mean.is_finite() {
+        return None;
+    }
     let (mut low, mut high) = (f64::NEG_INFINITY, f64::INFINITY);
     let mut x = guess.filter(|v| v.is_finite()).unwrap_or(mean);
     let mut step = scale;
@@ -199,14 +208,13 @@ pub fn quantile(components: &[(Student, f64)], p: f64, guess: Option<f64>) -> Op
         for &(component, weight, log_norm) in &active {
             let z = (x - component.mu) / component.sigma;
             probability += weight * cdf(z, component.nu);
-            let pdf = (log_norm - component.log_kernel(z)).exp();
-            if !pdf.is_finite() {
-                return None;
-            }
-            density += weight * pdf;
+            density += weight * (log_norm - component.log_kernel(z)).exp();
         }
         probability /= weight_sum;
         density /= weight_sum;
+        if !probability.is_finite() || !density.is_finite() {
+            return None;
+        }
         if (probability - p).abs() < 1e-7 {
             break;
         }
@@ -236,7 +244,7 @@ pub fn quantile(components: &[(Student, f64)], p: f64, guess: Option<f64>) -> Op
             next
         };
     }
-    Some(x)
+    x.is_finite().then_some(x)
 }
 
 #[cfg(test)]
@@ -250,11 +258,12 @@ mod tests {
                 mu: 0.,
                 sigma: 1.,
             };
+            assert!(quantile(std::iter::repeat_n((model, 1.), usize::MAX), 0.5, None).is_none());
             for p in [0.05, 0.5, 0.95] {
-                let x = quantile(&[(model, 1.)], p, None).unwrap();
+                let x = quantile([(model, 1.)], p, None).unwrap();
                 assert!((cdf(x, nu) - p).abs() < 1e-7);
             }
         }
-        assert!(quantile(&[], 0.5, None).unwrap().is_nan());
+        assert!(quantile([], 0.5, None).unwrap().is_nan());
     }
 }
