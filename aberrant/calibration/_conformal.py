@@ -9,7 +9,7 @@ from collections.abc import Hashable, Sequence
 from typing import Any
 
 from aberrant._utils.backend import Backend, resolve_backend
-from aberrant.calibration._window import ScoreHistory, pinball
+from aberrant.calibration._window import ScoreHistory, _fits_float, pinball
 
 DEFAULT_GAMMAS = (0.001, 0.002, 0.004, 0.008, 0.016, 0.032, 0.064, 0.128)
 
@@ -514,14 +514,20 @@ class SortedScores:
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         vars(self).update(state)
-        self.backend = state.get("backend", "python")
+        has_backend = "backend" in state
+        self.backend = state.get("backend", "auto")
         self._weights = state.get("_weights", [])
         module = resolve_backend(self.backend)
         self._native = None
-        if module is not None:
-            self._native = module.WeightedWindow(self.max_len, self._weights)
+        if (
+            module is not None
+            and (has_backend or self._weights)
+            and all(_fits_float(x) for x in self._recent)
+        ):
+            native = module.WeightedWindow(self.max_len, self._weights)
             for score in self._recent:
-                self._native.push(score)
+                native.push(score)
+            self._native = native
             self._recent = deque()
             self.items = []
 

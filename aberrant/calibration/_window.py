@@ -191,8 +191,12 @@ class ScoreHistory:
 
         ``+inf`` when that rank exceeds the window, ``-inf`` when ``beta <= 0``.
         """
-        if self._native is not None and beta <= 1.0:
-            return float(self._native.quantile(beta))
+        if self._native is not None:
+            if beta <= 1.0:
+                return float(self._native.quantile(beta))
+            n = min(self._count, self.window_size)
+            if beta > 1.0 and (n == 0 or math.isfinite((n + 1) * beta)):
+                return math.inf
         return conformal_quantile(self.window_sorted, beta)
 
     def _beta(self, score: float) -> float:

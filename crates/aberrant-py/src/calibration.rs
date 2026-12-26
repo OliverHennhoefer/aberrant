@@ -1,6 +1,6 @@
 //! Portable calibration windows shared by all score calibrators.
 use aberrant_core::stats::calibration::{Calibration, Expert, Weighted, learn_experts};
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyOverflowError, PyValueError};
 use pyo3::prelude::*;
 
 #[pyclass(module = "aberrant_rs")]
@@ -33,7 +33,7 @@ impl CalibrationWindow {
         self.0.range(n, spread)
     }
     fn moments(&self, n: usize) -> Option<(f64, f64)> {
-        aberrant_core::stats::bayes::moments(&self.0.recent(n))
+        aberrant_core::stats::bayes::moments_iter(self.0.recent_iter(n))
     }
     fn beta(&self, score: f64) -> f64 {
         self.0.beta(score)
@@ -58,13 +58,25 @@ impl CalibrationWindow {
                 .collect(),
         )
     }
-    fn thresholds(&self, alphas: Vec<f64>, maximum: f64, aggregate: bool) -> Vec<f64> {
-        let empty = self.0.ordered().is_empty();
+    fn thresholds(&self, alphas: Vec<f64>, maximum: f64, aggregate: bool) -> PyResult<Vec<f64>> {
+        let empty = self.0.is_empty();
+        let scale = (self.0.len() + 1) as f64;
         alphas
             .into_iter()
             .map(|alpha| {
-                let threshold = self.0.quantile(1. - alpha);
-                if aggregate {
+                let beta = 1. - alpha;
+                if !empty {
+                    if beta.is_nan() {
+                        return Err(PyValueError::new_err("cannot convert float NaN to integer"));
+                    }
+                    if beta > 0. && !(scale * beta).is_finite() {
+                        return Err(PyOverflowError::new_err(
+                            "cannot convert float infinity to integer",
+                        ));
+                    }
+                }
+                let threshold = self.0.quantile(beta);
+                Ok(if aggregate {
                     if threshold.is_finite() {
                         threshold
                     } else {
@@ -78,7 +90,7 @@ impl CalibrationWindow {
                     maximum
                 } else {
                     threshold
-                }
+                })
             })
             .collect()
     }
