@@ -144,6 +144,7 @@ def test_invalid_arguments_raise_value_error():
         lambda: rs.weighted([1.0, float("nan")]),
         lambda: rs.weighted([1.7e308, 1.7e308]),
         lambda: rs.poisson(-1.0),
+        lambda: rs.poisson(1e25),
     ):
         with pytest.raises(ValueError):
             call()

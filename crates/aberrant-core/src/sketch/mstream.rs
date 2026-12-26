@@ -724,12 +724,19 @@ impl MStream {
         };
         let n_num = state.numeric_indices.len();
         let n_cat = state.categorical_indices.len();
-        if d == 0
-            || n_num + n_cat != d
-            || state.numeric_indices.iter().any(|&i| i >= d)
-            || state.categorical_indices.iter().any(|&i| i >= d)
-        {
+        if d == 0 || n_num + n_cat != d {
             return Err(invalid("invalid feature index partition"));
+        }
+        let mut seen = vec![false; d];
+        for &i in state
+            .numeric_indices
+            .iter()
+            .chain(state.categorical_indices.iter())
+        {
+            if i >= d || seen[i] {
+                return Err(invalid("invalid feature index partition"));
+            }
+            seen[i] = true;
         }
         let w = self.sketch_width;
         let h = self.n_hashes;
@@ -750,8 +757,11 @@ impl MStream {
             return Err(invalid("sketch array lengths mismatch"));
         }
         let non_neg_finite = |xs: &[f64]| xs.iter().all(|v| v.is_finite() && *v >= 0.0);
-        if !state.numeric_min.iter().all(|v| !v.is_nan())
-            || !state.numeric_max.iter().all(|v| !v.is_nan())
+        if !state
+            .numeric_min
+            .iter()
+            .zip(&state.numeric_max)
+            .all(|(&lo, &hi)| lo.is_finite() && hi.is_finite() && lo <= hi)
             || !non_neg_finite(&state.numeric_current)
             || !non_neg_finite(&state.numeric_total)
             || !non_neg_finite(&state.cat_current)
@@ -863,5 +873,20 @@ mod tests {
         };
         assert!(m.import(&bad).is_err());
         assert!(!m.initialized());
+
+        let mut dup = bad.clone();
+        dup.numeric_indices = vec![0, 0];
+        dup.numeric_min = vec![0.0, 0.0];
+        assert!(m.import(&dup).is_err());
+
+        let mut inf_bounds = bad.clone();
+        inf_bounds.numeric_min = vec![f64::NEG_INFINITY, 0.0];
+        inf_bounds.numeric_max = vec![f64::INFINITY, 1.0];
+        assert!(m.import(&inf_bounds).is_err());
+
+        let mut inverted = bad;
+        inverted.numeric_min = vec![2.0, 0.0];
+        inverted.numeric_max = vec![1.0, 1.0];
+        assert!(m.import(&inverted).is_err());
     }
 }

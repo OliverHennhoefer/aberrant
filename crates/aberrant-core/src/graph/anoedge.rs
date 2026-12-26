@@ -10,11 +10,15 @@ fn sum(values: impl Iterator<Item = f64>) -> f64 {
     let (mut high, mut low) = (0.0_f64, 0.0);
     for value in values {
         let next = high + value;
-        low += if high.abs() >= value.abs() {
-            (high - next) + value
+        if next.is_finite() {
+            low += if high.abs() >= value.abs() {
+                (high - next) + value
+            } else {
+                (value - next) + high
+            };
         } else {
-            (value - next) + high
-        };
+            low = 0.0;
+        }
         high = next;
     }
     high + low
@@ -31,7 +35,11 @@ fn weakest(axis: &[(usize, f64)]) -> Option<usize> {
     }
     axis.iter()
         .enumerate()
-        .min_by(|(_, a), (_, b)| a.1.partial_cmp(&b.1).unwrap().then(a.0.cmp(&b.0)))
+        .min_by(|(_, a), (_, b)| {
+            a.1.partial_cmp(&b.1)
+                .unwrap_or_else(|| a.1.total_cmp(&b.1))
+                .then(a.0.cmp(&b.0))
+        })
         .map(|(pos, _)| pos)
 }
 
@@ -134,13 +142,19 @@ impl Submatrix {
             density(self.total - self.cols[j].1, rows, cols - 1)
         });
         if without_row > self.density() && without_row > without_col {
-            let (r, weight) = self.rows.remove(row.expect("removable row"));
+            let Some(i) = row else {
+                return false;
+            };
+            let (r, weight) = self.rows.remove(i);
             for (c, count) in &mut self.cols {
                 *count -= value(r, *c);
             }
             self.total -= weight;
         } else if without_col > self.density() && without_col > without_row {
-            let (c, weight) = self.cols.remove(col.expect("removable column"));
+            let Some(j) = col else {
+                return false;
+            };
+            let (c, weight) = self.cols.remove(j);
             for (r, count) in &mut self.rows {
                 *count -= value(*r, c);
             }
@@ -324,5 +338,28 @@ mod tests {
         bad[0].rows.push((4, 0.0));
         assert!(restored.import(model.sketch.clone(), bad).is_err());
         assert_eq!(restored.state(), model.state());
+    }
+
+    #[test]
+    fn overflowing_counts_and_negative_total_do_not_panic() {
+        assert_eq!(sum([1e308, 1e308].into_iter()), f64::INFINITY);
+        let mut model = AnoEdgeL::new(3, 3, 1, 1, 1.0, 7).unwrap();
+        let sketch = vec![1e308; 9];
+        let matrices = vec![Submatrix {
+            total: 1e308,
+            rows: vec![(0, 1e308)],
+            cols: vec![(0, 1e308), (1, 1e308)],
+        }];
+        model.import(sketch, matrices).unwrap();
+        let _ = model.score(2, 2, false);
+        model.learn(2, 2, false);
+
+        let mut singleton_row = Submatrix {
+            total: -1.0,
+            rows: vec![(0, -1.0)],
+            cols: vec![(0, -0.5), (1, -0.5)],
+        };
+        assert!(!singleton_row.delete_weakest(&|_, _| 0.0));
+        assert_eq!(singleton_row.rows.len(), 1);
     }
 }

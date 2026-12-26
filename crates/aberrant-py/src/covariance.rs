@@ -17,7 +17,12 @@ fn centered_preview(
     after: PyBuffer<f64>,
     block: usize,
 ) -> PyResult<()> {
-    check(before.shape() == [2, x.len()] && after.shape() == [2, x.len() + 1])?;
+    check(
+        before.shape() == [2, x.len()]
+            && after.shape() == [2, x.len() + 1]
+            && !before.readonly()
+            && !after.readonly(),
+    )?;
     let (a, b) = covariance::centered_preview(x, y, next, block).map_err(PyValueError::new_err)?;
     before.copy_from_slice(py, &a)?;
     after.copy_from_slice(py, &b)

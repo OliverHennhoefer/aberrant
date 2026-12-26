@@ -34,7 +34,7 @@ fn bounds(
     let upper = 1. - lower;
     let grid = |i| levels.get_item(i)?.extract::<f64>();
     let value = |i| row.get_item(i)?.extract::<f64>();
-    if n == 0 || row.len() != n || lower < grid(0)? || upper > grid(n - 1)? {
+    if n == 0 || row.len() != n || !(lower >= grid(0)? && upper <= grid(n - 1)?) {
         return Ok(None);
     }
     let quantile = |p: f64| -> PyResult<f64> {
@@ -94,8 +94,13 @@ fn update_errors(
     alpha: f64,
     weights: Option<Vec<f64>>,
 ) -> PyResult<Vec<f64>> {
-    forecast::update_errors(mae, y, &predictions, alpha, weights.as_deref())
-        .map_err(PyOverflowError::new_err)
+    forecast::update_errors(mae, y, &predictions, alpha, weights.as_deref()).map_err(|message| {
+        if message == "invalid forecast error dimensions" {
+            PyValueError::new_err(message)
+        } else {
+            PyOverflowError::new_err(message)
+        }
+    })
 }
 
 #[pyfunction]

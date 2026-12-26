@@ -347,7 +347,11 @@ impl Poisson {
         if !(lam.is_finite() && lam >= 0.0) {
             return Err(RngError::InvalidLambda);
         }
-        let parts = ((lam / POISSON_PART).ceil() as u64).max(1);
+        let parts_f = (lam / POISSON_PART).ceil();
+        if !(parts_f.is_finite() && parts_f < (u64::MAX as f64)) {
+            return Err(RngError::InvalidLambda);
+        }
+        let parts = (parts_f as u64).max(1);
         let lam = lam / parts as f64;
         let mut p = (-lam).exp();
         let mut total = p;
@@ -445,6 +449,7 @@ mod tests {
         );
         assert_eq!(Poisson::new(-1.0), Err(RngError::InvalidLambda));
         assert_eq!(Poisson::new(f64::NAN), Err(RngError::InvalidLambda));
+        assert_eq!(Poisson::new(1e25), Err(RngError::InvalidLambda));
     }
 
     #[test]
