@@ -11,6 +11,21 @@ Install the metric dependency with `aberrant[eval]`:
 python -m pip install "aberrant[eval]"
 ```
 
+## Selecting a backend
+
+`PrequentialEvaluator` and `vus` accept `backend="auto"` (the default),
+`"python"` and `"rust"`. Install `aberrant[rust]` for native event
+validation, ranking and range widening. The evaluator preserves callback
+order, makes independent event copies and leaves a supplied model's backend
+unchanged. Both implementations require `aberrant[eval]` to enable ranking
+metrics. VUS keeps NumPy's threshold grid and dot products.
+
+Run `python benchmarks/tooling.py --suites evaluation` with the Rust and
+evaluation extras. A prequential step handles one event on a fixed Python
+null model. A ranking step computes both metrics from a full labeled window.
+A VUS step computes both volumes for the full input series. The latter two
+report complete metric calls per second.
+
 ## Stateful evaluator
 
 `PrequentialEvaluator` owns the score-before-learn loop. Pass a structural model
