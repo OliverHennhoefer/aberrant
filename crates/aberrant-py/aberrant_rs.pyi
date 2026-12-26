@@ -3,6 +3,8 @@
 from typing import Any, Self, final
 
 __all__ = [
+    "bayes_quantile",
+    "bayes_update",
     "CalibrationWindow",
     "WeightedWindow",
     "ensemble_update",
@@ -967,6 +969,7 @@ class CalibrationWindow:
     def ordered(self) -> list[float]: ...
     def recent(self, n: int) -> list[float]: ...
     def range(self, n: int, spread: bool) -> float: ...
+    def moments(self, n: int) -> tuple[float, float] | None: ...
     def beta(self, score: float) -> float: ...
     def quantile(self, beta: float) -> float: ...
     @staticmethod
@@ -986,5 +989,35 @@ class WeightedWindow:
     def __new__(cls, size: int, weights: list[float]) -> Self: ...
     def push(self, score: float) -> None: ...
     def recent(self) -> list[float]: ...
+    def belief(
+        self, coefficient: float, low: float, high: float, target: float
+    ) -> float: ...
+    def changepoint(self, runs: list[tuple[int, float]], alpha: float) -> float: ...
     def items(self) -> list[tuple[float, int]]: ...
     def quantile(self, alpha: float) -> float: ...
+
+def bayes_quantile(
+    components: list[tuple[float, float, float, float]],
+    p: float,
+    guess: float | None = None,
+) -> float | None: ...
+def bayes_update(
+    previous: list[
+        tuple[
+            float,
+            tuple[float, float, float],
+            tuple[float, float, float, float],
+            tuple[float, float, float],
+        ]
+    ],
+    base: tuple[float, float, float, float],
+    x: float,
+    hazard: float,
+    limit: int,
+    minimum: float,
+) -> (
+    list[
+        tuple[int | None, float, tuple[float, float, float], tuple[float, float, float]]
+    ]
+    | None
+): ...

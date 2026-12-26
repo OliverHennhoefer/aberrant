@@ -6,6 +6,7 @@ import math
 from collections.abc import Hashable
 from dataclasses import dataclass
 
+from aberrant._utils.backend import Backend, rust_module
 from aberrant.calibration._conformal import SortedScores
 from aberrant.calibration._stats import StudentT, t_log_pdf, t_mixture_quantile
 from aberrant.calibration._window import ScoreHistory
@@ -47,6 +48,10 @@ def _predictive(prior: _Prior, st: _Suff) -> StudentT:
 
 def _empirical_prior(h: ScoreHistory, k0: float = 0.5, a0: float = 1.0) -> _Prior:
     """A weak prior centred on the recent scores (empirical Bayes)."""
+    if h._native is not None:
+        moments = h._native.moments(h.window_size)
+        if moments is not None:
+            return _Prior(m=moments[0], k=k0, a=a0, b=a0 * moments[1])
     xs = h.recent(h.window_size)
     n = 0
     mean = m2 = 0.0
@@ -62,6 +67,28 @@ def _empirical_prior(h: ScoreHistory, k0: float = 0.5, a0: float = 1.0) -> _Prio
     else:
         v = 1.0
     return _Prior(m=mean, k=k0, a=a0, b=a0 * max(v, 1e-12))
+
+
+def _mixture(
+    history: ScoreHistory,
+    components: list[StudentT],
+    weights: list[float],
+    p: float,
+    guess: float | None = None,
+) -> float:
+    rust = rust_module() if history._native is not None else None
+    if rust is not None:
+        result = rust.bayes_quantile(
+            [
+                (c.nu, c.mu, c.sigma, w)
+                for c, w in zip(components, weights, strict=True)
+            ],
+            p,
+            guess,
+        )
+        if result is not None:
+            return float(result)
+    return t_mixture_quantile(components, weights, p, guess)
 
 
 class DiscountedBayes:
@@ -82,7 +109,9 @@ class DiscountedBayes:
             return math.inf
         e = _empirical_prior(self.history)
         prior = _Prior(m=e.m, k=1e-6, a=0.5, b=1e-6 * e.b)
-        return t_mixture_quantile([_predictive(prior, self.st)], [1.0], 1 - self.alpha)
+        return _mixture(
+            self.history, [_predictive(prior, self.st)], [1.0], 1 - self.alpha
+        )
 
     def update(self, key: Hashable, score: float) -> None:
         self.st = self.st.add(score, self.delta)
@@ -121,8 +150,12 @@ class BOCPD:
     def quantile(self, p: float) -> float:
         if not self.runs:
             return math.inf
-        q = t_mixture_quantile(
-            [r.pred for r in self.runs], [r.w for r in self.runs], p, self._last_q
+        q = _mixture(
+            self.history,
+            [r.pred for r in self.runs],
+            [r.w for r in self.runs],
+            p,
+            self._last_q,
         )
         if math.isfinite(q):
             self._last_q = q
@@ -145,6 +178,39 @@ class BOCPD:
             return
         runs = self.runs
         prior = _empirical_prior(self.history)
+        rust = rust_module() if self.history._native is not None else None
+        if rust is not None:
+            # Only the bounded list crosses the extension boundary. Keep
+            # arbitrary-size run lengths and delayed feedback keys in Python.
+            previous = [
+                (
+                    r.w,
+                    (r.st.n, r.st.mean, r.st.ss),
+                    (r.prior.m, r.prior.k, r.prior.a, r.prior.b),
+                    (r.pred.nu, r.pred.mu, r.pred.sigma),
+                )
+                for r in runs
+            ]
+            updated = rust.bayes_update(
+                previous,
+                (prior.m, prior.k, prior.a, prior.b),
+                x,
+                hazard,
+                self.max_runs,
+                self.min_weight,
+            )
+            if updated is not None:
+                self.runs = [
+                    _Run(
+                        1 if source is None else runs[source].length + 1,
+                        weight,
+                        _Suff(*stats),
+                        prior if source is None else runs[source].prior,
+                        StudentT(*prediction),
+                    )
+                    for source, weight, stats, prediction in updated
+                ]
+                return
         log_cp = math.log(hazard) + t_log_pdf(x, _predictive(prior, _Suff()))
         top = log_cp
         # A unit hazard (lambda = 1) forces a changepoint every step.
@@ -252,14 +318,19 @@ class ChangepointCP:
         self.alpha = alpha
         self.floor = floor
         self.model = BOCPD(history, lam)
-        self.scores = SortedScores(max_len)
         self.decay = _powers(rho, max_len + 1)
         self._floor_decay = [floor * d for d in self.decay]
+        self.scores = SortedScores(
+            max_len, backend=history.backend, weights=self._floor_decay
+        )
 
     def _weight(self, survival: list[float], age: int) -> float:
         return max(survival[age], self._floor_decay[age])
 
     def predict(self, key: Hashable) -> float:
+        if self.scores._native is not None:
+            runs = [(min(r.length, self.scores.max_len), r.w) for r in self.model.runs]
+            return float(self.scores._native.changepoint(runs, self.alpha))
         items = self.scores.items
         if not items:
             return math.inf
@@ -292,14 +363,16 @@ class BayesianBelief:
     first score.
     """
 
-    def __init__(self, alpha: float, beta: float) -> None:
+    def __init__(
+        self, alpha: float, beta: float, *, backend: Backend = "python"
+    ) -> None:
         self.alpha = alpha
         self.beta = beta
         self.lam = math.sqrt(1 - beta) / (beta + math.sqrt(1 - beta))
         # Beyond this age a score weighs < 1e-6 of the newest; its mass goes to the prior.
         max_len = min(5000, math.ceil(math.log(1e-6) / math.log(max(beta, 1e-9))) + 1)
-        self.scores = SortedScores(max_len)
         self.decay = _powers(beta, max_len + 1)
+        self.scores = SortedScores(max_len, backend=backend, weights=self.decay)
         self.low = math.inf
         self.high = -math.inf
 
@@ -310,11 +383,15 @@ class BayesianBelief:
         return 1.0 if x >= self.low else 0.0
 
     def predict(self, key: Hashable) -> float:
+        c = (1 - self.lam) * (1 - self.beta)
+        if self.scores._native is not None:
+            return float(
+                self.scores._native.belief(c, self.low, self.high, 1 - self.alpha)
+            )
         items = self.scores.items
         if not items:
             return math.inf
         newest = self.scores.newest
-        c = (1 - self.lam) * (1 - self.beta)
         decay = self.decay
         empirical = sum(c * decay[newest - index] for _, index in items)
         p0 = max(0.0, 1 - empirical)
@@ -334,9 +411,11 @@ class BayesianBelief:
             cumulative += c * decay[newest - index]
             if cumulative + prior_term >= target:
                 return score
-        if span > 0 and p0 > 0:
-            return low + span * min(1.0, max(0.0, (target - cumulative) / p0))
-        return self.high
+        return (
+            low + span * min(1.0, max(0.0, (target - cumulative) / p0))
+            if span > 0 and p0 > 0
+            else self.high
+        )
 
     def update(self, key: Hashable, score: float) -> None:
         self.low = min(self.low, score)

@@ -3,6 +3,7 @@
 //! The bindings mirror the Python `aberrant._utils.rng.Rng` closely enough
 //! that tests can run both side by side; they are not a public API yet.
 
+mod bayes;
 mod buffers;
 mod calibration;
 mod covariance;
@@ -73,6 +74,7 @@ mod aberrant_rs {
         crate::kalman::register(module)?;
         crate::forecast_ensemble::register(module)?;
         crate::calibration::register(module)?;
+        crate::bayes::register(module)?;
         crate::graph::register(module)
     }
 
