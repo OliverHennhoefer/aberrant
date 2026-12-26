@@ -56,6 +56,38 @@ Public schemas and default parameters are detached containers. Applications may
 constrain them for resource limits or presentation without modifying the library
 catalog or changing executable fingerprints.
 
+## Select an implementation for a whole detector
+
+Set the default on `build_detector`, `DetectorConfig.build` or a resolved
+plan to choose a backend for every automatic component. The choice applies
+recursively to transformers, the terminal model, ensemble members and nested
+forecasters or regressors. You can compare two independent detectors while
+keeping one canonical configuration and fingerprint.
+
+```python
+from aberrant.catalog import ComponentConfig, DetectorConfig
+
+plan = DetectorConfig(
+    ComponentConfig("knn", {"k": 5}),
+    (ComponentConfig("standard_scaler"),),
+).resolve()
+reference = plan.build(backend="python")
+accelerated = plan.build(backend="auto")
+print(reference.active_backend, accelerated.active_backend)
+```
+
+`"auto"` uses a matching `aberrant-rs` installation when available.
+`"rust"` requires it. `"python"` needs only the base package for these
+components. Explicit parameter choices, including KNN's `"numpy"` and
+`"faiss"`, take precedence. Existing Python objects supplied to a builder
+keep their learned state and backend.
+
+`create_model`, `create_transformer` and `create_forecaster` accept the same
+keyword. Use `create_forecaster` for any entry in `FORECASTER_CATALOG`,
+including a regressor. `python benchmarks/tooling.py --suites catalog`
+compares construction from a resolved plan separately from processing each
+observation with the assembled detector.
+
 ## Inspect the catalog
 
 `MODEL_CATALOG`, `TRANSFORMER_CATALOG`, and `FORECASTER_CATALOG` are read-only mappings keyed by stable component identifiers. Each entry exposes
