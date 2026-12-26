@@ -136,10 +136,13 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - name: Install Rust
+      - name: Ensure Rust toolchain components
         run: |
-          rustup toolchain install stable --profile minimal --component clippy,rustfmt
           rustup default stable
+          rustup component add clippy rustfmt
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Rustfmt
         run: cargo fmt --all --check
@@ -154,9 +157,8 @@ jobs:
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: ${{ env.UV_VERSION }}
-
-      - name: Install Python
-        run: uv python install 3.12
+          python-version: "3.14"
+          cache-suffix: rust-3.14
 
       - name: Build the extension
         run: uv sync --locked --extra rust
@@ -357,6 +359,7 @@ jobs:
         with:
           name: coverage-xml
           path: coverage.xml
+          if-no-files-found: error
 
   upload-coverage:
     # Upload both reports together. Fork pull requests cannot mint an OIDC token.

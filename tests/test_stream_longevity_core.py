@@ -1,8 +1,9 @@
 """Duration, retention and lazy consumption contracts for streaming infrastructure."""
 
-import gc
+import json
 import math
-import tracemalloc
+import subprocess
+import sys
 from collections.abc import Iterator
 from itertools import count, islice
 
@@ -16,7 +17,6 @@ from aberrant.drift import ADWIN, KSWIN, PageHinkley
 from aberrant.evaluate import PrequentialEvaluator
 from aberrant.exceptions import ValidationError
 from aberrant.model import NullModel
-from aberrant.model.stat import MovingZScore
 from aberrant.transform import (
     FeatureSchemaGuard,
     IncrementalPCA,
@@ -228,31 +228,50 @@ def test_pca_capacity_parameters_cannot_disable_warmup_completion(
 def test_evaluator_and_pipeline_retained_memory_plateau(metrics: bool) -> None:
     if metrics:
         pytest.importorskip("sklearn")
-    scaler = RollingRobustScaler(window_size=17)
-    model = FeatureSchemaGuard(features=["x"]) | scaler | MovingZScore(window_size=17)
-    evaluator = PrequentialEvaluator(
-        model, warm_up=17, metrics=metrics, metric_window_size=31, measure_time=False
+    # tracemalloc measures the entire process; isolate from xdist worker traffic.
+    script = f"""
+import gc, json, tracemalloc
+from aberrant.evaluate import PrequentialEvaluator
+from aberrant.model.stat import MovingZScore
+from aberrant.transform import FeatureSchemaGuard, RollingRobustScaler
+
+metrics = {metrics!r}
+scaler = RollingRobustScaler(window_size=17)
+model = FeatureSchemaGuard(features=["x"]) | scaler | MovingZScore(window_size=17)
+evaluator = PrequentialEvaluator(
+    model, warm_up=17, metrics=metrics, metric_window_size=31, measure_time=False
+)
+for index in range(1_000):
+    evaluator.update({{"x": float(index % 19)}}, index % 2)
+tracemalloc.start()
+try:
+    for index in range(5_000):
+        evaluator.update({{"x": float(index % 19)}}, index % 2)
+    gc.collect()
+    earlier = tracemalloc.get_traced_memory()[0]
+    for index in range(20_000):
+        evaluator.update({{"x": float(index % 19)}}, index % 2)
+    gc.collect()
+    later = tracemalloc.get_traced_memory()[0]
+finally:
+    tracemalloc.stop()
+print(json.dumps({{
+    "growth": later - earlier,
+    "pairs": len(evaluator._ranking.pairs),
+    "n_seen": evaluator.result().n_seen,
+    "sample_counts": scaler.sample_counts,
+}}))
+"""
+    output = subprocess.check_output(
+        [sys.executable, "-c", script],
+        text=True,
+        timeout=120,
     )
-    # Exclude imports and initial allocations; compare live traced bytes rather
-    # than RSS, whose allocator high-water marks do not measure retained state.
-    for index in range(1_000):
-        evaluator.update({"x": float(index % 19)}, index % 2)
-    tracemalloc.start()
-    try:
-        for index in range(5_000):
-            evaluator.update({"x": float(index % 19)}, index % 2)
-        gc.collect()
-        earlier = tracemalloc.get_traced_memory()[0]
-        for index in range(20_000):
-            evaluator.update({"x": float(index % 19)}, index % 2)
-        gc.collect()
-        later = tracemalloc.get_traced_memory()[0]
-        assert later - earlier < 32_768
-    finally:
-        tracemalloc.stop()
-    assert len(evaluator._ranking.pairs) == (31 if metrics else 0)
-    assert evaluator.result().n_seen == 26_000
-    assert scaler.sample_counts == {"x": 17}
+    row = json.loads(output)
+    assert row["growth"] < 32_768, row
+    assert row["pairs"] == (31 if metrics else 0)
+    assert row["n_seen"] == 26_000
+    assert row["sample_counts"] == {"x": 17}
 
 
 def test_evaluator_can_stop_and_resume_an_infinite_stream() -> None:

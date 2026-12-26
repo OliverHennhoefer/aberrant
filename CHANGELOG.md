@@ -40,8 +40,7 @@ Semantic Versioning.
 - Optional Rust transitions for `Lags`, `Difference`, `ExponentialSmoother`,
   `Deseasonalize`, `Despike` and all 17 `RollingStatistic` features.
 - Optional Rust scaling, schema checks, random projections and incremental
-  PCA updates. Adding `backend` changes the catalog fingerprints of
-  configurations that include these transformers.
+  PCA updates.
 - Optional Rust drift detection for `ADWIN`, `CUSUM`, `KSWIN` and
   `PageHinkley`, with portable checkpoints and the same seeded KS samples.
 - Optional Rust residual and quantile scores, intervals and seasonal
@@ -50,7 +49,7 @@ Semantic Versioning.
   checks full output traces, including means and spreads at every lead.
 - Optional Rust feature mapping, model-local RNG, residual scaling and
   weight updates for `OnlineAutoencoderEnsemble`. `Autoencoder` can use Rust
-  for dense float32 and float64 CPU input and finite checks while retaining
+  for small dense float32 and float64 CPU input and finite checks while retaining
   the supplied PyTorch components. Added the `deep` detector benchmark suite.
 - Optional Rust histories and distance bounds for `RollingMatrixProfile`
   and `MultivariateRollingMatrixProfile`, plus native sliding moments and
@@ -62,8 +61,6 @@ Semantic Versioning.
 - Optional Rust windows for `MovingZScore`, `MovingMAD` and `ScoreEnsemble`,
   and Rust centering and scaling for `MovingCovariance`,
   `MovingCorrelationCoefficient` and `MovingMahalanobisDistance`.
-  Their normalized catalog configurations now include `backend`.
-
 - Optional Rust backends for `KNN`, `RandomModel`, `ThresholdModel` and
   `NullModel.score_many`. With `backend="auto"`, checkpoints can move
   between installations with and without the matching extension.
@@ -71,28 +68,22 @@ Semantic Versioning.
 - Paired Python and Rust runs in `benchmarks/detectors.py` via
   `--compare-backends`. `benchmarks/kernels.py` measures batch scoring
   and random draws, checking outputs and stream positions.
-
 - Optional Rust backend via `pip install "aberrant[rust]"`, which installs
   the companion `aberrant-rs` package pinned to `aberrant`'s exact version
   (`aberrant` itself stays pure Python).
 - `backend="auto" | "python" | "rust"` (default `"auto"`) and
-  `.active_backend` on all seven forest detectors (`ASDIsolationForest`,
-  `HalfSpaceTrees`, `MondrianIsolationForest`, `OnlineIsolationForest`, `RHF`,
-  `RandomCutForest`, and `XStream`), three distance detectors
-  (`CellNeighborhoodDetector`, `LocalOutlierFactor`, and `SDOStream`), all
-  three sketch detectors (`LODA`, `MStream`, and `RSHash`), and all four graph
-  detectors (`AnoEdgeL`, `ISCONNA`, `MIDAS`, and `StreamSpot`). `"auto"` uses the
-  Rust port whenever a matching `aberrant-rs` is installed and falls back to
-  Python otherwise. Explicit `"rust"` requires it. Both backends produce the same
-  structures and scores (bit for bit on `RandomCutForest`, `HalfSpaceTrees`
-  including `attribute_one`, and `CellNeighborhoodDetector`, and up to last-bit
-  `log`/`pow`/BLAS/tie-order rounding on the others, including
-  `LODA.attribute_one`).
-- Portable pickles for all Rust-backed forest, distance, sketch and graph
-  detectors. With `backend="auto"`, models resume on either implementation.
-  Graph models retain the seed used to generate their hash functions even
-  when constructed with `seed=None`. Same-version graph checkpoints that
-  predate the shared `Rng` keep their original hash functions and use Python.
+  `.active_backend` on all 36 catalog models, 20 transformers, 14 forecasters,
+  4 drift detectors, `ScoreCalibrator`, `ScoreHistory`, `PrequentialEvaluator`,
+  `vus` and `ForecastEvaluator`. `"auto"` uses the Rust port whenever a
+  matching `aberrant-rs` is installed and falls back to Python otherwise.
+  Explicit `"rust"` requires it. Both backends preserve the random stream and
+  state transitions, with floating-point scores and attribution values matching
+  within rounding tolerance.
+- Portable pickles for all Rust-backed components. With `backend="auto"`,
+  checkpoints resume on either implementation. Graph models retain the seed
+  used to generate their hash functions even when constructed with
+  `seed=None`. Same-version graph checkpoints that predate the shared `Rng`
+  keep their original hash functions and use Python.
 
 ### Changed
 
@@ -128,20 +119,43 @@ Semantic Versioning.
   evicts points or changes the checkpoint. Uniform draws between finite
   bounds now stay finite even when the width overflows.
 
+### Fixed
+
+- Avoid repeated work in the Python RNG when bounded integer arrays and
+  sampling without replacement reject many raw words. Both backends keep
+  the same values and generator positions.
+- MStream now keeps identical numeric projection coefficients, generator
+  positions and signed-zero bounds across Python and Rust checkpoints.
+  Its record hashes use NumPy when cancellation can change the sign.
+- Python and Rust now use the same scalar logarithm for Mondrian split
+  times. Mondrian and Online isolation forests keep the same signed zeros
+  in tree bounds. Rust isolation forests use Python's exponentiation
+  rounding for scores.
+- Eliminated reachable Rust panic/overflow paths in `AnoEdgeL` submatrix
+  updates, `ADWIN` bucket expiry, `StreamSpot` recency counters, and huge
+  `Poisson` lambdas, and hardened `MStream` import and PyO3 buffer validation.
+- Excluded the execution-engine `backend` selector from canonical catalog
+  fingerprints so `DetectorConfig.fingerprint()` remains backward-compatible
+  with 2.0.0 and invariant across `auto`, `python`, and `rust`.
+- Respected subclass overrides and accurate `active_backend` reporting on
+  sequence transformers, `ScoreCalibrator`, and restored `OnlineAutoencoderEnsemble`
+  checkpoints, made `KNNRegressor` updates atomic, and avoided copying large
+  PyTorch tensors to Rust during `Autoencoder` finite checks.
+
 ### Development
 
 - A Cargo workspace under `crates/` holds the optional Rust backend:
-  `aberrant-core` implements the random stream and the accelerated forest,
-  distance, sketch and graph detectors, and
+  `aberrant-core` implements the random stream and the accelerated models,
+  transformers, forecasters, drift detectors, calibrators and evaluators, and
   `aberrant-py` builds the `aberrant-rs` (`aberrant_rs`) abi3 extension with
   maturin via `uv sync --extra rust`. The `aberrant` distribution stays pure
   Python and leaves `crates/` out of its sdist. CI checks the crates with
-  rustfmt, clippy, cargo tests, and Python parity tests. It also checks
-  the type stubs against the compiled extension with `mypy.stubtest`.
-  The release workflow
-  verifies the version lock across `aberrant/__init__.py`, `Cargo.toml`, and
-  `pyproject.toml`, builds `aberrant-rs` abi3 wheels (Linux, macOS, Windows)
-  and sdist, and publishes `aberrant-rs` to PyPI ahead of `aberrant`.
+  rustfmt, clippy, cargo tests, Python parity tests, and combined Python
+  coverage reports, and checks the type stubs against the compiled extension
+  with `mypy.stubtest`. The release workflow verifies the version lock across
+  `aberrant/__init__.py`, `Cargo.toml`, and `pyproject.toml`, builds
+  `aberrant-rs` abi3 wheels (Linux, macOS, Windows) and sdist, and publishes
+  `aberrant-rs` to PyPI ahead of `aberrant`.
 - `benchmarks/detectors.py --suites graph` compares all four graph
   detectors on discrete edge streams, including exact score fingerprints.
 
@@ -271,16 +285,6 @@ Semantic Versioning.
 
 ### Fixed
 
-- Avoid repeated work in the Python RNG when bounded integer arrays and
-  sampling without replacement reject many raw words. Both backends keep
-  the same values and generator positions.
-- MStream now keeps identical numeric projection coefficients, generator
-  positions and signed-zero bounds across Python and Rust checkpoints.
-  Its record hashes use NumPy when cancellation can change the sign.
-- Python and Rust now use the same scalar logarithm for Mondrian split
-  times. Mondrian and Online isolation forests keep the same signed zeros
-  in tree bounds. Rust isolation forests use Python's exponentiation
-  rounding for scores.
 - `MondrianIsolationForest` keeps the `subspace_size` it was built with.
   Learning used to lower it to the number of features, so `reset()` and
   `clone()` after a narrow stream sampled too few features from a wider one.
