@@ -2,7 +2,7 @@
 //! both tails. Query rows retain the digest's zero padding because its
 //! length determines the order of the pairwise reduction.
 
-use crate::distance::array_sum;
+use crate::reduction::array_sum;
 
 /// One sorted reference column per feature. The caller retains arrival
 /// order for expiration, moment refreshes and portable checkpoints.

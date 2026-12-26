@@ -1,7 +1,7 @@
 //! ML-Poly updates for a forecast ensemble. Each lead has independent
 //! regrets. Missing members retain a place in the history with a NaN.
 
-use crate::distance::array_sum;
+use crate::reduction::array_sum;
 
 /// One row per lead, one column per member.
 #[derive(Clone, Debug)]

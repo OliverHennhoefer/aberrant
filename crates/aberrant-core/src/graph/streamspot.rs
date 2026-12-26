@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use crate::blake2b::KeyedHash;
-use crate::distance::sum_like_numpy;
+use crate::distance::squared_distance;
 use crate::rng::Rng;
 
 /// One graph's learned state.
@@ -107,14 +107,8 @@ impl StreamSpot {
 
     fn nearest(centers: &[f64], sketch: &[f64]) -> (usize, f64) {
         let mut best = (0, f64::INFINITY);
-        let mut squares = vec![0.0; sketch.len()];
         for (index, center) in centers.chunks_exact(sketch.len()).enumerate() {
-            for ((x, y), square) in center.iter().zip(sketch).zip(&mut squares) {
-                let diff = x - y;
-                *square = diff * diff;
-            }
-            // Match the Python model's pairwise reduction of the entire row.
-            let distance = sum_like_numpy(&squares);
+            let distance = squared_distance(center, sketch, 0);
             if distance < best.1 {
                 best = (index, distance);
             }

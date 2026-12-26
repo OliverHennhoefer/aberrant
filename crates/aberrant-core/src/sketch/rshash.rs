@@ -6,7 +6,7 @@
 //! hashing, online Welford z-score normalization, lazy-scaled count sketches,
 //! and single-point bucket caching across `score_one` -> `learn_one`.
 
-use crate::distance::sum_like_numpy;
+use crate::reduction::map_sum;
 use crate::rng::Rng;
 use std::fmt;
 
@@ -483,16 +483,16 @@ impl RSHash {
     ///
     /// Returns [`RSHashError`] if `values` is invalid.
     pub fn score(&mut self, values: &[f64], decay_factor: f64) -> Result<f64, RSHashError> {
-        let (mass, mut minima) = self.occupancies(values, decay_factor)?;
+        let (mass, minima) = self.occupancies(values, decay_factor)?;
         let normalizer = (1.0 + mass).ln();
-        for value in &mut minima {
-            *value = if *value >= mass {
+        let total = map_sum(&minima, 0, |value| {
+            if value >= mass {
                 0.0
             } else {
                 (1.0 - value.ln_1p() / normalizer).clamp(0.0, 1.0)
-            };
-        }
-        Ok((sum_like_numpy(&minima) / (self.n_members as f64)).max(0.0))
+            }
+        });
+        Ok((total / self.n_members as f64).max(0.0))
     }
 
     /// Faded stream mass and per-member bucket minima. Before warm-up the

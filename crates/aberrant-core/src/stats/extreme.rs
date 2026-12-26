@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 
 use super::precise_sum;
-use crate::distance::array_sum;
+use crate::reduction::array_sum;
 
 /// A checkpoint of scores, deviations and refit boundaries.
 #[derive(Clone, Debug, Default)]

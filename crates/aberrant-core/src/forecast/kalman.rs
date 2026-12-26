@@ -2,7 +2,7 @@
 //! Matrix products stay with the caller so the BLAS summation order is
 //! identical in both implementations.
 
-use crate::distance::array_sum;
+use crate::reduction::array_sum;
 
 /// Log variance ratios and their faded squared gradients.
 #[derive(Clone, Debug)]

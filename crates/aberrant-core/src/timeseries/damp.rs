@@ -2,6 +2,7 @@
 //! An ill-conditioned profile asks the caller for direct refinement.
 
 use super::{array_sum, max_abs};
+use crate::reduction::map_sum;
 
 /// The centered series, reversed padded query, window and query deviations.
 pub struct Mass {
@@ -47,14 +48,11 @@ pub fn prepare(
     subtract_mean(&mut query, block);
     // np.std centers the query a second time before squaring.
     let residual = array_sum(&query, block) / m as f64;
-    let squares: Vec<f64> = query
-        .iter()
-        .map(|&x| {
-            let v = x - residual;
-            v * v
-        })
-        .collect();
-    let query_std = (array_sum(&squares, block) / m as f64).sqrt();
+    let squares = map_sum(&query, block, |x| {
+        let delta = x - residual;
+        delta * delta
+    });
+    let query_std = (squares / m as f64).sqrt();
     if query_std <= eps {
         return Ok(None);
     }

@@ -10,7 +10,7 @@ pub mod covariance;
 pub mod extreme;
 pub mod tails;
 
-use crate::distance::array_sum;
+use crate::reduction::{array_sum, map_sum};
 use std::cmp::Ordering;
 use std::collections::VecDeque;
 
@@ -232,11 +232,10 @@ impl RollingMoments {
         if self.updates == self.size {
             let values = self.values.make_contiguous();
             self.mean = array_sum(values, block) / values.len() as f64;
-            let squares: Vec<_> = values
-                .iter()
-                .map(|&x| (x - self.mean) * (x - self.mean))
-                .collect();
-            self.m2 = array_sum(&squares, block);
+            self.m2 = map_sum(values, block, |x| {
+                let delta = x - self.mean;
+                delta * delta
+            });
             self.updates = 0;
             return;
         }

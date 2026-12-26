@@ -1,7 +1,7 @@
 //! Adaptive one-class SVM. Raw support vectors stay portable. Their
 //! coordinates change every time a new sample updates the running moments.
 
-use crate::distance::array_sum;
+use crate::reduction::map_sum;
 use crate::stats::median;
 
 /// Population scale with the model's unit scale for constant coordinates.
@@ -93,15 +93,9 @@ pub fn support_norms(
     block: usize,
 ) -> Result<Vec<f64>, &'static str> {
     standardize(data, mean, std)?;
-    let mut squares = vec![0.0; mean.len()];
     Ok(data
         .chunks_exact(mean.len())
-        .map(|row| {
-            for (slot, &value) in squares.iter_mut().zip(row) {
-                *slot = value * value;
-            }
-            array_sum(&squares, block)
-        })
+        .map(|row| map_sum(row, block, |x| x * x))
         .collect())
 }
 

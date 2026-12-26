@@ -4,7 +4,7 @@
 pub mod damp;
 pub mod profile;
 
-use crate::distance::array_sum;
+use crate::reduction::array_sum;
 
 fn max_abs(data: &[f64]) -> f64 {
     data.iter().fold(0.0_f64, |largest, x| largest.max(x.abs()))

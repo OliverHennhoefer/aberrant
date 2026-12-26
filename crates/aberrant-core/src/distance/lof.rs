@@ -1,7 +1,7 @@
 //! Local Outlier Factor (LOF) for online anomaly detection, ported from
 //! `aberrant/model/distance/lof.py`.
 
-use crate::distance::sum_like_numpy;
+use super::{manhattan_distance, squared_distance};
 use std::fmt;
 
 // A distance and the physical slot of its point in the circular window.
@@ -55,44 +55,6 @@ impl fmt::Display for LofError {
 }
 
 impl std::error::Error for LofError {}
-
-#[inline]
-fn distance_between(a: &[f64], b: &[f64], metric: DistanceMetric, scratch: &mut [f64]) -> f64 {
-    let n = a.len();
-    if n < 8 {
-        let mut total = 0.0f64;
-        match metric {
-            DistanceMetric::Euclidean => {
-                for i in 0..n {
-                    let d = a[i] - b[i];
-                    total += d * d;
-                }
-                return total.sqrt();
-            }
-            DistanceMetric::Manhattan => {
-                for i in 0..n {
-                    total += (a[i] - b[i]).abs();
-                }
-                return total;
-            }
-        }
-    }
-    match metric {
-        DistanceMetric::Euclidean => {
-            for i in 0..n {
-                let d = a[i] - b[i];
-                scratch[i] = d * d;
-            }
-            sum_like_numpy(&scratch[..n]).sqrt()
-        }
-        DistanceMetric::Manhattan => {
-            for i in 0..n {
-                scratch[i] = (a[i] - b[i]).abs();
-            }
-            sum_like_numpy(&scratch[..n])
-        }
-    }
-}
 
 /// Serializable state of a [`LocalOutlierFactor`] detector shared with Python.
 #[derive(Debug, Clone)]
@@ -211,15 +173,15 @@ impl LocalOutlierFactor {
     }
 
     fn compute_distances(&self, point: &[f64], out: &mut Vec<f64>) {
-        let dim = point.len();
-        let n = self.n_points();
         out.clear();
-        out.reserve(n);
-        let mut scratch = if dim >= 8 { vec![0.0; dim] } else { Vec::new() };
-        for slot in 0..n {
-            let row = &self.window[slot * dim..(slot + 1) * dim];
-            out.push(distance_between(row, point, self.distance, &mut scratch));
-        }
+        out.extend(
+            self.window
+                .chunks_exact(point.len())
+                .map(|row| match self.distance {
+                    DistanceMetric::Euclidean => squared_distance(row, point, 0).sqrt(),
+                    DistanceMetric::Manhattan => manhattan_distance(row, point),
+                }),
+        );
     }
 
     #[inline]
