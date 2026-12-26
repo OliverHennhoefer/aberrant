@@ -55,7 +55,9 @@ Generator
 ``standard_normal()``
     Box-Muller on two uniforms ``u1, u2`` drawn in that order, keeping one of
     the pair: ``sqrt(-2 * log(1 - u1)) * cos(2 * pi * u2)``.
-    ``normal(loc, scale)`` is ``loc + scale * standard_normal()``.
+    ``normal(loc, scale)`` is ``loc + scale * standard_normal()``. A single
+    draw uses scalar math. Arrays use NumPy's vector operations on both
+    backends. These transforms can round differently from one another.
 
 ``standard_exponential()``
     ``-log(1 - random())``.
@@ -476,12 +478,17 @@ class Rng:
 
     def standard_normal(self, size: int | tuple[int, ...] | None = None) -> Any:
         """Return Box-Muller normals, two uniforms each."""
-        shape = _shape(1 if size is None else size)
+        if size is None:
+            if self._native is not None:
+                return float(self._native.standard_normal())
+            u1, u2 = self.random(), self.random()
+            return math.sqrt(-2.0 * math.log(1.0 - u1)) * math.cos(_TWO_PI * u2)
+        shape = _shape(size)
         draws = self.random(2 * math.prod(shape))
         values = np.sqrt(-2.0 * np.log(1.0 - draws[0::2])) * np.cos(
             _TWO_PI * draws[1::2]
         )
-        return float(values[0]) if size is None else values.reshape(shape)
+        return values.reshape(shape)
 
     def normal(
         self,
@@ -490,7 +497,10 @@ class Rng:
         size: int | tuple[int, ...] | None = None,
     ) -> Any:
         """Return ``loc + scale * standard_normal()``, broadcast like NumPy."""
-        if size is None and np.ndim(loc) == 0 and np.ndim(scale) == 0:
+        if size is None and (
+            (type(loc) in (float, int) and type(scale) in (float, int))
+            or (np.ndim(loc) == 0 and np.ndim(scale) == 0)
+        ):
             return loc + scale * self.standard_normal()
         return np.asarray(loc) + np.asarray(scale) * self.standard_normal(
             _shape(size, loc, scale)
