@@ -160,6 +160,35 @@ jobs:
           manylinux: ${{ matrix.manylinux }}
           args: --release --locked --compatibility pypi --out dist
 
+      - name: Install uv
+        if: matrix.name == 'linux-x86_64' || matrix.name == 'macos-arm64' || matrix.name == 'windows-x64'
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: "3.12"
+
+      - name: Smoke test aberrant-rs wheel
+        if: matrix.name == 'linux-x86_64' || matrix.name == 'macos-arm64' || matrix.name == 'windows-x64'
+        shell: bash
+        run: |
+          uv venv .venv-rust-smoke --python 3.12
+          if [ -x .venv-rust-smoke/Scripts/python.exe ]; then
+            PY=.venv-rust-smoke/Scripts/python.exe
+          else
+            PY=.venv-rust-smoke/bin/python
+          fi
+          uv pip install --python "$PY" crates/aberrant-py/dist/*.whl
+          "$PY" -I - <<'PY'
+          import aberrant_rs
+
+          rng = aberrant_rs.Rng(seed=42)
+          assert isinstance(rng.random(), float)
+
+          model = aberrant_rs.HalfSpaceTrees(n_trees=4, height=4, window_size=8, seed=42)
+          model.learn_values([0.1, 0.2])
+          assert isinstance(model.score_values([0.1, 0.2]), float)
+          PY
+
       - name: Upload aberrant-rs wheel
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

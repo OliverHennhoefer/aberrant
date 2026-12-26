@@ -236,9 +236,9 @@ impl Isconna {
     }
 
     fn import_state(&mut self, state: &Bound<'_, PyDict>) -> PyResult<()> {
-        self.inner
-            .import(required(state, "cells")?.extract()?)
-            .map_err(PyValueError::new_err)
+        let raw = required(state, "cells")?;
+        let cells: std::borrow::Cow<'_, [u8]> = raw.extract()?;
+        self.inner.import(&cells).map_err(PyValueError::new_err)
     }
 }
 
@@ -364,7 +364,7 @@ impl StreamSpot {
         let counts = floats(&required(state, "counts")?)?;
         let mut graphs = Vec::new();
         for entry in required(state, "graphs")?.try_iter()? {
-            let (id, last_seen, sketch, tail): (f64, usize, Bound<'_, PyBytes>, Vec<Vec<u8>>) =
+            let (id, last_seen, sketch, tail): (f64, usize, Bound<'_, PyAny>, Vec<Vec<u8>>) =
                 entry?.extract()?;
             graphs.push(streamspot::Graph {
                 id,

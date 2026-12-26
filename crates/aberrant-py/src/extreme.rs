@@ -3,7 +3,7 @@
 use crate::buffers::check;
 use aberrant_core::stats::extreme::{self, Peaks, State};
 use pyo3::buffer::PyBuffer;
-use pyo3::exceptions::{PyOverflowError, PyValueError};
+use pyo3::exceptions::{PyBufferError, PyValueError};
 use pyo3::prelude::*;
 
 type Snapshot = (Vec<f64>, Vec<f64>, Vec<f64>, Option<f64>, usize);
@@ -48,13 +48,11 @@ impl PeakWindow {
             .map_err(PyValueError::new_err)
     }
     fn push(&mut self, score: f64) -> PyResult<Option<bool>> {
-        self.0.push(score).map_err(PyOverflowError::new_err)
+        self.0.push(score).map_err(crate::numeric_error)
     }
     #[pyo3(signature=(alpha,tail=None))]
     fn predict(&self, alpha: f64, tail: Option<f64>) -> PyResult<f64> {
-        self.0
-            .predict(alpha, tail)
-            .map_err(PyOverflowError::new_err)
+        self.0.predict(alpha, tail).map_err(crate::numeric_error)
     }
     fn excesses(&self, alpha: f64) -> Option<(f64, usize, Vec<f64>)> {
         self.0.excesses(alpha)
@@ -74,13 +72,15 @@ fn grimshaw_grid(
             && shifted.shape() == logs.shape()
             && out.shape() == [shifted.shape()[0]],
     )?;
-    let result = extreme::grimshaw(
-        shifted.to_vec(py)?,
-        &logs.to_vec(py)?,
-        shifted.shape()[1],
-        block,
-    )
-    .map_err(PyValueError::new_err)?;
+    if out.readonly() {
+        return Err(PyBufferError::new_err("Object is not writable."));
+    }
+    let values = shifted.to_vec(py)?;
+    let log_values = logs.to_vec(py)?;
+    let width = shifted.shape()[1];
+    let result = py
+        .detach(|| extreme::grimshaw(values, &log_values, width, block))
+        .map_err(PyValueError::new_err)?;
     out.copy_from_slice(py, &result)
 }
 

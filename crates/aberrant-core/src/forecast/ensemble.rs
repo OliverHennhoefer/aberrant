@@ -1,6 +1,7 @@
 //! ML-Poly updates for a forecast ensemble. Each lead has independent
 //! regrets. Missing members retain a place in the history with a NaN.
 
+use crate::NumericError;
 use crate::reduction::array_sum;
 
 /// One row per lead, one column per member.
@@ -102,16 +103,17 @@ impl Regrets {
     /// age. Retain the two normalizations of the reference implementation.
     ///
     /// # Errors
-    /// Require the full member matrix with at least one member present.
+    /// Require the full member matrix with at least one member present, and
+    /// finite combined forecasts.
     pub fn combine(
         &self,
         members: &[f64],
         stale: usize,
         block: usize,
-    ) -> Result<Vec<f64>, &'static str> {
-        let horizon = self.horizon()?;
+    ) -> Result<Vec<f64>, NumericError> {
+        let horizon = self.horizon().map_err(NumericError::Invalid)?;
         if members.len() != self.total.len() {
-            return Err("invalid forecast dimensions");
+            return Err(NumericError::Invalid("invalid forecast dimensions"));
         }
         let available: Vec<_> = members
             .chunks_exact(horizon)
@@ -119,9 +121,9 @@ impl Regrets {
             .collect();
         let count = available.iter().filter(|&&flag| flag).count();
         if count == 0 {
-            return Err("no available forecast");
+            return Err(NumericError::Invalid("no available forecast"));
         }
-        let weights = self.weights(block)?;
+        let weights = self.weights(block).map_err(NumericError::Invalid)?;
         let mut means = Vec::with_capacity(horizon);
         let mut row = vec![0.; self.width];
         for lead in 0..horizon {
@@ -145,6 +147,11 @@ impl Regrets {
                 }
             }
             means.push(array_sum(&row, block));
+        }
+        if means.iter().any(|v| !v.is_finite()) {
+            return Err(NumericError::Overflow(
+                "Forecast arithmetic exceeds the float range",
+            ));
         }
         Ok(means)
     }

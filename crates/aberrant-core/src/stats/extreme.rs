@@ -4,6 +4,7 @@
 use std::collections::VecDeque;
 
 use super::precise_sum;
+use crate::NumericError;
 use crate::reduction::array_sum;
 
 /// A checkpoint of scores, deviations and refit boundaries.
@@ -98,7 +99,7 @@ impl Peaks {
     ///
     /// # Errors
     /// Report arithmetic overflow in the moving mean.
-    pub fn predict(&self, alpha: f64, tail: Option<f64>) -> Result<f64, &'static str> {
+    pub fn predict(&self, alpha: f64, tail: Option<f64>) -> Result<f64, NumericError> {
         let Some(base) = self.base()? else {
             return Ok(f64::INFINITY);
         };
@@ -108,7 +109,7 @@ impl Peaks {
         Ok(base + threshold)
     }
 
-    fn base(&self) -> Result<Option<f64>, &'static str> {
+    fn base(&self) -> Result<Option<f64>, NumericError> {
         if self.depth == 0 {
             return Ok(Some(0.));
         }
@@ -116,7 +117,7 @@ impl Peaks {
             return Ok(None);
         }
         let total = precise_sum(self.state.recent.iter().copied())
-            .ok_or("intermediate overflow in fsum")?;
+            .ok_or(NumericError::Overflow("intermediate overflow in fsum"))?;
         Ok(Some(total / self.depth as f64))
     }
 
@@ -126,7 +127,7 @@ impl Peaks {
     ///
     /// # Errors
     /// Report arithmetic overflow in the moving mean before changing state.
-    pub fn push(&mut self, score: f64) -> Result<Option<bool>, &'static str> {
+    pub fn push(&mut self, score: f64) -> Result<Option<bool>, NumericError> {
         let base = self.base()?;
         let difference = base.map(|mean| score - mean);
         if !score.is_finite() || difference.is_some_and(|v| !v.is_finite()) {

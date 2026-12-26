@@ -223,3 +223,18 @@ def test_native_kernel_validation_and_readonly_atomicity():
     with pytest.raises(ValueError):
         rs.centered_preview([1.0, 2.0], [3.0, 4.0], (5.0, 6.0), before, after, 8)
     np.testing.assert_array_equal(before, np.full((2, 2), -1.0))
+
+
+def test_ensemble_readonly_state_and_combine_overflow():
+    rs = pytest.importorskip("aberrant_rs")
+    total = np.zeros((2, 2), dtype=np.float64)
+    squares = np.zeros((2, 2), dtype=np.float64)
+    total.setflags(write=False)
+    with pytest.raises(ValueError, match="incompatible array shapes"):
+        rs.ensemble_update((total, squares), [1], [1.0], np.ones((1, 2)), 1.0, 0.9)
+    np.testing.assert_array_equal(squares, np.zeros((2, 2)))
+
+    writable_total = np.zeros((2, 2), dtype=np.float64)
+    overflow_members = np.full((2, 2), np.inf, dtype=np.float64)
+    with pytest.raises(OverflowError, match="Forecast arithmetic"):
+        rs.ensemble_combine((writable_total, squares), overflow_members, 0, 0)
