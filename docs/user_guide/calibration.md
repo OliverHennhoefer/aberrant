@@ -98,6 +98,16 @@ negative, as with conformalized quantile regression.
 `CalibratorSpec.schema()` gives each method's parameters as JSON Schema,
 with the bounds the method accepts.
 
+### Extreme-value calibration
+
+SPOT and DSPOT update their peak windows and choose when to refit in Rust
+when that backend is selected. DSPOT also uses a native moving mean. Both
+paths keep the same NumPy logarithms and root interpolation for the
+generalized Pareto fit. For large fitting grids, NumPy also computes the
+row means and reuses the grid for reciprocals to avoid copying both
+matrices. The `extreme` suite in
+`benchmarks/tooling.py` uses `alpha=0.001` so the tail fit runs even on a short window.
+
 ## Very small alarm rates
 
 A window of `W` scores cannot place a conformal quantile above its largest

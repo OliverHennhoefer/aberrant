@@ -249,3 +249,18 @@ def test_all_calibration_methods_have_a_delayed_benchmark():
             step(i)
     for window in (100, 1024):
         assert len(cases[f"history@{window}"].build()(0)) == 3
+
+
+def test_extreme_suite_exercises_both_window_sizes():
+    cases = [c for c in tooling.cases("python", 105) if c.suite == "extreme"]
+    assert {c.name for c in cases} == {
+        "spot@100",
+        "spot@1024",
+        "dspot@100",
+        "dspot@1024",
+    }
+    for case in cases:
+        step = case.build()
+        for i in range(105):
+            threshold = step(i)
+        assert threshold < float("inf")

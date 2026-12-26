@@ -7,6 +7,7 @@
 pub mod bayes;
 pub mod calibration;
 pub mod covariance;
+pub mod extreme;
 pub mod tails;
 
 use crate::distance::array_sum;
