@@ -131,15 +131,42 @@ class _SequenceTransformer(BackendSupport, BaseTransformer):
     """
 
     _keeps_input = False
+    _native_base: type[_SequenceTransformer]
+
+    def __init_subclass__(cls, **kwargs: Any) -> None:
+        super().__init_subclass__(**kwargs)
+        if cls.__module__ == __name__:
+            cls._native_base = cls
 
     def __init__(self, apply_to: Sequence[str] | None, backend: Backend) -> None:
         self._init_backend(backend)
-        self._kernel = None if self._rust is None else self._native_kernel(self._rust)
+        self._kernel = (
+            None
+            if self._rust is None or not self._supports_native_subclass()
+            else self._native_kernel(self._rust)
+        )
         self.apply_to = _apply_to(apply_to)
         self._apply_to_set = None if self.apply_to is None else frozenset(self.apply_to)
         self._states: dict[str, State] = {}
         self._seen: dict[str, int] = {}
         self._learned: tuple[dict[str, float], dict[str, float]] | None = None
+
+    def _supports_native_subclass(self) -> bool:
+        base = getattr(self, "_native_base", None)
+        if base is None:
+            return False
+        cls = type(self)
+        return (
+            cls.step is _SequenceTransformer.step
+            and cls._advance is base._advance
+            and cls._names is base._names
+            and cls.initial_state is base.initial_state
+        )
+
+    @property
+    def active_backend(self) -> Literal["python", "rust"]:
+        """The implementation executing transitions for this transformer."""
+        return "rust" if self._kernel is not None else "python"
 
     def _native_kernel(self, module: ModuleType) -> Any:
         raise NotImplementedError
@@ -151,7 +178,11 @@ class _SequenceTransformer(BackendSupport, BaseTransformer):
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         super().__setstate__(state)
-        self._kernel = None if self._rust is None else self._native_kernel(self._rust)
+        self._kernel = (
+            None
+            if self._rust is None or not self._supports_native_subclass()
+            else self._native_kernel(self._rust)
+        )
 
     @property
     def lead(self) -> int:

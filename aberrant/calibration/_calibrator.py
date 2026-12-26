@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Hashable
-from typing import Any, Self
+from typing import Any, Literal, Self
 
 from aberrant._utils.backend import Backend
 from aberrant._utils.validation import coerce_event_number, coerce_finite_number
@@ -90,9 +90,13 @@ class ScoreCalibrator:
         return self.history.backend
 
     @property
-    def active_backend(self) -> str:
-        """The selected implementation of the calibration window."""
-        return self.history.active_backend
+    def active_backend(self) -> Literal["python", "rust"]:
+        """The selected implementation of the calibration window and strategy."""
+        if self.history.active_backend != "rust":
+            return "python"
+        if getattr(self.method, "_native", True) is None:
+            return "python"
+        return "rust"
 
     @property
     def spec(self) -> CalibratorSpec:

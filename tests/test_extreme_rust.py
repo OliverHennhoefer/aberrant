@@ -86,4 +86,5 @@ def test_overflowing_deviation_can_continue_on_python():
         reference.update(0, value)
         assert reference.predict(1) == model.predict(1)
     assert model.method._native is None
+    assert model.active_backend == "python"
     assert any(math.isinf(v) for v in model.method.window)

@@ -499,10 +499,27 @@ def _build_pipeline(
     return Pipeline(prefix, model)
 
 
+def _strip_backend(value: object) -> object:
+    if isinstance(value, dict):
+        if "id" in value and isinstance(value.get("params"), dict):
+            return {
+                **value,
+                "params": {
+                    key: _strip_backend(item)
+                    for key, item in value["params"].items()
+                    if key != "backend"
+                },
+            }
+        return {key: _strip_backend(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_strip_backend(item) for item in value]
+    return value
+
+
 def _fingerprint(config: DetectorConfig) -> str:
     try:
         encoded = json.dumps(
-            config.as_dict(),
+            _strip_backend(config.as_dict()),
             allow_nan=False,
             separators=(",", ":"),
             sort_keys=True,

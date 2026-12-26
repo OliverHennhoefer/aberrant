@@ -76,12 +76,12 @@ Generator
     entries of ``cumsum(p) / sum(p)`` at or below ``random()``, the cumulative
     sum running left to right and dividing by its last entry.
 
-Arrays are filled in C order, one value after the other, exactly as the
-scalar draws would be made. Values from ``random``, ``uniform``,
-``integers`` and ``choice`` are bit-exact across implementations. Values that
-pass through ``log``, ``cos`` or ``exp`` can differ in the last place between
-math libraries, but they always consume the same outputs, so the streams stay
-aligned.
+Arrays are filled in C order, one value after the other, matching the scalar
+draws. Values from ``random``, ``uniform``, ``integers`` and ``choice`` are
+bit-exact across scalar, array and Rust implementations. Values that pass
+through ``log``, ``cos`` or ``exp`` can differ in the last place between math
+libraries (including scalar ``math`` and vectorized NumPy kernels), but they
+always consume the same outputs, so the streams stay aligned.
 """
 
 from __future__ import annotations
