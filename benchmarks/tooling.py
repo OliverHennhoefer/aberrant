@@ -28,7 +28,7 @@ from typing import Any
 
 import numpy as np
 
-from aberrant import drift, forecast, transform
+from aberrant import calibration, drift, forecast, transform
 from aberrant.model.distance import LocalOutlierFactor
 from aberrant.model.sketch import LODA
 
@@ -470,6 +470,44 @@ def _nested(backend: str, values: list[float]) -> Iterator[Case]:
                 )
 
 
+def _calibration_step(model: Any, values: list[float]) -> Step:
+    def step(i: int) -> Any:
+        threshold = model.predict(i)
+        if i >= 3:
+            model.update(i - 3, values[i - 3])
+        return threshold
+
+    return step
+
+
+def _history_step(model: Any, values: list[float]) -> Step:
+    def step(i: int) -> Any:
+        model.push(values[i])
+        return model.conformal_quantile(0.95), model.spread(200), model.recent_range(25)
+
+    return step
+
+
+def _calibrators(backend: str, values: list[float]) -> Iterator[Case]:
+    for method in calibration.CALIBRATORS:
+        yield Case(
+            "calibration",
+            f"calibration@{method}",
+            lambda method=method: _calibration_step(
+                _component(calibration.ScoreCalibrator, backend, method, alpha=0.1),
+                values,
+            ),
+        )
+    for window in (100, 1024):
+        yield Case(
+            "calibration",
+            f"history@{window}",
+            lambda window=window: _history_step(
+                _component(calibration.ScoreHistory, backend, window), values
+            ),
+        )
+
+
 def cases(backend: str, events: int) -> Iterator[Case]:
     rng = np.random.default_rng(42)
     values = (
@@ -488,6 +526,7 @@ def cases(backend: str, events: int) -> Iterator[Case]:
     yield from _recursive(backend, values)
     yield from _kalman(backend, values)
     yield from _nested(backend, values)
+    yield from _calibrators(backend, values)
 
 
 def _trace(results: list[Any]) -> str:

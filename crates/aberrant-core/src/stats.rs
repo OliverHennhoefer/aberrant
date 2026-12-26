@@ -4,6 +4,7 @@
     clippy::manual_midpoint,
     reason = "use the reference's order of operations, including overflow"
 )]
+pub mod calibration;
 pub mod covariance;
 pub mod tails;
 
