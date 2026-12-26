@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import math
+import sys
 from array import array
 from bisect import bisect_left, bisect_right, insort
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
+from types import ModuleType
 from typing import Any, Literal
 
+from aberrant._utils.backend import Backend
 from aberrant._utils.validation import coerce_feature_values, coerce_finite_number
+from aberrant.base._backend import BackendSupport
 from aberrant.base.readiness import Readiness
 from aberrant.base.transformer import BaseTransformer
 from aberrant.exceptions import ValidationError
@@ -112,7 +116,7 @@ def _reordered(ordered: Window, leaving: float | None, value: float) -> Window:
     return following
 
 
-class _SequenceTransformer(BaseTransformer):
+class _SequenceTransformer(BackendSupport, BaseTransformer):
     """Shared state handling of the sequence transformers.
 
     Each selected feature keeps its own immutable state, which ``step``
@@ -128,12 +132,26 @@ class _SequenceTransformer(BaseTransformer):
 
     _keeps_input = False
 
-    def __init__(self, apply_to: Sequence[str] | None) -> None:
+    def __init__(self, apply_to: Sequence[str] | None, backend: Backend) -> None:
+        self._init_backend(backend)
+        self._kernel = None if self._rust is None else self._native_kernel(self._rust)
         self.apply_to = _apply_to(apply_to)
         self._apply_to_set = None if self.apply_to is None else frozenset(self.apply_to)
         self._states: dict[str, State] = {}
         self._seen: dict[str, int] = {}
         self._learned: tuple[dict[str, float], dict[str, float]] | None = None
+
+    def _native_kernel(self, module: ModuleType) -> Any:
+        raise NotImplementedError
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = super().__getstate__()
+        state.pop("_kernel")
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        super().__setstate__(state)
+        self._kernel = None if self._rust is None else self._native_kernel(self._rust)
 
     @property
     def lead(self) -> int:
@@ -151,6 +169,16 @@ class _SequenceTransformer(BaseTransformer):
         ``state`` itself never changes. Raises ValidationError when an output
         is undefined or not finite.
         """
+        if self._kernel is not None:
+            try:
+                native: tuple[State, tuple[float, ...]] | None = self._kernel.step(
+                    state, value
+                )
+            except OverflowError:
+                # A seasonal count can exceed the native integer range.
+                native = None
+            if native is not None:
+                return native
         try:
             following, outputs = self._advance(state, value)
         except OverflowError:
@@ -192,6 +220,19 @@ class _SequenceTransformer(BaseTransformer):
         if self._apply_to_set is not None:
             self._selected(values)
         selected = self._apply_to_set
+        if values and self._kernel is not None:
+            try:
+                native: tuple[dict[str, float], dict[str, State]] | None = (
+                    self._kernel.outputs(
+                        values, self._states, self.initial_state(), selected
+                    )
+                )
+            except OverflowError:
+                native = None
+            if native is not None:
+                return native
+            # Re-enter the reference loop to retain the exact feature name
+            # and error for an undefined change, overflow or lag collision.
         result: dict[str, float] = {}
         states: dict[str, State] = {}
         appended: list[tuple[str, float]] = []
@@ -259,13 +300,18 @@ class Lags(_SequenceTransformer):
 
     Args:
         lags: Distinct positive lags, in events.
+        backend: Select Python, require Rust, or use Rust when installed (auto).
         apply_to: Features to lag; ``None`` lags every feature of each event.
     """
 
     _keeps_input = True
 
     def __init__(
-        self, *, lags: Sequence[int] = (1,), apply_to: Sequence[str] | None = None
+        self,
+        *,
+        lags: Sequence[int] = (1,),
+        apply_to: Sequence[str] | None = None,
+        backend: Backend = "auto",
     ) -> None:
         if isinstance(lags, str | bytes) or not isinstance(lags, Sequence):
             raise ValueError("lags must be a sequence of positive integers")
@@ -273,7 +319,12 @@ class Lags(_SequenceTransformer):
         if not checked or len(checked) != len(set(checked)):
             raise ValueError("lags must be distinct and non-empty")
         self.lags = sorted(checked)
-        super().__init__(apply_to)
+        super().__init__(apply_to, backend)
+
+    def _native_kernel(self, module: ModuleType) -> Any:
+        if self.lags[-1] > sys.maxsize:
+            return None
+        return module.SequenceKernel("lags", self.lags[-1], 0.0, self.lags, 1)
 
     @property
     def lead(self) -> int:
@@ -308,6 +359,7 @@ class Difference(_SequenceTransformer):
     Args:
         lag: Events between the value and its reference.
         kind: ``"difference"`` or ``"percent"``.
+        backend: Select Python, require Rust, or use Rust when installed (auto).
         apply_to: Features to difference; ``None`` uses every feature.
     """
 
@@ -317,12 +369,16 @@ class Difference(_SequenceTransformer):
         lag: int = 1,
         kind: ChangeKind = "difference",
         apply_to: Sequence[str] | None = None,
+        backend: Backend = "auto",
     ) -> None:
         self.lag = _positive_int(lag, "lag")
         if kind not in ("difference", "percent"):
             raise ValueError("kind must be 'difference' or 'percent'")
         self.kind = kind
-        super().__init__(apply_to)
+        super().__init__(apply_to, backend)
+
+    def _native_kernel(self, module: ModuleType) -> Any:
+        return module.SequenceKernel(self.kind, min(self.lag, sys.maxsize), 0.0, [], 1)
 
     @property
     def lead(self) -> int:
@@ -356,14 +412,22 @@ class ExponentialSmoother(_SequenceTransformer):
 
     Args:
         span: Events a value's weight spans; 1 copies the input.
+        backend: Select Python, require Rust, or use Rust when installed (auto).
         apply_to: Features to smooth; ``None`` uses every feature.
     """
 
     def __init__(
-        self, *, span: int = 10, apply_to: Sequence[str] | None = None
+        self,
+        *,
+        span: int = 10,
+        apply_to: Sequence[str] | None = None,
+        backend: Backend = "auto",
     ) -> None:
         self.span = _positive_int(span, "span")
-        super().__init__(apply_to)
+        super().__init__(apply_to, backend)
+
+    def _native_kernel(self, module: ModuleType) -> Any:
+        return module.SequenceKernel("smooth", 1, 2 / (self.span + 1), [], 1)
 
     @property
     def lead(self) -> int:
@@ -393,6 +457,7 @@ class Despike(_SequenceTransformer):
     Args:
         window_size: Values in the window, at least 3.
         threshold: Scaled deviations beyond which a value is a spike.
+        backend: Select Python, require Rust, or use Rust when installed (auto).
         apply_to: Features to despike; ``None`` uses every feature.
     """
 
@@ -402,10 +467,16 @@ class Despike(_SequenceTransformer):
         window_size: int = 7,
         threshold: float = 3.0,
         apply_to: Sequence[str] | None = None,
+        backend: Backend = "auto",
     ) -> None:
         self.window_size = _positive_int(window_size, "window_size", 3)
         self.threshold = _positive_number(threshold, "threshold")
-        super().__init__(apply_to)
+        super().__init__(apply_to, backend)
+
+    def _native_kernel(self, module: ModuleType) -> Any:
+        return module.SequenceKernel(
+            "despike", min(self.window_size, sys.maxsize), self.threshold, [], 1
+        )
 
     @property
     def lead(self) -> int:
@@ -461,6 +532,7 @@ class RollingStatistic(_SequenceTransformer):
         window_size: Values in the window.
         statistic: The statistic, as listed above.
         quantile: Probability in [0, 1] for ``statistic="quantile"``.
+        backend: Select Python, require Rust, or use Rust when installed (auto).
         apply_to: Features to replace; ``None`` uses every feature.
     """
 
@@ -471,6 +543,7 @@ class RollingStatistic(_SequenceTransformer):
         statistic: Statistic = "mean",
         quantile: float = 0.5,
         apply_to: Sequence[str] | None = None,
+        backend: Backend = "auto",
     ) -> None:
         self.window_size = _positive_int(window_size, "window_size")
         if statistic not in _STATISTIC:
@@ -480,7 +553,12 @@ class RollingStatistic(_SequenceTransformer):
         if not 0 <= probability <= 1:
             raise ValueError("quantile must be in [0, 1]")
         self.quantile = probability
-        super().__init__(apply_to)
+        super().__init__(apply_to, backend)
+
+    def _native_kernel(self, module: ModuleType) -> Any:
+        return module.SequenceKernel(
+            self.statistic, min(self.window_size, sys.maxsize), self.quantile, [], 1
+        )
 
     @property
     def lead(self) -> int:
@@ -684,6 +762,7 @@ class Deseasonalize(_SequenceTransformer):
     Args:
         season_length: Events in one cycle, at least 2.
         memory: Cycles the levels average over.
+        backend: Select Python, require Rust, or use Rust when installed (auto).
         apply_to: Features to deseasonalize; ``None`` uses every feature.
     """
 
@@ -693,10 +772,18 @@ class Deseasonalize(_SequenceTransformer):
         season_length: int,
         memory: int = 10,
         apply_to: Sequence[str] | None = None,
+        backend: Backend = "auto",
     ) -> None:
         self.season_length = _positive_int(season_length, "season_length", 2)
         self.memory = _positive_int(memory, "memory")
-        super().__init__(apply_to)
+        super().__init__(apply_to, backend)
+
+    def _native_kernel(self, module: ModuleType) -> Any:
+        if self.season_length > sys.maxsize or self.memory >= 2**128:
+            return None
+        return module.SequenceKernel(
+            "seasonal", self.season_length, 0.0, [], self.memory
+        )
 
     @property
     def lead(self) -> int:
