@@ -224,6 +224,11 @@ class Pipeline(BackendSelection):
         state.pop("_rust", None)
         return state
 
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        # Protocols 0 and 1 bypass __new__. Older pipelines have no selection.
+        vars(self).update(state)
+        self._init_backend(state.get("backend", "auto"))
+
     def __repr__(self) -> str:
         components = (*self._prefix, self._terminal)
         selection = "" if self.backend == "auto" else f", backend={self.backend!r}"
