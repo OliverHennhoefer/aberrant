@@ -279,6 +279,19 @@ def test_import_state_rejects_corrupted_state(target_backend: str) -> None:
         model._import_state(bad_sub)
 
 
+def test_native_index_conversion_fails_before_replacing_state():
+    model = RSHash(n_members=2, subspace_size=1, sketch_width=8, seed=7, backend="rust")
+    model.learn_one({"x": 1.0})
+    before = model._export_state()
+    indices = before["subspace_indices"]
+    assert indices == bytes(16)  # Two little-endian int64 zeros.
+    # Dropping the high bits would turn 2**32 into a valid column index.
+    malformed = (2**32).to_bytes(8, "little") + indices[8:]
+    with pytest.raises(ValueError, match="subspace index out of range"):
+        model._import_state({**before, "subspace_indices": malformed})
+    assert model._export_state() == before
+
+
 def test_numpy_buffer_size_preserves_scores_and_state():
     params = {"n_members": 137, "sketch_width": 17, "seed": 89, "warm_up": 12}
     native = RSHash(backend="rust", **params)

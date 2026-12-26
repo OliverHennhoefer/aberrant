@@ -80,8 +80,8 @@ impl Midas {
     fn export_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let (current, total) = self.inner.tables();
         let out = PyDict::new(py);
-        out.set_item("current", PyBytes::new(py, &float_bytes(current)))?;
-        out.set_item("total", PyBytes::new(py, &float_bytes(total)))?;
+        out.set_item("current", float_bytes(py, current)?)?;
+        out.set_item("total", float_bytes(py, total)?)?;
         Ok(out)
     }
 
@@ -194,7 +194,7 @@ impl AnoEdgeL {
     fn export_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let (sketch, matrices) = self.inner.state();
         let out = PyDict::new(py);
-        out.set_item("sketch", PyBytes::new(py, &float_bytes(sketch)))?;
+        out.set_item("sketch", float_bytes(py, sketch)?)?;
         let selections = PyList::empty(py);
         for m in matrices {
             selections.append((m.total, &m.rows, &m.cols))?;
@@ -256,11 +256,11 @@ impl StreamSpot {
     fn export_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let out = PyDict::new(py);
         let (centers, counts) = self.inner.clusters();
-        out.set_item("centers", PyBytes::new(py, &float_bytes(centers)))?;
-        out.set_item("counts", PyBytes::new(py, &float_bytes(counts)))?;
+        out.set_item("centers", float_bytes(py, centers)?)?;
+        out.set_item("counts", float_bytes(py, counts)?)?;
         let graphs = PyList::empty(py);
         for graph in self.inner.graphs() {
-            let sketch = PyBytes::new(py, &float_bytes(&graph.sketch));
+            let sketch = float_bytes(py, &graph.sketch)?;
             let tail = PyList::new(py, graph.tail.iter().map(|t| PyBytes::new(py, t)))?;
             graphs.append((graph.id, graph.last_seen, sketch, tail))?;
         }

@@ -192,3 +192,17 @@ def test_tied_distances_preserve_window_across_eviction():
         if i == 64:
             rust = pickle.loads(pickle.dumps(rust))
         assert rust._export_state() == python._export_state()
+
+
+def test_native_window_preserves_signed_zero_and_rejects_partial_words():
+    model = aberrant_rs.LocalOutlierFactor(k=1, window_size=2)
+    raw = np.array([-0.0, 1.5], dtype="<f8").tobytes()
+    data = bytearray(raw)
+    model.import_state({"dim": 1, "window": data})
+    data.clear()
+    saved = model.export_state()
+    assert type(saved["window"]) is bytes
+    assert saved["window"] == raw
+    with pytest.raises(ValueError, match="whole 8-byte values"):
+        model.import_state({"dim": 1, "window": raw[:-1]})
+    assert model.export_state() == saved

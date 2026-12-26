@@ -307,58 +307,91 @@ mod aberrant_rs {
             .ok_or_else(|| PyValueError::new_err(format!("model state lacks '{key}'")))
     }
 
-    fn words(item: &Bound<'_, PyAny>) -> PyResult<Vec<[u8; 8]>> {
+    // Portable arrays use signed int64 or float64 words in little-endian order.
+    // Decode the entire slice before any checked conversion of counts or indices.
+    fn decode<T>(item: &Bound<'_, PyAny>, read: impl Fn([u8; 8]) -> T) -> PyResult<Vec<T>> {
         let bytes: Cow<'_, [u8]> = item.extract()?;
-        if bytes.len() % 8 != 0 {
+        let words = bytes.chunks_exact(8);
+        if !words.remainder().is_empty() {
             return Err(PyValueError::new_err(
                 "model state arrays must hold whole 8-byte values",
             ));
         }
-        Ok(bytes
-            .chunks_exact(8)
-            .map(|chunk| chunk.try_into().expect("chunks of 8"))
+        Ok(words
+            .map(|word| read(word.try_into().expect("chunks of 8")))
             .collect())
     }
 
     pub(super) fn floats(item: &Bound<'_, PyAny>) -> PyResult<Vec<f64>> {
-        Ok(words(item)?.into_iter().map(f64::from_le_bytes).collect())
+        decode(item, f64::from_le_bytes)
     }
 
     fn ints(item: &Bound<'_, PyAny>) -> PyResult<Vec<i64>> {
-        Ok(words(item)?.into_iter().map(i64::from_le_bytes).collect())
+        decode(item, i64::from_le_bytes)
+    }
+
+    fn checked_ints<T: TryFrom<i64>>(
+        item: &Bound<'_, PyAny>,
+        message: &'static str,
+    ) -> PyResult<Vec<T>> {
+        ints(item)?
+            .into_iter()
+            .map(|value| T::try_from(value).map_err(|_| PyValueError::new_err(message)))
+            .collect()
     }
 
     fn counts(item: &Bound<'_, PyAny>) -> PyResult<Vec<u64>> {
-        ints(item)?
-            .into_iter()
-            .map(|value| {
-                u64::try_from(value)
-                    .map_err(|_| PyValueError::new_err("forest state counts must not be negative"))
-            })
-            .collect()
+        checked_ints(item, "forest state counts must not be negative")
     }
 
-    pub(super) fn float_bytes(values: &[f64]) -> Vec<u8> {
-        values
-            .iter()
-            .flat_map(|value| value.to_le_bytes())
-            .collect()
+    fn indices(item: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
+        checked_ints(item, "forest state indices must not be negative")
     }
 
-    fn int_bytes(values: &[i64]) -> Vec<u8> {
-        values
-            .iter()
-            .flat_map(|value| value.to_le_bytes())
-            .collect()
+    fn encode<'py, T: Copy>(
+        py: Python<'py>,
+        values: &[T],
+        write: impl Fn(T) -> PyResult<[u8; 8]>,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        PyBytes::new_with(py, values.len() * 8, |out| {
+            for (slot, &value) in out.chunks_exact_mut(8).zip(values) {
+                slot.copy_from_slice(&write(value)?);
+            }
+            Ok(())
+        })
     }
 
-    fn count_bytes(values: &[u64]) -> Vec<u8> {
-        values
+    pub(super) fn float_bytes<'py>(
+        py: Python<'py>,
+        values: &[f64],
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        encode(py, values, |x| Ok(x.to_le_bytes()))
+    }
+
+    fn int_bytes<'py, T: Copy + TryInto<i64>>(
+        py: Python<'py>,
+        values: &[T],
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        encode(py, values, |x| {
+            x.try_into()
+                .map(i64::to_le_bytes)
+                .map_err(|_| PyValueError::new_err("model state integer out of int64 range"))
+        })
+    }
+
+    fn read_trees<T>(
+        state: &Bound<'_, PyDict>,
+        read: impl Fn(&Bound<'_, PyDict>) -> PyResult<T>,
+    ) -> PyResult<Vec<T>> {
+        required(state, "trees")?
+            .cast::<PyList>()
+            .map_err(|_| PyValueError::new_err("forest state 'trees' must be a list"))?
             .iter()
-            .flat_map(|&value| {
-                i64::try_from(value)
-                    .expect("counts fit in int64")
-                    .to_le_bytes()
+            .map(|tree| {
+                let tree = tree
+                    .cast::<PyDict>()
+                    .map_err(|_| PyValueError::new_err("forest state trees must be dicts"))?;
+                read(tree)
             })
             .collect()
     }
@@ -514,17 +547,17 @@ mod aberrant_rs {
             for tree in &state.trees {
                 trees.append(tree_state!(py,
                     "rng" => tree.rng,
-                    "cut_dim" => PyBytes::new(py, &int_bytes(&tree.cut_dim)),
-                    "cut" => PyBytes::new(py, &float_bytes(&tree.cut)),
-                    "size" => PyBytes::new(py, &count_bytes(&tree.size)),
-                    "low" => PyBytes::new(py, &float_bytes(&tree.low)),
-                    "high" => PyBytes::new(py, &float_bytes(&tree.high)),
-                    "leaves" => PyBytes::new(py, &count_bytes(&tree.leaves)),
+                    "cut_dim" => int_bytes(py, &tree.cut_dim)?,
+                    "cut" => float_bytes(py, &tree.cut)?,
+                    "size" => int_bytes(py, &tree.size)?,
+                    "low" => float_bytes(py, &tree.low)?,
+                    "high" => float_bytes(py, &tree.high)?,
+                    "leaves" => int_bytes(py, &tree.leaves)?,
                 ))?;
             }
             let out = PyDict::new(py);
             out.set_item("dim", state.dim)?;
-            out.set_item("history", PyBytes::new(py, &float_bytes(&state.history)))?;
+            out.set_item("history", float_bytes(py, &state.history)?)?;
             out.set_item("inserted", state.inserted)?;
             out.set_item("window", state.window)?;
             out.set_item("trees", trees)?;
@@ -535,25 +568,17 @@ mod aberrant_rs {
         /// the Python model; the forest continues exactly where that one
         /// stopped.
         fn import_state(&mut self, state: &Bound<'_, PyDict>) -> PyResult<()> {
-            let trees = required(state, "trees")?
-                .cast::<PyList>()
-                .map_err(|_| PyValueError::new_err("forest state 'trees' must be a list"))?
-                .iter()
-                .map(|tree| {
-                    let tree = tree
-                        .cast::<PyDict>()
-                        .map_err(|_| PyValueError::new_err("forest state trees must be dicts"))?;
-                    Ok(rcf::TreeState {
-                        rng: required(tree, "rng")?.extract()?,
-                        cut_dim: ints(&required(tree, "cut_dim")?)?,
-                        cut: floats(&required(tree, "cut")?)?,
-                        size: counts(&required(tree, "size")?)?,
-                        low: floats(&required(tree, "low")?)?,
-                        high: floats(&required(tree, "high")?)?,
-                        leaves: counts(&required(tree, "leaves")?)?,
-                    })
+            let trees = read_trees(state, |tree| {
+                Ok(rcf::TreeState {
+                    rng: required(tree, "rng")?.extract()?,
+                    cut_dim: ints(&required(tree, "cut_dim")?)?,
+                    cut: floats(&required(tree, "cut")?)?,
+                    size: counts(&required(tree, "size")?)?,
+                    low: floats(&required(tree, "low")?)?,
+                    high: floats(&required(tree, "high")?)?,
+                    leaves: counts(&required(tree, "leaves")?)?,
                 })
-                .collect::<PyResult<Vec<_>>>()?;
+            })?;
             let state = rcf::ForestState {
                 dim: required(state, "dim")?.extract()?,
                 history: floats(&required(state, "history")?)?,
@@ -607,27 +632,6 @@ mod aberrant_rs {
                 self.inner.warm_up(),
             )
         }
-    }
-
-    fn indices(item: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
-        ints(item)?
-            .into_iter()
-            .map(|value| {
-                usize::try_from(value)
-                    .map_err(|_| PyValueError::new_err("forest state indices must not be negative"))
-            })
-            .collect()
-    }
-
-    fn index_bytes(values: &[usize]) -> Vec<u8> {
-        values
-            .iter()
-            .flat_map(|&value| {
-                i64::try_from(value)
-                    .expect("indices fit in int64")
-                    .to_le_bytes()
-            })
-            .collect()
     }
 
     fn mondrian_error(error: mondrian::MondrianError) -> PyErr {
@@ -686,48 +690,40 @@ mod aberrant_rs {
             for tree in &state.trees {
                 trees.append(tree_state!(py,
                     "rng" => tree.rng,
-                    "selected_indices" => PyBytes::new(py, &index_bytes(&tree.selected_indices)),
+                    "selected_indices" => int_bytes(py, &tree.selected_indices)?,
                     "n_samples" => tree.n_samples,
-                    "split_feature" => PyBytes::new(py, &int_bytes(&tree.split_feature)),
-                    "split_threshold" => PyBytes::new(py, &float_bytes(&tree.split_threshold)),
-                    "split_time" => PyBytes::new(py, &float_bytes(&tree.split_time)),
-                    "count" => PyBytes::new(py, &count_bytes(&tree.count)),
-                    "min" => PyBytes::new(py, &float_bytes(&tree.min)),
-                    "max" => PyBytes::new(py, &float_bytes(&tree.max)),
+                    "split_feature" => int_bytes(py, &tree.split_feature)?,
+                    "split_threshold" => float_bytes(py, &tree.split_threshold)?,
+                    "split_time" => float_bytes(py, &tree.split_time)?,
+                    "count" => int_bytes(py, &tree.count)?,
+                    "min" => float_bytes(py, &tree.min)?,
+                    "max" => float_bytes(py, &tree.max)?,
                 ))?;
             }
             let out = PyDict::new(py);
             out.set_item("dim", state.dim)?;
             out.set_item(pyo3::intern!(py, "rng"), state.rng)?;
             out.set_item(pyo3::intern!(py, "n_samples"), state.n_samples)?;
-            out.set_item("window", PyBytes::new(py, &float_bytes(&state.window)))?;
+            out.set_item("window", float_bytes(py, &state.window)?)?;
             out.set_item("trees", trees)?;
             Ok(out)
         }
 
         /// Replace learned state with one from `export_state` or Python.
         fn import_state(&mut self, state: &Bound<'_, PyDict>) -> PyResult<()> {
-            let trees = required(state, "trees")?
-                .cast::<PyList>()
-                .map_err(|_| PyValueError::new_err("forest state 'trees' must be a list"))?
-                .iter()
-                .map(|tree| {
-                    let tree = tree
-                        .cast::<PyDict>()
-                        .map_err(|_| PyValueError::new_err("forest state trees must be dicts"))?;
-                    Ok(mondrian::TreeState {
-                        rng: required(tree, "rng")?.extract()?,
-                        selected_indices: indices(&required(tree, "selected_indices")?)?,
-                        n_samples: required(tree, "n_samples")?.extract()?,
-                        split_feature: ints(&required(tree, "split_feature")?)?,
-                        split_threshold: floats(&required(tree, "split_threshold")?)?,
-                        split_time: floats(&required(tree, "split_time")?)?,
-                        count: counts(&required(tree, "count")?)?,
-                        min: floats(&required(tree, "min")?)?,
-                        max: floats(&required(tree, "max")?)?,
-                    })
+            let trees = read_trees(state, |tree| {
+                Ok(mondrian::TreeState {
+                    rng: required(tree, "rng")?.extract()?,
+                    selected_indices: indices(&required(tree, "selected_indices")?)?,
+                    n_samples: required(tree, "n_samples")?.extract()?,
+                    split_feature: ints(&required(tree, "split_feature")?)?,
+                    split_threshold: floats(&required(tree, "split_threshold")?)?,
+                    split_time: floats(&required(tree, "split_time")?)?,
+                    count: counts(&required(tree, "count")?)?,
+                    min: floats(&required(tree, "min")?)?,
+                    max: floats(&required(tree, "max")?)?,
                 })
-                .collect::<PyResult<Vec<_>>>()?;
+            })?;
             let state = mondrian::ForestState {
                 dim: required(state, "dim")?.extract()?,
                 rng: required(state, "rng")?.extract()?,
@@ -853,54 +849,45 @@ mod aberrant_rs {
                     "next_node_index" => tree.next_node_index,
                     "sample_membership" => PyBytes::new(py, &tree.sample_membership),
                     "kind" => PyBytes::new(py, &tree.kind),
-                    "node_size" => PyBytes::new(py, &index_bytes(&tree.node_size)),
-                    "depth" => PyBytes::new(py, &index_bytes(&tree.depth)),
-                    "node_index" => PyBytes::new(py, &index_bytes(&tree.node_index)),
-                    "feature" => PyBytes::new(py, &int_bytes(&tree.feature)),
-                    "split_values" => PyBytes::new(py, &float_bytes(&tree.split_values)),
+                    "node_size" => int_bytes(py, &tree.node_size)?,
+                    "depth" => int_bytes(py, &tree.depth)?,
+                    "node_index" => int_bytes(py, &tree.node_index)?,
+                    "feature" => int_bytes(py, &tree.feature)?,
+                    "split_values" => float_bytes(py, &tree.split_values)?,
                     "has_bounds" => PyBytes::new(py, &tree.has_bounds),
-                    "bounds_min" => PyBytes::new(py, &float_bytes(&tree.bounds_min)),
-                    "bounds_max" => PyBytes::new(py, &float_bytes(&tree.bounds_max)),
+                    "bounds_min" => float_bytes(py, &tree.bounds_min)?,
+                    "bounds_max" => float_bytes(py, &tree.bounds_max)?,
                 ))?;
             }
             let out = PyDict::new(py);
             out.set_item("dim", state.dim)?;
             out.set_item(pyo3::intern!(py, "data_size"), state.data_size)?;
             out.set_item("normalization_factor", state.normalization_factor)?;
-            out.set_item("window", PyBytes::new(py, &float_bytes(&state.window)))?;
+            out.set_item("window", float_bytes(py, &state.window)?)?;
             out.set_item("trees", trees)?;
             Ok(out)
         }
 
         /// Replace learned state with one from `export_state` or Python.
         fn import_state(&mut self, state: &Bound<'_, PyDict>) -> PyResult<()> {
-            let trees = required(state, "trees")?
-                .cast::<PyList>()
-                .map_err(|_| PyValueError::new_err("forest state 'trees' must be a list"))?
-                .iter()
-                .map(|tree| {
-                    let tree = tree
-                        .cast::<PyDict>()
-                        .map_err(|_| PyValueError::new_err("forest state trees must be dicts"))?;
-                    Ok(online::TreeState {
-                        rng: required(tree, "rng")?.extract()?,
-                        data_size: required(tree, "data_size")?.extract()?,
-                        depth_limit_population: required(tree, "depth_limit_population")?
-                            .extract()?,
-                        next_node_index: required(tree, "next_node_index")?.extract()?,
-                        sample_membership: raw_bytes(&required(tree, "sample_membership")?)?,
-                        kind: raw_bytes(&required(tree, "kind")?)?,
-                        node_size: indices(&required(tree, "node_size")?)?,
-                        depth: indices(&required(tree, "depth")?)?,
-                        node_index: indices(&required(tree, "node_index")?)?,
-                        feature: ints(&required(tree, "feature")?)?,
-                        split_values: floats(&required(tree, "split_values")?)?,
-                        has_bounds: raw_bytes(&required(tree, "has_bounds")?)?,
-                        bounds_min: floats(&required(tree, "bounds_min")?)?,
-                        bounds_max: floats(&required(tree, "bounds_max")?)?,
-                    })
+            let trees = read_trees(state, |tree| {
+                Ok(online::TreeState {
+                    rng: required(tree, "rng")?.extract()?,
+                    data_size: required(tree, "data_size")?.extract()?,
+                    depth_limit_population: required(tree, "depth_limit_population")?.extract()?,
+                    next_node_index: required(tree, "next_node_index")?.extract()?,
+                    sample_membership: raw_bytes(&required(tree, "sample_membership")?)?,
+                    kind: raw_bytes(&required(tree, "kind")?)?,
+                    node_size: indices(&required(tree, "node_size")?)?,
+                    depth: indices(&required(tree, "depth")?)?,
+                    node_index: indices(&required(tree, "node_index")?)?,
+                    feature: ints(&required(tree, "feature")?)?,
+                    split_values: floats(&required(tree, "split_values")?)?,
+                    has_bounds: raw_bytes(&required(tree, "has_bounds")?)?,
+                    bounds_min: floats(&required(tree, "bounds_min")?)?,
+                    bounds_max: floats(&required(tree, "bounds_max")?)?,
                 })
-                .collect::<PyResult<Vec<_>>>()?;
+            })?;
             let state = online::ForestState {
                 dim: required(state, "dim")?.extract()?,
                 data_size: required(state, "data_size")?.extract()?,
@@ -957,22 +944,13 @@ mod aberrant_rs {
         }
     }
 
-    fn optional_floats(state: &Bound<'_, PyDict>, key: &str) -> PyResult<Option<Vec<f64>>> {
+    fn optional<T>(
+        state: &Bound<'_, PyDict>,
+        key: &str,
+        read: impl FnOnce(&Bound<'_, PyAny>) -> PyResult<T>,
+    ) -> PyResult<Option<T>> {
         let item = required(state, key)?;
-        if item.is_none() {
-            Ok(None)
-        } else {
-            Ok(Some(floats(&item)?))
-        }
-    }
-
-    fn optional_ints(state: &Bound<'_, PyDict>, key: &str) -> PyResult<Option<Vec<i64>>> {
-        let item = required(state, key)?;
-        if item.is_none() {
-            Ok(None)
-        } else {
-            Ok(Some(ints(&item)?))
-        }
+        (!item.is_none()).then(|| read(&item)).transpose()
     }
 
     /// The Rust port of `aberrant`'s `XStream`.
@@ -1055,42 +1033,25 @@ mod aberrant_rs {
             let exported = self.inner.export();
             let out = PyDict::new(py);
             out.set_item("rng", exported.rng)?;
-            out.set_item(
-                "init_buffer",
-                PyBytes::new(py, &float_bytes(&exported.init_buffer)),
-            )?;
+            out.set_item("init_buffer", float_bytes(py, &exported.init_buffer)?)?;
             if let Some(s) = &exported.state {
                 let inner = PyDict::new(py);
-                inner.set_item("deltamax", PyBytes::new(py, &float_bytes(&s.deltamax)))?;
-                inner.set_item("chain_dims", PyBytes::new(py, &index_bytes(&s.chain_dims)))?;
-                inner.set_item("shift", PyBytes::new(py, &float_bytes(&s.shift)))?;
-                inner.set_item(
-                    "hash_coeffs_mod",
-                    PyBytes::new(py, &int_bytes(&s.hash_coeffs_mod)),
-                )?;
-                inner.set_item(
-                    "hash_offsets_mod",
-                    PyBytes::new(py, &int_bytes(&s.hash_offsets_mod)),
-                )?;
-                match &s.current_points {
-                    Some(v) => {
-                        inner.set_item("current_points", PyBytes::new(py, &float_bytes(v)))?;
-                    }
-                    None => inner.set_item("current_points", py.None())?,
+                inner.set_item("deltamax", float_bytes(py, &s.deltamax)?)?;
+                inner.set_item("chain_dims", int_bytes(py, &s.chain_dims)?)?;
+                inner.set_item("shift", float_bytes(py, &s.shift)?)?;
+                inner.set_item("hash_coeffs_mod", int_bytes(py, &s.hash_coeffs_mod)?)?;
+                inner.set_item("hash_offsets_mod", int_bytes(py, &s.hash_offsets_mod)?)?;
+                for (key, data) in [
+                    ("current_points", &s.current_points),
+                    ("reference_points", &s.reference_points),
+                ] {
+                    inner.set_item(key, data.as_ref().map(|v| float_bytes(py, v)).transpose()?)?;
                 }
-                match &s.reference_points {
-                    Some(v) => {
-                        inner.set_item("reference_points", PyBytes::new(py, &float_bytes(v)))?;
-                    }
-                    None => inner.set_item("reference_points", py.None())?,
-                }
-                match &s.cms_current {
-                    Some(v) => inner.set_item("cms_current", PyBytes::new(py, &int_bytes(v)))?,
-                    None => inner.set_item("cms_current", py.None())?,
-                }
-                match &s.cms_reference {
-                    Some(v) => inner.set_item("cms_reference", PyBytes::new(py, &int_bytes(v)))?,
-                    None => inner.set_item("cms_reference", py.None())?,
+                for (key, data) in [
+                    ("cms_current", &s.cms_current),
+                    ("cms_reference", &s.cms_reference),
+                ] {
+                    inner.set_item(key, data.as_ref().map(|v| int_bytes(py, v)).transpose()?)?;
                 }
                 inner.set_item("samples_seen", s.samples_seen)?;
                 inner.set_item("samples_in_window", s.samples_in_window)?;
@@ -1117,10 +1078,10 @@ mod aberrant_rs {
                     shift: floats(&required(s, "shift")?)?,
                     hash_coeffs_mod: ints(&required(s, "hash_coeffs_mod")?)?,
                     hash_offsets_mod: ints(&required(s, "hash_offsets_mod")?)?,
-                    current_points: optional_floats(s, "current_points")?,
-                    reference_points: optional_floats(s, "reference_points")?,
-                    cms_current: optional_ints(s, "cms_current")?,
-                    cms_reference: optional_ints(s, "cms_reference")?,
+                    current_points: optional(s, "current_points", floats)?,
+                    reference_points: optional(s, "reference_points", floats)?,
+                    cms_current: optional(s, "cms_current", ints)?,
+                    cms_reference: optional(s, "cms_reference", ints)?,
                     samples_seen: required(s, "samples_seen")?.extract()?,
                     samples_in_window: required(s, "samples_in_window")?.extract()?,
                     completed_windows: required(s, "completed_windows")?.extract()?,
@@ -1222,15 +1183,9 @@ mod aberrant_rs {
             out.set_item("c_n", state.c_n)?;
             out.set_item("samples_since_retrain", state.samples_since_retrain)?;
             out.set_item("fits_completed", state.fits_completed)?;
-            out.set_item("window", PyBytes::new(py, &float_bytes(&state.window)))?;
-            out.set_item(
-                "node_feature",
-                PyBytes::new(py, &int_bytes(&state.node_feature)),
-            )?;
-            out.set_item(
-                "node_value",
-                PyBytes::new(py, &float_bytes(&state.node_value)),
-            )?;
+            out.set_item("window", float_bytes(py, &state.window)?)?;
+            out.set_item("node_feature", int_bytes(py, &state.node_feature)?)?;
+            out.set_item("node_value", float_bytes(py, &state.node_value)?)?;
             Ok(out)
         }
 
@@ -1336,19 +1291,16 @@ mod aberrant_rs {
             out.set_item("reference_window_size", state.reference_window_size)?;
             out.set_item(
                 "workspaces_lower",
-                PyBytes::new(py, &float_bytes(&state.workspaces_lower)),
+                float_bytes(py, &state.workspaces_lower)?,
             )?;
             out.set_item(
                 "workspaces_upper",
-                PyBytes::new(py, &float_bytes(&state.workspaces_upper)),
+                float_bytes(py, &state.workspaces_upper)?,
             )?;
-            out.set_item("features", PyBytes::new(py, &int_bytes(&state.features)))?;
-            out.set_item(
-                "thresholds",
-                PyBytes::new(py, &float_bytes(&state.thresholds)),
-            )?;
-            out.set_item("l_mass", PyBytes::new(py, &count_bytes(&state.l_mass)))?;
-            out.set_item("r_mass", PyBytes::new(py, &count_bytes(&state.r_mass)))?;
+            out.set_item("features", int_bytes(py, &state.features)?)?;
+            out.set_item("thresholds", float_bytes(py, &state.thresholds)?)?;
+            out.set_item("l_mass", int_bytes(py, &state.l_mass)?)?;
+            out.set_item("r_mass", int_bytes(py, &state.r_mass)?)?;
             Ok(out)
         }
 
@@ -1451,57 +1403,43 @@ mod aberrant_rs {
                 trees.append(tree_state!(py,
                     "node_random" => nr,
                     "is_branch" => PyBytes::new(py, &ts.is_branch),
-                    "depth" => PyBytes::new(py, &index_bytes(&ts.depth)),
+                    "depth" => int_bytes(py, &ts.depth)?,
                     "node_ids" => nids,
-                    "split_feature" => PyBytes::new(py, &index_bytes(&ts.split_feature)),
-                    "split_value" => PyBytes::new(py, &float_bytes(&ts.split_value)),
-                    "moments" => PyBytes::new(py, &float_bytes(&ts.moments)),
-                    "leaf_sizes" => PyBytes::new(py, &index_bytes(&ts.leaf_sizes)),
-                    "leaf_points" => PyBytes::new(py, &float_bytes(&ts.leaf_points)),
+                    "split_feature" => int_bytes(py, &ts.split_feature)?,
+                    "split_value" => float_bytes(py, &ts.split_value)?,
+                    "moments" => float_bytes(py, &ts.moments)?,
+                    "leaf_sizes" => int_bytes(py, &ts.leaf_sizes)?,
+                    "leaf_points" => float_bytes(py, &ts.leaf_points)?,
                 ))?;
             }
             let out = PyDict::new(py);
             out.set_item("dim", state.dim)?;
             out.set_item("root_seed", state.root_seed)?;
             out.set_item("forest_size", state.forest_size)?;
-            out.set_item(
-                "initial_window",
-                PyBytes::new(py, &float_bytes(&state.initial_window)),
-            )?;
-            out.set_item(
-                "current_window",
-                PyBytes::new(py, &float_bytes(&state.current_window)),
-            )?;
+            out.set_item("initial_window", float_bytes(py, &state.initial_window)?)?;
+            out.set_item("current_window", float_bytes(py, &state.current_window)?)?;
             out.set_item("trees", trees)?;
             Ok(out)
         }
 
         /// Replace learned state with one from `export_state` or Python.
         fn import_state(&mut self, state: &Bound<'_, PyDict>) -> PyResult<()> {
-            let trees = required(state, "trees")?
-                .cast::<PyList>()
-                .map_err(|_| PyValueError::new_err("forest state 'trees' must be a list"))?
-                .iter()
-                .map(|tree| {
-                    let t = tree
-                        .cast::<PyDict>()
-                        .map_err(|_| PyValueError::new_err("forest state trees must be dicts"))?;
-                    let node_random: Vec<(Vec<u64>, f64, f64)> =
-                        required(t, "node_random")?.extract()?;
-                    let node_ids: Vec<Vec<u64>> = required(t, "node_ids")?.extract()?;
-                    Ok(rand_hist::TreeState {
-                        node_random,
-                        is_branch: raw_bytes(&required(t, "is_branch")?)?,
-                        depth: indices(&required(t, "depth")?)?,
-                        node_ids,
-                        split_feature: indices(&required(t, "split_feature")?)?,
-                        split_value: floats(&required(t, "split_value")?)?,
-                        moments: floats(&required(t, "moments")?)?,
-                        leaf_sizes: indices(&required(t, "leaf_sizes")?)?,
-                        leaf_points: floats(&required(t, "leaf_points")?)?,
-                    })
+            let trees = read_trees(state, |t| {
+                let node_random: Vec<(Vec<u64>, f64, f64)> =
+                    required(t, "node_random")?.extract()?;
+                let node_ids: Vec<Vec<u64>> = required(t, "node_ids")?.extract()?;
+                Ok(rand_hist::TreeState {
+                    node_random,
+                    is_branch: raw_bytes(&required(t, "is_branch")?)?,
+                    depth: indices(&required(t, "depth")?)?,
+                    node_ids,
+                    split_feature: indices(&required(t, "split_feature")?)?,
+                    split_value: floats(&required(t, "split_value")?)?,
+                    moments: floats(&required(t, "moments")?)?,
+                    leaf_sizes: indices(&required(t, "leaf_sizes")?)?,
+                    leaf_points: floats(&required(t, "leaf_points")?)?,
                 })
-                .collect::<PyResult<Vec<_>>>()?;
+            })?;
             let exported = rand_hist::ForestState {
                 dim: required(state, "dim")?.extract()?,
                 root_seed: required(state, "root_seed")?.extract()?,
@@ -1584,7 +1522,7 @@ mod aberrant_rs {
                 lof_error,
                 Some(&|arrival| {
                     argsort
-                        .call1((float_bytes(arrival),))?
+                        .call1((float_bytes(argsort.py(), arrival)?,))?
                         .extract::<PyBuffer<usize>>()?
                         .to_vec(argsort.py())
                 }),
@@ -1596,7 +1534,7 @@ mod aberrant_rs {
             let state = self.inner.export();
             let out = PyDict::new(py);
             out.set_item("dim", state.dim)?;
-            out.set_item("window", PyBytes::new(py, &float_bytes(&state.window)))?;
+            out.set_item("window", float_bytes(py, &state.window)?)?;
             Ok(out)
         }
 
@@ -1696,7 +1634,7 @@ mod aberrant_rs {
             let out = PyDict::new(py);
             out.set_item("dim", state.dim)?;
             out.set_item("samples_seen", state.samples_seen)?;
-            out.set_item("window", PyBytes::new(py, &float_bytes(&state.window)))?;
+            out.set_item("window", float_bytes(py, &state.window)?)?;
             Ok(out)
         }
 
@@ -1824,22 +1762,10 @@ mod aberrant_rs {
             out.set_item("sample_index", state.sample_index)?;
             out.set_item("last_added_index", state.last_added_index)?;
             out.set_item("last_added_time", state.last_added_time)?;
-            out.set_item(
-                "observers",
-                PyBytes::new(py, &float_bytes(&state.observers)),
-            )?;
-            out.set_item(
-                "observations",
-                PyBytes::new(py, &float_bytes(&state.observations)),
-            )?;
-            out.set_item(
-                "time_added",
-                PyBytes::new(py, &float_bytes(&state.time_added)),
-            )?;
-            out.set_item(
-                "time_touched",
-                PyBytes::new(py, &float_bytes(&state.time_touched)),
-            )?;
+            out.set_item("observers", float_bytes(py, &state.observers)?)?;
+            out.set_item("observations", float_bytes(py, &state.observations)?)?;
+            out.set_item("time_added", float_bytes(py, &state.time_added)?)?;
+            out.set_item("time_touched", float_bytes(py, &state.time_touched)?)?;
             Ok(out)
         }
 
@@ -1953,9 +1879,13 @@ mod aberrant_rs {
             self.inner.score(&values).map_err(loda_error)
         }
 
-        fn bin_probabilities(&self, values: Vec<f64>) -> PyResult<Vec<u8>> {
+        fn bin_probabilities<'py>(
+            &self,
+            py: Python<'py>,
+            values: Vec<f64>,
+        ) -> PyResult<Bound<'py, PyBytes>> {
             let probabilities = self.inner.bin_probabilities(&values).map_err(loda_error)?;
-            Ok(float_bytes(&probabilities))
+            float_bytes(py, &probabilities)
         }
 
         /// Compute per-feature attribution shares above histogram entropy baseline.
@@ -1981,24 +1911,12 @@ mod aberrant_rs {
             out.set_item("samples_seen", state.samples_seen)?;
             out.set_item(
                 "projection_matrix",
-                PyBytes::new(py, &float_bytes(&state.projection_matrix)),
+                float_bytes(py, &state.projection_matrix)?,
             )?;
-            out.set_item(
-                "warmup_buffer",
-                PyBytes::new(py, &float_bytes(&state.warmup_buffer)),
-            )?;
-            out.set_item(
-                "bin_edges",
-                PyBytes::new(py, &float_bytes(&state.bin_edges)),
-            )?;
-            out.set_item(
-                "bin_counts",
-                PyBytes::new(py, &float_bytes(&state.bin_counts)),
-            )?;
-            out.set_item(
-                "bin_totals",
-                PyBytes::new(py, &float_bytes(&state.bin_totals)),
-            )?;
+            out.set_item("warmup_buffer", float_bytes(py, &state.warmup_buffer)?)?;
+            out.set_item("bin_edges", float_bytes(py, &state.bin_edges)?)?;
+            out.set_item("bin_counts", float_bytes(py, &state.bin_counts)?)?;
+            out.set_item("bin_totals", float_bytes(py, &state.bin_totals)?)?;
             Ok(out)
         }
 
@@ -2146,62 +2064,23 @@ mod aberrant_rs {
             out.set_item("dim", state.dim)?;
             out.set_item("rng", state.rng)?;
             out.set_item("samples_seen", state.samples_seen)?;
-            out.set_item(
-                "numeric_indices",
-                PyBytes::new(py, &index_bytes(&state.numeric_indices)),
-            )?;
+            out.set_item("numeric_indices", int_bytes(py, &state.numeric_indices)?)?;
             out.set_item(
                 "categorical_indices",
-                PyBytes::new(py, &index_bytes(&state.categorical_indices)),
+                int_bytes(py, &state.categorical_indices)?,
             )?;
-            out.set_item(
-                "numeric_min",
-                PyBytes::new(py, &float_bytes(&state.numeric_min)),
-            )?;
-            out.set_item(
-                "numeric_max",
-                PyBytes::new(py, &float_bytes(&state.numeric_max)),
-            )?;
-            out.set_item(
-                "numeric_current",
-                PyBytes::new(py, &float_bytes(&state.numeric_current)),
-            )?;
-            out.set_item(
-                "numeric_total",
-                PyBytes::new(py, &float_bytes(&state.numeric_total)),
-            )?;
-            out.set_item(
-                "cat_hash_a",
-                PyBytes::new(py, &int_bytes(&state.cat_hash_a)),
-            )?;
-            out.set_item(
-                "cat_hash_b",
-                PyBytes::new(py, &int_bytes(&state.cat_hash_b)),
-            )?;
-            out.set_item(
-                "cat_current",
-                PyBytes::new(py, &float_bytes(&state.cat_current)),
-            )?;
-            out.set_item(
-                "cat_total",
-                PyBytes::new(py, &float_bytes(&state.cat_total)),
-            )?;
-            out.set_item(
-                "rec_planes",
-                PyBytes::new(py, &float_bytes(&state.rec_planes)),
-            )?;
-            out.set_item(
-                "rec_cat_weights",
-                PyBytes::new(py, &int_bytes(&state.rec_cat_weights)),
-            )?;
-            out.set_item(
-                "rec_current",
-                PyBytes::new(py, &float_bytes(&state.rec_current)),
-            )?;
-            out.set_item(
-                "rec_total",
-                PyBytes::new(py, &float_bytes(&state.rec_total)),
-            )?;
+            out.set_item("numeric_min", float_bytes(py, &state.numeric_min)?)?;
+            out.set_item("numeric_max", float_bytes(py, &state.numeric_max)?)?;
+            out.set_item("numeric_current", float_bytes(py, &state.numeric_current)?)?;
+            out.set_item("numeric_total", float_bytes(py, &state.numeric_total)?)?;
+            out.set_item("cat_hash_a", int_bytes(py, &state.cat_hash_a)?)?;
+            out.set_item("cat_hash_b", int_bytes(py, &state.cat_hash_b)?)?;
+            out.set_item("cat_current", float_bytes(py, &state.cat_current)?)?;
+            out.set_item("cat_total", float_bytes(py, &state.cat_total)?)?;
+            out.set_item("rec_planes", float_bytes(py, &state.rec_planes)?)?;
+            out.set_item("rec_cat_weights", int_bytes(py, &state.rec_cat_weights)?)?;
+            out.set_item("rec_current", float_bytes(py, &state.rec_current)?)?;
+            out.set_item("rec_total", float_bytes(py, &state.rec_total)?)?;
             Ok(out)
         }
 
@@ -2316,12 +2195,17 @@ mod aberrant_rs {
                 .map_err(rshash_error)
         }
 
-        fn occupancies(&mut self, values: Vec<f64>, decay_factor: f64) -> PyResult<(f64, Vec<u8>)> {
+        fn occupancies<'py>(
+            &mut self,
+            py: Python<'py>,
+            values: Vec<f64>,
+            decay_factor: f64,
+        ) -> PyResult<(f64, Bound<'py, PyBytes>)> {
             let (mass, count) = self
                 .inner
                 .occupancies(&values, decay_factor)
                 .map_err(rshash_error)?;
-            Ok((mass, float_bytes(&count)))
+            Ok((mass, float_bytes(py, &count)?))
         }
 
         /// Reset learned state and re-seed the internal generator.
@@ -2335,28 +2219,17 @@ mod aberrant_rs {
         /// Export learned state in the portable layout shared with Python.
         fn export_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
             let state = self.inner.export();
-            let sub_idx_i64: Vec<i64> = state
-                .subspace_indices
-                .iter()
-                .map(|&v| i64::from(v))
-                .collect();
             let out = PyDict::new(py);
             out.set_item("dim", state.dim)?;
             out.set_item("resolved_subspace_size", state.resolved_subspace_size)?;
             out.set_item("rng", state.rng)?;
-            out.set_item(
-                "subspace_indices",
-                PyBytes::new(py, &int_bytes(&sub_idx_i64)),
-            )?;
-            out.set_item(
-                "subspace_shifts",
-                PyBytes::new(py, &float_bytes(&state.subspace_shifts)),
-            )?;
-            out.set_item("hash_a", PyBytes::new(py, &int_bytes(&state.hash_a)))?;
-            out.set_item("hash_b", PyBytes::new(py, &int_bytes(&state.hash_b)))?;
-            out.set_item("counts", PyBytes::new(py, &float_bytes(&state.counts)))?;
-            out.set_item("mean", PyBytes::new(py, &float_bytes(&state.mean)))?;
-            out.set_item("m2", PyBytes::new(py, &float_bytes(&state.m2)))?;
+            out.set_item("subspace_indices", int_bytes(py, &state.subspace_indices)?)?;
+            out.set_item("subspace_shifts", float_bytes(py, &state.subspace_shifts)?)?;
+            out.set_item("hash_a", int_bytes(py, &state.hash_a)?)?;
+            out.set_item("hash_b", int_bytes(py, &state.hash_b)?)?;
+            out.set_item("counts", float_bytes(py, &state.counts)?)?;
+            out.set_item("mean", float_bytes(py, &state.mean)?)?;
+            out.set_item("m2", float_bytes(py, &state.m2)?)?;
             out.set_item("n_stats", state.n_stats)?;
             out.set_item("samples_seen", state.samples_seen)?;
             out.set_item("mass", state.mass)?;
@@ -2366,15 +2239,10 @@ mod aberrant_rs {
 
         /// Replace learned state with one from `export_state` or Python.
         fn import_state(&mut self, state: &Bound<'_, PyDict>) -> PyResult<()> {
-            let raw_sub = ints(&required(state, "subspace_indices")?)?;
-            let subspace_indices: Vec<i32> = raw_sub
-                .into_iter()
-                .map(|v| {
-                    i32::try_from(v).map_err(|_| {
-                        PyValueError::new_err("Invalid RSHash state: subspace index out of range")
-                    })
-                })
-                .collect::<PyResult<_>>()?;
+            let subspace_indices = checked_ints(
+                &required(state, "subspace_indices")?,
+                "Invalid RSHash state: subspace index out of range",
+            )?;
             let exported = rshash::RSHashState {
                 dim: required(state, "dim")?.extract()?,
                 resolved_subspace_size: required(state, "resolved_subspace_size")?.extract()?,
