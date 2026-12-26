@@ -7,11 +7,13 @@ from collections import deque
 
 import numpy as np
 
+from aberrant._utils.backend import Backend
 from aberrant._utils.validation import (
     coerce_event_number,
     coerce_finite_number,
     coerce_integer_count,
 )
+from aberrant.base._backend import BackendSupport
 from aberrant.base.forecast import Forecast
 from aberrant.base.readiness import Readiness
 from aberrant.forecast._arithmetic import LeadErrors, finite, fsum
@@ -36,7 +38,7 @@ def _positive(value: object, label: str) -> float:
     return number
 
 
-class EchoStateForecaster(BaseForecaster):
+class EchoStateForecaster(BackendSupport, BaseForecaster):
     """Forecast with a random recurrent reservoir and a readout fit online.
 
     Each standardized, optionally differenced value ``u_t`` drives a fixed
@@ -53,6 +55,7 @@ class EchoStateForecaster(BaseForecaster):
     differencing.
 
     Args:
+        backend: Select Python, require Rust, or use Rust when installed (auto).
         horizon: Largest lead to forecast.
         n_reservoir: Number of reservoir units, at least 1.
         spectral_radius: Positive spectral radius of ``W``; below 1 the
@@ -132,8 +135,10 @@ class EchoStateForecaster(BaseForecaster):
         residual_alpha: float = 0.05,
         min_scale: float = 1e-6,
         seed: int | None = None,
+        backend: Backend = "auto",
     ) -> None:
         super().__init__(horizon=horizon)
+        self._init_backend(backend)
         self.n_reservoir = coerce_integer_count(n_reservoir, label="n_reservoir")
         self.spectral_radius = _positive(spectral_radius, "spectral_radius")
         self.leak_rate = _unit_interval(leak_rate, "leak_rate", closed=True)
@@ -159,7 +164,7 @@ class EchoStateForecaster(BaseForecaster):
             residual_alpha, min_scale
         )
         self.seed = seed
-        rng = seeded_rng(seed)
+        rng = seeded_rng(seed, backend)
         n = self.n_reservoir
         recurrent = rng.standard_normal((n, n)) * (
             rng.random((n, n)) < self.connectivity
@@ -195,7 +200,11 @@ class EchoStateForecaster(BaseForecaster):
         self._stale = 0
         self._last = 0.0
         self._errors = LeadErrors(
-            self.horizon, self.residual_alpha, self.min_scale, seeded=False
+            self.horizon,
+            self.residual_alpha,
+            self.min_scale,
+            seeded=False,
+            backend=self.backend,
         )
 
     @property
@@ -205,10 +214,17 @@ class EchoStateForecaster(BaseForecaster):
         required = self._undone + self.warm_up + self.horizon
         return Readiness(self._errors.counts[-1] > 0, self._learned, required)
 
-    def _step(self, state: np.ndarray, u: float) -> np.ndarray:
+    def _step(self, state: np.ndarray, u: float) -> tuple[np.ndarray, np.ndarray]:
+        if self._rust is not None:
+            drive = self._recurrent @ state
+            self._rust.echo_drive(drive, self._inputs, self._biases, u)
+            np.tanh(drive, out=drive)
+            design = np.empty(len(state) + 2)
+            self._rust.echo_readout(state, drive, self.leak_rate, u, design)
+            return design[:-2], design
         drive = np.tanh(self._recurrent @ state + self._inputs * u + self._biases)
         stepped: np.ndarray = (1 - self.leak_rate) * state + self.leak_rate * drive
-        return stepped
+        return stepped, np.concatenate((stepped, (u, 1.0)))
 
     def _standard(self, value: float, scaling: tuple[float, float]) -> float:
         center, spread = scaling
@@ -288,10 +304,9 @@ class EchoStateForecaster(BaseForecaster):
             u = self._standard(target, scaling)
             if design is not None and learns:
                 _, weights, covariance = rls_update(
-                    weights, covariance, design, u, self.forgetting
+                    weights, covariance, design, u, self.forgetting, rust=self._rust
                 )
-            state = self._step(state, u)
-            design = np.concatenate((state, (u, 1.0)))
+            state, design = self._step(state, u)
         return state, design, weights, covariance
 
     def _means(
@@ -304,19 +319,32 @@ class EchoStateForecaster(BaseForecaster):
     ) -> tuple[float, ...]:
         """Recursive forecasts of leads ``1..horizon`` from the new state."""
         center, spread = scaling
+        path = (
+            self._rust.ForecastPath((), self._differencing, values, [])
+            if self._rust is not None
+            else None
+        )
         means = []
-        for lead in range(self.horizon):
-            with np.errstate(over="ignore", invalid="ignore"):
+        with np.errstate(over="ignore", invalid="ignore"):
+            for lead in range(self.horizon):
                 u = finite(float(weights @ design))
                 step = finite(center + spread * u)
-            mean = fsum(
-                (step, *(-weight * values[-lag] for lag, weight in self._differencing))
-            )
-            means.append(mean)
-            values.append(mean)
-            if lead + 1 < self.horizon:
-                state = self._step(state, u)
-                design = np.concatenate((state, (u, 1.0)))
+                if path is None:
+                    mean = fsum(
+                        (
+                            step,
+                            *(
+                                -weight * values[-lag]
+                                for lag, weight in self._differencing
+                            ),
+                        )
+                    )
+                    values.append(mean)
+                else:
+                    mean = path.advance(step)
+                means.append(mean)
+                if lead + 1 < self.horizon:
+                    state, design = self._step(state, u)
         return tuple(means)
 
     def forecast_one(self) -> Forecast | None:

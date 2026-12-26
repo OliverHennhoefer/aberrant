@@ -11,6 +11,7 @@ mod drift;
 mod features;
 mod forecast;
 mod graph;
+mod recursive;
 mod regression;
 mod regression_trees;
 mod sequence;
@@ -65,6 +66,7 @@ mod aberrant_rs {
         crate::features::register(module)?;
         crate::regression::register(module)?;
         crate::regression_trees::register(module)?;
+        crate::recursive::register(module)?;
         crate::graph::register(module)
     }
 

@@ -70,6 +70,16 @@ windows and the current position in the random stream. The benchmark
 `python benchmarks/tooling.py --suites trees` uses a target that reverses
 direction halfway through each stream and compares all three leaf modes.
 
+### Recursive forecasts
+
+`AutoRegressive` and `EchoStateForecaster` support the same backend
+selection. Rust builds recursive lag vectors, inverts differences, updates
+covariances and tracks errors. The echo-state model uses the same seeded
+reservoir and keeps NumPy's spectral scaling and hyperbolic tangent. Each
+forecast is calculated on a temporary path. Only `learn_one` advances the
+fitted series. Use `python benchmarks/tooling.py --suites recursive` to
+compare one-step and 24-step forecasts on a stream with gaps.
+
 ## The Forecast value
 
 `forecast_one()` and `predict_one(x)` return a `Forecast`, or `None` until
