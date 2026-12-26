@@ -92,6 +92,27 @@ to identify the harmonic components before issuing forecasts. With
 closely spaced early observations and gaps, the diffuse filter can take
 longer to become ready on either backend.
 
+### Nested forecasts
+
+`LagForecaster` uses Rust for lag vectors and inverse differences on
+multi-step paths. A single step skips the extra path allocation.
+`EnsembleForecaster` uses Rust to update regrets,
+renormalize weights over available forecasts and combine predictions. Both
+use the same per-lead error tracking as the seasonal models. The supplied
+regressor or ensemble members keep their own backends. You can mix them.
+
+```python
+from aberrant.forecast import LagForecaster, RLSRegressor
+
+model = LagForecaster(RLSRegressor(backend="python"), backend="auto", horizon=6)
+```
+
+Pass `--backend python` or `--backend rust` to
+`benchmarks/compare_forecasters.py` to select one implementation throughout
+each model. In `benchmarks/tooling.py --suites nested` the `wrapper`
+measurements keep child models on Python. The `all` measurements select
+the same backend for the wrapper and its children.
+
 ## The Forecast value
 
 `forecast_one()` and `predict_one(x)` return a `Forecast`, or `None` until

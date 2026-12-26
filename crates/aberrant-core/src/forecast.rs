@@ -1,5 +1,6 @@
 //! Arithmetic shared by residual detectors, forecasting and calibration.
 
+pub mod ensemble;
 pub mod kalman;
 pub mod recursive;
 pub mod regression;

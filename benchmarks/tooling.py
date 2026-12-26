@@ -434,6 +434,42 @@ def _kalman(backend: str, values: list[float]) -> Iterator[Case]:
             )
 
 
+def _nested(backend: str, values: list[float]) -> Iterator[Case]:
+    def lag(horizon: int, child: str) -> Step:
+        base = _component(forecast.RLSRegressor, child)
+        model = _component(
+            forecast.LagForecaster,
+            backend,
+            base,
+            horizon=horizon,
+            order=4,
+            difference=1,
+            season_length=12,
+            seasonal_order=1,
+            harmonics=1,
+        )
+        return _forecast_step(model, values)
+
+    def ensemble(horizon: int, child: str) -> Step:
+        models = [
+            _component(cls, child, horizon=horizon, season_length=12)
+            for cls in (forecast.SeasonalNaive, forecast.HoltWinters)
+        ]
+        model = _component(forecast.EnsembleForecaster, backend, models)
+        return _forecast_step(model, values)
+
+    for recipe in (lag, ensemble):
+        for horizon in (1, 24):
+            for label, child in (("wrapper", "python"), ("all", backend)):
+                yield Case(
+                    "nested",
+                    f"{recipe.__name__}@{horizon}-{label}",
+                    lambda recipe=recipe, horizon=horizon, child=child: recipe(
+                        horizon, child
+                    ),
+                )
+
+
 def cases(backend: str, events: int) -> Iterator[Case]:
     rng = np.random.default_rng(42)
     values = (
@@ -451,6 +487,7 @@ def cases(backend: str, events: int) -> Iterator[Case]:
     yield from _trees(backend, values)
     yield from _recursive(backend, values)
     yield from _kalman(backend, values)
+    yield from _nested(backend, values)
 
 
 def _trace(results: list[Any]) -> str:

@@ -5,7 +5,9 @@ from __future__ import annotations
 import math
 from collections import deque
 
+from aberrant._utils.backend import Backend
 from aberrant._utils.validation import coerce_event_number, coerce_integer_count
+from aberrant.base._backend import BackendSupport
 from aberrant.base.forecast import Forecast
 from aberrant.base.protocols import ForecasterProtocol, RegressorProtocol
 from aberrant.base.readiness import Readiness
@@ -14,7 +16,7 @@ from aberrant.forecast.autoregressive import _differencing
 from aberrant.forecast.base import BaseForecaster, check_spread_parameters
 
 
-class LagForecaster(BaseForecaster):
+class LagForecaster(BackendSupport, BaseForecaster):
     """Forecast a series with any online regressor of its own past values.
 
     The series is differenced ``difference`` times and seasonally
@@ -50,6 +52,8 @@ class LagForecaster(BaseForecaster):
             ``1 / residual_alpha`` errors are seen at a lead, the plain mean
             is used.
         min_scale: Positive floor for the reported spread, in target units.
+        backend: Select Python or Rust for this forecaster. Supplied components
+            keep their own backend choices.
 
     Notes:
         The spread of lead ``h`` is the faded mean absolute error of the lead
@@ -95,8 +99,10 @@ class LagForecaster(BaseForecaster):
         seasonal_difference: int = 0,
         residual_alpha: float = 0.05,
         min_scale: float = 1e-6,
+        backend: Backend = "auto",
     ) -> None:
         super().__init__(horizon=horizon)
+        self._init_backend(backend)
         if not isinstance(regressor, RegressorProtocol) or isinstance(
             regressor, ForecasterProtocol
         ):
@@ -158,7 +164,11 @@ class LagForecaster(BaseForecaster):
         self._stale = 0
         self._last = 0.0
         self._errors = LeadErrors(
-            self.horizon, self.residual_alpha, self.min_scale, seeded=False
+            self.horizon,
+            self.residual_alpha,
+            self.min_scale,
+            seeded=False,
+            backend=self.backend,
         )
 
     @property
@@ -176,6 +186,9 @@ class LagForecaster(BaseForecaster):
     def _features(self, lagged: list[float], index: int) -> dict[str, float]:
         """Covariates of the differenced value at event ``index``."""
         x = {name: lagged[-lag] for lag, name in self._lag_names}
+        return self._add_phase(x, index)
+
+    def _add_phase(self, x: dict[str, float], index: int) -> dict[str, float]:
         if self._phase_terms:
             pos = index % self.season_length
             for step, sin_name, cos_name in self._phase_terms:
@@ -239,19 +252,36 @@ class LagForecaster(BaseForecaster):
     ) -> tuple[float, ...] | None:
         """Recursive forecasts of leads ``1..horizon``, or ``None`` before ready."""
         means = []
-        for lead in range(1, self.horizon + 1):
-            prediction = self.regressor.predict_one(
-                self._features(lagged, self._learned + lead)
+        path = None
+        # A single prediction has no later leads to reuse the native buffers.
+        if self._rust is not None and self.horizon > 1:
+            path = self._rust.ForecastPath(
+                self._lags, self._differencing, values, lagged
             )
+            names = tuple(name for _, name in self._lag_names)
+        for lead in range(1, self.horizon + 1):
+            index = self._learned + lead
+            features = (
+                self._features(lagged, index)
+                if path is None
+                else self._add_phase(path.features(names), index)
+            )
+            prediction = self.regressor.predict_one(features)
             if prediction is None:
                 return None
             step = finite(prediction.mean[0])
-            mean = fsum(
-                (step, *(-weight * values[-lag] for lag, weight in self._differencing))
-            )
+            if path is None:
+                mean = fsum(
+                    (
+                        step,
+                        *(-weight * values[-lag] for lag, weight in self._differencing),
+                    )
+                )
+                values.append(mean)
+                lagged.append(step)
+            else:
+                mean = path.advance(step)
             means.append(mean)
-            values.append(mean)
-            lagged.append(step)
         return tuple(means)
 
     def forecast_one(self) -> Forecast | None:

@@ -8,7 +8,9 @@ from collections.abc import Sequence
 
 import numpy as np
 
+from aberrant._utils.backend import Backend, reduction_block
 from aberrant._utils.validation import coerce_event_number, coerce_finite_number
+from aberrant.base._backend import BackendSupport
 from aberrant.base.forecast import Forecast
 from aberrant.base.protocols import ForecasterProtocol
 from aberrant.base.readiness import Readiness
@@ -16,7 +18,7 @@ from aberrant.forecast._arithmetic import LeadErrors
 from aberrant.forecast.base import BaseForecaster, check_spread_parameters
 
 
-class EnsembleForecaster(BaseForecaster):
+class EnsembleForecaster(BackendSupport, BaseForecaster):
     """Combine forecasters, weighting each lead by how well each has done.
 
     Every member learns every value. For each lead the ensemble forecasts a
@@ -38,6 +40,8 @@ class EnsembleForecaster(BaseForecaster):
             ``1 / residual_alpha`` errors are seen at a lead, the plain mean
             is used.
         min_scale: Positive floor for the reported spread, in target units.
+        backend: Select Python or Rust for this forecaster. Supplied components
+            keep their own backend choices.
 
     Notes:
         The ensemble is ready once every member is ready and its own forecast
@@ -80,6 +84,7 @@ class EnsembleForecaster(BaseForecaster):
         forgetting: float = 0.99,
         residual_alpha: float = 0.05,
         min_scale: float = 1e-6,
+        backend: Backend = "auto",
     ) -> None:
         if isinstance(forecasters, str | bytes) or not isinstance(
             forecasters, Sequence
@@ -96,6 +101,7 @@ class EnsembleForecaster(BaseForecaster):
         if len(horizons) != 1:
             raise ValueError("every member must have the same horizon")
         super().__init__(horizon=horizons.pop())
+        self._init_backend(backend)
         self.forecasters = members
         self.forgetting = coerce_finite_number(forgetting, label="forgetting")
         if not 0 < self.forgetting <= 1:
@@ -115,7 +121,11 @@ class EnsembleForecaster(BaseForecaster):
         self._members: deque[np.ndarray] = deque(maxlen=self.horizon)
         self._stale = 0
         self._errors = LeadErrors(
-            self.horizon, self.residual_alpha, self.min_scale, seeded=False
+            self.horizon,
+            self.residual_alpha,
+            self.min_scale,
+            seeded=False,
+            backend=self.backend,
         )
 
     @property
@@ -136,6 +146,10 @@ class EnsembleForecaster(BaseForecaster):
 
     def _weights(self, regret: np.ndarray, squares: np.ndarray) -> np.ndarray:
         """ML-Poly weights: positive regret over its sum of squares."""
+        if self._rust is not None:
+            out = np.empty_like(regret)
+            self._rust.ensemble_weights((regret, squares), reduction_block(), out)
+            return out
         with np.errstate(divide="ignore", invalid="ignore"):
             raw = np.where(squares > 0, np.maximum(regret, 0.0) / squares, 0.0)
         totals = raw.sum(axis=1, keepdims=True)
@@ -155,19 +169,30 @@ class EnsembleForecaster(BaseForecaster):
                 if errors.observed[-lead]
             ]
             if leads:
-                rows = np.array(leads) - 1
-                combined = np.array([errors.issued[-lead][lead - 1] for lead in leads])
-                members = np.array(
+                combined_due = [errors.issued[-lead][lead - 1] for lead in leads]
+                members_due = np.array(
                     [self._members[-lead][:, lead - 1] for lead in leads]
                 )
-                gradient = np.sign(combined - value)
-                gradient[gradient == 0] = 1.0
-                # Linearized regret of the ensemble against each member.
-                instant = gradient[:, None] * (combined[:, None] - members)
-                instant[np.isnan(instant)] = 0.0
                 regret, squares = regret.copy(), squares.copy()
-                regret[rows] = self.forgetting * regret[rows] + instant
-                squares[rows] = self.forgetting * squares[rows] + instant * instant
+                if self._rust is not None:
+                    self._rust.ensemble_update(
+                        (regret, squares),
+                        leads,
+                        combined_due,
+                        members_due,
+                        value,
+                        self.forgetting,
+                    )
+                else:
+                    rows = np.array(leads) - 1
+                    combined = np.array(combined_due)
+                    gradient = np.sign(combined - value)
+                    gradient[gradient == 0] = 1.0
+                    # Linearized regret of the ensemble against each member.
+                    instant = gradient[:, None] * (combined[:, None] - members_due)
+                    instant[np.isnan(instant)] = 0.0
+                    regret[rows] = self.forgetting * regret[rows] + instant
+                    squares[rows] = self.forgetting * squares[rows] + instant * instant
             mae = errors.updated(value)
         for member in self.forecasters:
             member.learn_one(value)
@@ -176,7 +201,11 @@ class EnsembleForecaster(BaseForecaster):
         issued = self._issued(forecasts, regret, squares, stale)
         if issued is not None and issued[2]:
             stale = self._stale + 1
-        if not (np.isfinite(regret).all() and np.isfinite(squares).all()):
+        if not (
+            self._rust.finite_arrays((regret, squares))
+            if self._rust is not None
+            else np.isfinite(regret).all() and np.isfinite(squares).all()
+        ):
             raise OverflowError("Forecast arithmetic exceeds the float range")
         self._regret, self._squares = regret, squares
         self._stale = stale
@@ -212,6 +241,11 @@ class EnsembleForecaster(BaseForecaster):
             ],
             dtype=float,
         )
+        if self._rust is not None:
+            combined = self._rust.ensemble_combine(
+                (regret, squares), members, min(stale, self.horizon), reduction_block()
+            )
+            return tuple(combined), members, False
         available = ~np.isnan(members[:, 0])
         rows = np.minimum(stale + np.arange(self.horizon), self.horizon - 1)
         weights = self._weights(regret, squares)[rows] * available
