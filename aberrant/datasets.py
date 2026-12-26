@@ -35,6 +35,7 @@ from typing import IO, Literal
 
 import numpy as np
 
+from aberrant._utils.backend import Backend, resolve_backend
 from aberrant._utils.rng import Rng
 from aberrant._utils.validation import coerce_finite_number, coerce_integer_count
 
@@ -390,7 +391,21 @@ DATASETS: Mapping[Dataset, DatasetInfo] = MappingProxyType(
 """Every dataset's `DatasetInfo`, read-only."""
 
 
-class DatasetStream:
+class _Stream:
+    # Preserve the implementation choice, never the extension, in pickles.
+    backend: Backend = "auto"
+
+    def __init__(self, backend: Backend) -> None:
+        resolve_backend(backend)
+        self.backend = backend
+
+    @property
+    def active_backend(self) -> Literal["python", "rust"]:
+        """Which implementation replays the stream."""
+        return "rust" if resolve_backend(self.backend) is not None else "python"
+
+
+class DatasetStream(_Stream):
     """A labelled NumPy archive, replayed row by row.
 
     Iterating yields ``(features, label)`` pairs: features named
@@ -401,9 +416,17 @@ class DatasetStream:
         path: An ``.npz`` file with a two-dimensional array ``X`` and a label
             array ``y`` of the same length.
         info: The registered dataset the file holds, if any.
+        backend: Select how rows are converted to feature dictionaries.
     """
 
-    def __init__(self, path: str | Path, info: DatasetInfo | None = None) -> None:
+    def __init__(
+        self,
+        path: str | Path,
+        info: DatasetInfo | None = None,
+        *,
+        backend: Backend = "auto",
+    ) -> None:
+        super().__init__(backend)
         self.path = Path(path)
         self.info = info
 
@@ -422,7 +445,7 @@ class DatasetStream:
         return features, labels
 
     def __iter__(self) -> Iterator[Sample]:
-        return _samples(*self.arrays())
+        return _samples(*self.arrays(), self.backend)
 
     def __len__(self) -> int:
         return len(self.arrays()[1])
@@ -434,15 +457,22 @@ class DatasetStream:
 _SAMPLE_CHUNK_SIZE = 1024
 
 
-def _samples(features: np.ndarray, labels: np.ndarray) -> Iterator[Sample]:
+def _samples(
+    features: np.ndarray, labels: np.ndarray, backend: Backend
+) -> Iterator[Sample]:
+    rust = resolve_backend(backend)
     names = [f"feature_{index}" for index in range(features.shape[1])]
     n_rows = len(features)
     for start in range(0, n_rows, _SAMPLE_CHUNK_SIZE):
         stop = start + _SAMPLE_CHUNK_SIZE
-        for row, label in zip(
-            features[start:stop].tolist(), labels[start:stop].tolist(), strict=True
-        ):
-            yield dict(zip(names, row, strict=True)), int(label)
+        # NumPy preserves the scalar type and handles strides and byte order.
+        rows = features[start:stop].tolist()
+        targets = labels[start:stop].tolist()
+        if rust is not None and type(features) is np.ndarray and features.ndim == 2:
+            yield from zip(rust.SampleRows(names, rows), map(int, targets), strict=True)
+        else:
+            for row, label in zip(rows, targets, strict=True):
+                yield dict(zip(names, row, strict=True)), int(label)
 
 
 Anomaly = Literal["spike", "level_shift", "variance", "flatline", "decoupling"]
@@ -473,7 +503,7 @@ class InjectedAnomaly:
     stop: int
 
 
-class SyntheticStream:
+class SyntheticStream(_Stream):
     """A generated labelled stream, replayed row by row like `DatasetStream`.
 
     Attributes:
@@ -485,7 +515,10 @@ class SyntheticStream:
         features: np.ndarray,
         labels: np.ndarray,
         anomalies: tuple[InjectedAnomaly, ...],
+        *,
+        backend: Backend = "auto",
     ) -> None:
+        super().__init__(backend)
         self._features = features
         self._labels = labels
         self.anomalies = anomalies
@@ -495,7 +528,7 @@ class SyntheticStream:
         return self._features.copy(), self._labels.copy()
 
     def __iter__(self) -> Iterator[Sample]:
-        return _samples(self._features, self._labels)
+        return _samples(self._features, self._labels, self.backend)
 
     def __len__(self) -> int:
         return len(self._labels)
@@ -519,6 +552,7 @@ def synthetic(
     season_length: int | None = 100,
     noise: float = 0.1,
     seed: int = 0,
+    backend: Backend = "auto",
 ) -> SyntheticStream:
     """Generate a labelled stream with known anomalies, without a download.
 
@@ -552,6 +586,8 @@ def synthetic(
             for none.
         noise: Standard deviation of each feature's own noise.
         seed: Seed of the generator.
+        backend: Choose `python`, `rust` or `auto` for the random stream,
+            mean-reverting walk and replay.
     """
     n_samples = coerce_integer_count(n_samples, label="n_samples")
     n_features = coerce_integer_count(n_features, label="n_features")
@@ -573,12 +609,14 @@ def synthetic(
             "n_anomalies anomalies of this length"
         )
 
-    rng = Rng(seed)
+    rng = Rng(seed, backend=backend)
     shared = _shared_signal(rng, n_samples, season_length)
     offsets = rng.uniform(-1.0, 1.0, n_features)
     weights = rng.uniform(0.5, 1.5, n_features) * rng.choice([-1.0, 1.0], n_features)
     own = rng.normal(0.0, noise, (n_samples, n_features))
-    features = offsets + np.outer(shared, weights) + own
+    features = np.outer(shared, weights)
+    features += offsets
+    features += own
     scale = np.maximum(features[: prefix or n_samples].std(axis=0), 1e-12)
     labels = np.zeros(n_samples, dtype=np.int64)
 
@@ -597,7 +635,7 @@ def synthetic(
             _distort(window, kind, scale[column], rng)
         labels[start:stop] = 1
         injected.append(InjectedAnomaly(kind, f"feature_{column}", start, stop))
-    return SyntheticStream(features, labels, tuple(injected))
+    return SyntheticStream(features, labels, tuple(injected), backend=backend)
 
 
 def _kinds(anomalies: Sequence[Anomaly], n_features: int) -> tuple[Anomaly, ...]:
@@ -613,15 +651,20 @@ def _kinds(anomalies: Sequence[Anomaly], n_features: int) -> tuple[Anomaly, ...]
 
 def _shared_signal(rng: Rng, n_samples: int, season_length: int | None) -> np.ndarray:
     """A slow mean-reverting random walk, plus a seasonal cycle if asked."""
-    walk = np.empty(n_samples)
-    level = 0.0
-    for index, step in enumerate(rng.normal(0.0, 0.05, n_samples)):
-        level = 0.98 * level + step
-        walk[index] = level
+    walk: np.ndarray = rng.normal(0.0, 0.05, n_samples)
+    rust = resolve_backend(rng.backend)
+    if rust is not None:
+        rust.synthetic_walk(walk)
+    else:
+        level = 0.0
+        for index, step in enumerate(walk):
+            level = 0.98 * level + step
+            walk[index] = level
     if season_length is None:
         return walk
     season = coerce_integer_count(season_length, label="season_length")
-    return walk + np.sin(2 * np.pi * np.arange(n_samples) / season)
+    walk += np.sin(2 * np.pi * np.arange(n_samples) / season)
+    return walk
 
 
 def _distort(window: np.ndarray, kind: Anomaly, scale: float, rng: Rng) -> None:
@@ -699,16 +742,20 @@ def download(dataset: Dataset | str, *, force: bool = False) -> Path:
     return path
 
 
-def load(dataset: Dataset | str, *, fetch: bool = True) -> DatasetStream:
+def load(
+    dataset: Dataset | str, *, fetch: bool = True, backend: Backend = "auto"
+) -> DatasetStream:
     """A verified registered dataset as a replayable stream.
 
     Args:
         dataset: The dataset, or its value such as ``"shuttle"``.
         fetch: Download the dataset when no verified copy is cached.
+        backend: Select how rows are converted to feature dictionaries.
 
     Raises:
         FileNotFoundError: ``fetch`` is false and no verified copy is cached.
     """
+    resolve_backend(backend)
     dataset = Dataset(dataset)
     path = _cached_path(dataset)
     if not _is_verified(path, dataset.info):
@@ -718,7 +765,7 @@ def load(dataset: Dataset | str, *, fetch: bool = True) -> DatasetStream:
                 f"call download({dataset.value!r}) or load it with fetch=True"
             )
         download(dataset, force=True)
-    return DatasetStream(path, dataset.info)
+    return DatasetStream(path, dataset.info, backend=backend)
 
 
 __all__ = [
