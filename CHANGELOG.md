@@ -9,6 +9,9 @@ Semantic Versioning.
 
 ### Added
 
+- Optional Rust lag vectors, inverse differences and per-lead ensemble
+  updates for `LagForecaster` and `EnsembleForecaster`. The forecaster
+  comparison script can now pin a backend for every nested model.
 - Optional Rust covariance, tangent filter and variance updates for
   `KalmanForecaster` with both fixed and learned ratios.
 - Optional Rust forecast paths, readout updates and error tracking for

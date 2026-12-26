@@ -27,6 +27,18 @@ impl ForecastPath {
         check(out.dimensions() == 1)?;
         out.copy_from_slice(py, self.0.design())
     }
+    fn features<'py>(
+        &mut self,
+        names: &Bound<'py, pyo3::types::PyTuple>,
+    ) -> PyResult<Bound<'py, pyo3::types::PyDict>> {
+        let design = self.0.design();
+        check(names.len() == design.len() - 1)?;
+        let result = pyo3::types::PyDict::new(names.py());
+        for (name, value) in names.iter().zip(design) {
+            result.set_item(name, *value)?;
+        }
+        Ok(result)
+    }
     fn advance(&mut self, step: f64) -> PyResult<f64> {
         self.0
             .advance(step)

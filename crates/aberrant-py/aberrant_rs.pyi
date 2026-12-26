@@ -3,6 +3,9 @@
 from typing import Any, Self, final
 
 __all__ = [
+    "ensemble_update",
+    "ensemble_weights",
+    "ensemble_combine",
     "kalman_ratios",
     "kalman_tangents",
     "kalman_correct",
@@ -908,6 +911,7 @@ class ForecastPath:
         lagged: list[float],
     ) -> Self: ...
     def design(self, out: Any) -> None: ...
+    def features(self, names: tuple[str, ...]) -> dict[str, float]: ...
     def advance(self, step: float) -> float: ...
 
 def echo_drive(projected: Any, inputs: Any, biases: Any, u: float) -> None: ...
@@ -939,3 +943,15 @@ def kalman_scales(
     out: Any,
 ) -> None: ...
 def finite_arrays(arrays: tuple[Any, ...]) -> bool: ...
+def ensemble_update(
+    state: tuple[Any, Any],
+    leads: list[int],
+    combined: list[float],
+    members: Any,
+    target: float,
+    forgetting: float,
+) -> None: ...
+def ensemble_weights(state: tuple[Any, Any], block: int, out: Any) -> None: ...
+def ensemble_combine(
+    state: tuple[Any, Any], members: Any, age: int, block: int
+) -> list[float]: ...

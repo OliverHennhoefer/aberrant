@@ -37,10 +37,12 @@ from __future__ import annotations
 import argparse
 import math
 from collections.abc import Callable
+from functools import partial
 from typing import cast
 
 import numpy as np
 
+from aberrant._utils.backend import BACKENDS, Backend
 from aberrant.base.protocols import ForecasterProtocol, RegressorProtocol
 from aberrant.evaluate import ForecastEvaluator
 from aberrant.forecast import (
@@ -112,22 +114,29 @@ def series(n: int, seed: int) -> dict[str, list[float]]:
     }
 
 
-def forecasters(horizon: int) -> dict[str, Callable[[], ForecasterProtocol]]:
+def forecasters(
+    horizon: int, backend: Backend = "auto"
+) -> dict[str, Callable[[], ForecasterProtocol]]:
     h = horizon
     m = SEASON
 
     def lagged(
-        regressor: Callable[[], RegressorProtocol],
+        regressor: Callable[..., RegressorProtocol],
     ) -> Callable[[], ForecasterProtocol]:
-        return lambda: LagForecaster(regressor(), horizon=h, order=3)
+        return lambda: LagForecaster(
+            regressor(backend=backend), horizon=h, backend=backend, order=3
+        )
 
     def classic() -> list[ForecasterProtocol]:
         return [
-            HoltWinters(season_length=m, horizon=h),
-            KalmanForecaster(horizon=h, season_length=m),
-            AutoRegressive(horizon=h, order=2, season_length=m, seasonal_order=1),
+            HoltWinters(season_length=m, horizon=h, backend=backend),
+            KalmanForecaster(horizon=h, backend=backend, season_length=m),
+            AutoRegressive(
+                horizon=h, backend=backend, order=2, season_length=m, seasonal_order=1
+            ),
             AutoRegressive(
                 horizon=h,
+                backend=backend,
                 order=2,
                 season_length=m,
                 seasonal_order=1,
@@ -137,24 +146,33 @@ def forecasters(horizon: int) -> dict[str, Callable[[], ForecasterProtocol]]:
         ]
 
     return {
-        "SeasonalNaive": lambda: SeasonalNaive(season_length=m, horizon=h),
-        "HoltWinters": lambda: HoltWinters(season_length=m, horizon=h),
-        "Kalman(level, fixed)": lambda: KalmanForecaster(horizon=h, learn_ratios=False),
-        "Kalman(level)": lambda: KalmanForecaster(horizon=h),
-        "Kalman(trend)": lambda: KalmanForecaster(horizon=h, slope_ratio=0.01),
+        "SeasonalNaive": lambda: SeasonalNaive(
+            season_length=m, horizon=h, backend=backend
+        ),
+        "HoltWinters": lambda: HoltWinters(season_length=m, horizon=h, backend=backend),
+        "Kalman(level, fixed)": lambda: KalmanForecaster(
+            horizon=h, backend=backend, learn_ratios=False
+        ),
+        "Kalman(level)": lambda: KalmanForecaster(horizon=h, backend=backend),
+        "Kalman(trend)": lambda: KalmanForecaster(
+            horizon=h, backend=backend, slope_ratio=0.01
+        ),
         "Kalman(season, fixed)": lambda: KalmanForecaster(
-            horizon=h, season_length=m, learn_ratios=False
+            horizon=h, backend=backend, season_length=m, learn_ratios=False
         ),
-        "Kalman(season)": lambda: KalmanForecaster(horizon=h, season_length=m),
+        "Kalman(season)": lambda: KalmanForecaster(
+            horizon=h, backend=backend, season_length=m
+        ),
         "Kalman(trend, season)": lambda: KalmanForecaster(
-            horizon=h, slope_ratio=0.01, season_length=m
+            horizon=h, backend=backend, slope_ratio=0.01, season_length=m
         ),
-        "AR(p=2)": lambda: AutoRegressive(horizon=h, order=2),
+        "AR(p=2)": lambda: AutoRegressive(horizon=h, backend=backend, order=2),
         "AR(p=2, P=1)": lambda: AutoRegressive(
-            horizon=h, order=2, season_length=m, seasonal_order=1
+            horizon=h, backend=backend, order=2, season_length=m, seasonal_order=1
         ),
         "AR(p=2, P=1, d=1, D=1)": lambda: AutoRegressive(
             horizon=h,
+            backend=backend,
             order=2,
             season_length=m,
             seasonal_order=1,
@@ -164,21 +182,27 @@ def forecasters(horizon: int) -> dict[str, Callable[[], ForecasterProtocol]]:
         "Lag(RLS)": lagged(RLSRegressor),
         "Lag(PassiveAggressive)": lagged(PassiveAggressiveRegressor),
         "Lag(SGD Huber)": lagged(SGDRegressor),
-        "Lag(RandomFourier)": lagged(lambda: RandomFourierRegressor(seed=0)),
-        "Lag(KNN)": lagged(lambda: KNNRegressor(k=10, weighted=True)),
+        "Lag(RandomFourier)": lagged(partial(RandomFourierRegressor, seed=0)),
+        "Lag(KNN)": lagged(partial(KNNRegressor, k=10, weighted=True)),
         "Lag(HoeffdingTree)": lagged(HoeffdingTreeRegressor),
-        "Lag(AdaptiveForest)": lagged(lambda: AdaptiveRandomForestRegressor(seed=0)),
-        "EchoState": lambda: EchoStateForecaster(horizon=h, seed=0),
+        "Lag(AdaptiveForest)": lagged(partial(AdaptiveRandomForestRegressor, seed=0)),
+        "EchoState": lambda: EchoStateForecaster(horizon=h, backend=backend, seed=0),
         "EchoState(D=1)": lambda: EchoStateForecaster(
-            horizon=h, season_length=m, seasonal_difference=1, seed=0
+            horizon=h, backend=backend, season_length=m, seasonal_difference=1, seed=0
         ),
-        "Ensemble(classic)": lambda: EnsembleForecaster(classic()),
+        "Ensemble(classic)": lambda: EnsembleForecaster(classic(), backend=backend),
         "Ensemble(mixed)": lambda: EnsembleForecaster(
             [
                 *classic(),
-                LagForecaster(HoeffdingTreeRegressor(), horizon=h, order=3),
-                EchoStateForecaster(horizon=h, seed=0),
-            ]
+                LagForecaster(
+                    HoeffdingTreeRegressor(backend=backend),
+                    horizon=h,
+                    backend=backend,
+                    order=3,
+                ),
+                EchoStateForecaster(horizon=h, backend=backend, seed=0),
+            ],
+            backend=backend,
         ),
     }
 
@@ -220,9 +244,11 @@ def summary(results: Results) -> list[tuple[str, float, int, float]]:
     return sorted(rows, key=lambda row: row[1])
 
 
-def run(events: int, burn_in: int, horizon: int, seeds: range) -> Results:
+def run(
+    events: int, burn_in: int, horizon: int, seeds: range, backend: Backend = "auto"
+) -> Results:
     """Mean scores of every forecaster on every series over ``seeds``."""
-    factories = forecasters(horizon)
+    factories = forecasters(horizon, backend)
     totals: dict[str, dict[str, list[tuple[float, ...]]]] = {}
     for seed in seeds:
         for name, values in series(events, seed).items():
@@ -276,6 +302,12 @@ def _print_markdown(results: Results, h: int) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument(
+        "--backend",
+        choices=BACKENDS,
+        default="auto",
+        help="select the same backend throughout the model hierarchy",
+    )
     parser.add_argument("--events", type=int, default=4000)
     parser.add_argument("--burn-in", type=int, default=1000)
     parser.add_argument("--horizon", type=int, default=6)
@@ -285,7 +317,7 @@ def main() -> None:
     args = parser.parse_args()
 
     seeds = range(args.seed, args.seed + args.seeds)
-    results = run(args.events, args.burn_in, args.horizon, seeds)
+    results = run(args.events, args.burn_in, args.horizon, seeds, args.backend)
     if args.markdown:
         _print_markdown(results, args.horizon)
     else:

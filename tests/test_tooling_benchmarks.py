@@ -226,3 +226,13 @@ def test_kalman_cases_reach_a_fitted_model():
             issued = step(i)
         assert issued is not None
         assert len(issued.mean) == (24 if "seasonal" in case.name else 1)
+
+
+def test_nested_cases_isolate_child_costs():
+    cases = [c for c in tooling.cases("python", 105) if c.suite == "nested"]
+    assert len(cases) == 8
+    for case in cases:
+        step = case.build()
+        for i in range(105):
+            issued = step(i)
+        assert len(issued.mean) == int(case.name.split("@")[1].split("-")[0])
