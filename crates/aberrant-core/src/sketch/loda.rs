@@ -77,6 +77,14 @@ struct SparseRow {
     entries: Vec<(usize, f64)>,
 }
 
+impl SparseRow {
+    fn project(&self, values: &[f64]) -> f64 {
+        self.entries
+            .iter()
+            .fold(0., |sum, &(i, w)| sum + w * values[i])
+    }
+}
+
 /// Bounded streaming adaptation of LODA.
 #[derive(Clone, Debug)]
 pub struct Loda {
@@ -97,8 +105,6 @@ pub struct Loda {
     warmup_buffer: Vec<f64>,
     /// Bin edges `(n_projections, n_bins + 1)`.
     bin_edges: Vec<f64>,
-    /// Interior bin edges `(n_projections, n_bins - 1)` for O(log `n_bins`) lookup.
-    inner_edges: Vec<f64>,
     /// Bin counts `(n_projections, n_bins)`.
     bin_counts: Vec<f64>,
     /// Bin totals `(n_projections,)`.
@@ -164,7 +170,6 @@ impl Loda {
             sparse_rows: Vec::new(),
             warmup_buffer: Vec::new(),
             bin_edges: Vec::new(),
-            inner_edges: Vec::new(),
             bin_counts: Vec::new(),
             bin_totals: Vec::new(),
             ready: false,
@@ -234,7 +239,6 @@ impl Loda {
         self.sparse_rows.clear();
         self.warmup_buffer.clear();
         self.bin_edges.clear();
-        self.inner_edges.clear();
         self.bin_counts.clear();
         self.bin_totals.clear();
         self.ready = false;
@@ -274,17 +278,6 @@ impl Loda {
         }
     }
 
-    fn rebuild_inner_edges(&mut self) {
-        let n_inner = self.n_bins - 1;
-        let stride = self.n_bins + 1;
-        self.inner_edges.clear();
-        self.inner_edges.reserve(self.n_projections * n_inner);
-        for p in 0..self.n_projections {
-            let row = &self.bin_edges[p * stride..(p + 1) * stride];
-            self.inner_edges.extend_from_slice(&row[1..self.n_bins]);
-        }
-    }
-
     fn initialize_projection_matrix(&mut self, dim: usize) {
         if self.dim.is_some() {
             return;
@@ -309,22 +302,9 @@ impl Loda {
     }
 
     #[inline]
-    fn project_into(&self, values: &[f64], out: &mut Vec<f64>) {
-        out.clear();
-        out.reserve(self.n_projections);
-        for row in &self.sparse_rows {
-            let mut acc = 0.0f64;
-            for &(feat, weight) in &row.entries {
-                acc += weight * values[feat];
-            }
-            out.push(acc);
-        }
-    }
-
-    #[inline]
     fn bin_index(&self, projection: usize, value: f64) -> usize {
-        let n_inner = self.n_bins - 1;
-        let inner = &self.inner_edges[projection * n_inner..(projection + 1) * n_inner];
+        let start = projection * (self.n_bins + 1);
+        let inner = &self.bin_edges[start + 1..start + self.n_bins];
         inner.partition_point(|&edge| edge <= value)
     }
 
@@ -366,7 +346,6 @@ impl Loda {
             }
             dst[nb] = high;
         }
-        self.rebuild_inner_edges();
 
         self.bin_counts = vec![0.0; np * nb];
         for row in self.warmup_buffer.chunks_exact(np) {
@@ -376,12 +355,11 @@ impl Loda {
             }
         }
         self.bin_totals = vec![n_rows as f64; np];
-        self.warmup_buffer.clear();
-        self.warmup_buffer.shrink_to_fit();
+        self.warmup_buffer = Vec::new();
         self.ready = true;
     }
 
-    fn update_histograms(&mut self, projected: &[f64]) {
+    fn update_histograms(&mut self, values: &[f64]) {
         if self.decay < 1.0 {
             let decay = self.decay;
             for c in &mut self.bin_counts {
@@ -392,8 +370,8 @@ impl Loda {
             }
         }
         let nb = self.n_bins;
-        for (p, &val) in projected.iter().enumerate() {
-            let b = self.bin_index(p, val);
+        for (p, row) in self.sparse_rows.iter().enumerate() {
+            let b = self.bin_index(p, row.project(values));
             self.bin_counts[p * nb + b] += 1.0;
             self.bin_totals[p] += 1.0;
         }
@@ -408,16 +386,12 @@ impl Loda {
         self.validate_values(values)?;
         self.initialize_projection_matrix(values.len());
 
-        let mut projected = Vec::with_capacity(self.n_projections);
-        self.project_into(values, &mut projected);
-
         if self.ready {
-            self.update_histograms(&projected);
+            self.update_histograms(values);
         } else {
-            self.warmup_buffer.extend_from_slice(&projected);
-            if self.warmup_buffer.len() / self.n_projections >= self.warm_up {
-                self.fit_histograms_from_buffer();
-            }
+            self.warmup_buffer
+                .extend(self.sparse_rows.iter().map(|row| row.project(values)));
+            self.fit_histograms_from_buffer();
         }
         self.samples_seen += 1;
         Ok(())
@@ -429,7 +403,7 @@ impl Loda {
     ///
     /// Returns [`LodaError`] if `values` is empty, non-finite, or mismatched in width.
     pub fn score(&self, values: &[f64]) -> Result<f64, LodaError> {
-        let probabilities = self.bin_probabilities(values)?;
+        let probabilities: Vec<_> = self.bin_probabilities(values)?.collect();
         Ok(map_sum(&probabilities, 0, |p| -p.ln()) / self.n_projections as f64)
     }
 
@@ -438,27 +412,22 @@ impl Loda {
     ///
     /// # Errors
     /// Returns a validation error for an invalid feature vector.
-    pub fn bin_probabilities(&self, values: &[f64]) -> Result<Vec<f64>, LodaError> {
+    pub fn bin_probabilities(
+        &self,
+        values: &[f64],
+    ) -> Result<impl ExactSizeIterator<Item = f64>, LodaError> {
         self.validate_values(values)?;
-        if !self.ready || self.dim.is_none() {
-            return Ok(Vec::new());
-        }
-        let nb = self.n_bins;
-        let pseudo = self.pseudocount;
-        let pseudo_bins = pseudo * (nb as f64);
-
-        let mut terms = Vec::with_capacity(self.n_projections);
-        for (p, row) in self.sparse_rows.iter().enumerate() {
-            let mut proj = 0.0f64;
-            for &(feat, weight) in &row.entries {
-                proj += weight * values[feat];
-            }
-            let b = self.bin_index(p, proj);
-            let count = self.bin_counts[p * nb + b];
-            let mass = (count + pseudo) / (self.bin_totals[p] + pseudo_bins);
-            terms.push(mass);
-        }
-        Ok(terms)
+        let rows = if self.ready {
+            &self.sparse_rows[..]
+        } else {
+            &[]
+        };
+        let pseudo_bins = self.pseudocount * self.n_bins as f64;
+        Ok(rows.iter().enumerate().map(move |(p, row)| {
+            let b = self.bin_index(p, row.project(values));
+            let count = self.bin_counts[p * self.n_bins + b];
+            (count + self.pseudocount) / (self.bin_totals[p] + pseudo_bins)
+        }))
     }
 
     /// Compute per-feature attribution shares above the mean histogram entropy.
@@ -485,11 +454,7 @@ impl Loda {
                 -m * m.ln()
             });
 
-            let mut proj = 0.0f64;
-            for &(feat, weight) in &row.entries {
-                proj += weight * values[feat];
-            }
-            let b = self.bin_index(p, proj);
+            let b = self.bin_index(p, row.project(values));
             let term = -((counts[b] + pseudo) / denom).ln();
             let excess = term - entropy;
             let active = row.entries.len() as f64;
@@ -551,7 +516,6 @@ impl Loda {
                 self.sparse_rows.clear();
                 self.warmup_buffer.clear();
                 self.bin_edges.clear();
-                self.inner_edges.clear();
                 self.bin_counts.clear();
                 self.bin_totals.clear();
                 self.ready = false;
@@ -599,11 +563,6 @@ impl Loda {
                 self.rebuild_sparse_rows(d);
                 self.warmup_buffer.clone_from(&state.warmup_buffer);
                 self.bin_edges.clone_from(&state.bin_edges);
-                if state.ready {
-                    self.rebuild_inner_edges();
-                } else {
-                    self.inner_edges.clear();
-                }
                 self.bin_counts.clone_from(&state.bin_counts);
                 self.bin_totals.clone_from(&state.bin_totals);
                 self.ready = state.ready;
@@ -619,6 +578,26 @@ impl Loda {
 #[allow(clippy::float_cmp, reason = "exact round-trip checks")]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interior_edges_include_their_right_bin_after_restore() {
+        let mut model = Loda::new(1, 2, None, 2, 1., 1., 7).unwrap();
+        model.learn(&[0.]).unwrap();
+        assert_eq!(model.bin_probabilities(&[1.]).unwrap().len(), 0);
+        model.learn(&[1.]).unwrap();
+        let mut state = model.export();
+        state.projection_matrix = vec![1.];
+        state.bin_edges = vec![0., 1., 2.];
+        state.bin_counts = vec![0., 2.];
+        model.import(&state).unwrap();
+        for (x, expected) in [
+            (f64::from_bits(1_f64.to_bits() - 1), 0.25),
+            (1., 0.75),
+            (2., 0.75),
+        ] {
+            assert!(model.bin_probabilities(&[x]).unwrap().eq([expected]));
+        }
+    }
 
     #[test]
     fn imported_state_continues_exactly() {

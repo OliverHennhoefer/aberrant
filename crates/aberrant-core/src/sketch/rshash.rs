@@ -342,24 +342,26 @@ impl RSHash {
         Ok(())
     }
 
-    fn normalize_into(&self, values: &[f64], out: &mut Vec<f64>) {
-        out.clear();
-        out.reserve(values.len());
+    fn normalized(&self, values: &[f64]) -> Vec<f64> {
         if self.mean.is_empty() {
-            out.extend_from_slice(values);
-            return;
+            return values.to_vec();
         }
+        let centered = values.iter().zip(&self.mean).map(|(x, mean)| x - mean);
         if self.n_stats < 2 {
-            for (v, &mu) in values.iter().zip(self.mean.iter()) {
-                out.push(v - mu);
-            }
-            return;
+            return centered.collect();
         }
         let denom = (self.n_stats - 1) as f64;
-        for i in 0..values.len() {
-            let var = self.m2[i] / denom;
-            let std = var.max(STD_FLOOR_SQ).sqrt();
-            out.push((values[i] - self.mean[i]) / std);
+        centered
+            .zip(&self.m2)
+            .map(|(x, m2)| x / (m2 / denom).max(STD_FLOOR_SQ).sqrt())
+            .collect()
+    }
+
+    fn query_scale(&self, decay_factor: f64) -> f64 {
+        if self.samples_seen == 0 || self.decay == 0.0 {
+            self.scale
+        } else {
+            self.scale * decay_factor
         }
     }
 
@@ -380,7 +382,8 @@ impl RSHash {
         }
     }
 
-    fn bucket_indices(&self, normalized: &[f64]) -> Vec<usize> {
+    fn bucket_indices(&self, values: &[f64]) -> Vec<usize> {
+        let normalized = self.normalized(values);
         let n_members = self.n_members;
         let n_hashes = self.n_hashes;
         let sub_size = self.resolved_subspace_size.unwrap_or(0);
@@ -434,27 +437,14 @@ impl RSHash {
         self.initialize_hash_state(values.len())?;
 
         let buckets = match scored {
-            Some((cached_bits, cached_buckets))
-                if cached_bits.len() == values.len()
-                    && cached_bits
-                        .iter()
-                        .zip(values.iter())
-                        .all(|(&b, v)| b == v.to_bits()) =>
+            Some((bits, indices))
+                if bits.iter().copied().eq(values.iter().map(|x| x.to_bits())) =>
             {
-                cached_buckets
+                indices
             }
-            _ => {
-                let mut normalized = Vec::with_capacity(values.len());
-                self.normalize_into(values, &mut normalized);
-                self.bucket_indices(&normalized)
-            }
+            _ => self.bucket_indices(values),
         };
-
-        let mut scale = if self.samples_seen == 0 || self.decay == 0.0 {
-            self.scale
-        } else {
-            self.scale * decay_factor
-        };
+        let mut scale = self.query_scale(decay_factor);
         if scale < SCALE_RENORM_THRESHOLD {
             for c in &mut self.counts {
                 *c *= scale;
@@ -484,6 +474,7 @@ impl RSHash {
     /// Returns [`RSHashError`] if `values` is invalid.
     pub fn score(&mut self, values: &[f64], decay_factor: f64) -> Result<f64, RSHashError> {
         let (mass, minima) = self.occupancies(values, decay_factor)?;
+        let minima: Vec<_> = minima.collect();
         let normalizer = (1.0 + mass).ln();
         let total = map_sum(&minima, 0, |value| {
             if value >= mass {
@@ -504,44 +495,38 @@ impl RSHash {
         &mut self,
         values: &[f64],
         decay_factor: f64,
-    ) -> Result<(f64, Vec<f64>), RSHashError> {
+    ) -> Result<(f64, impl ExactSizeIterator<Item = f64>), RSHashError> {
         self.validate_values(values)?;
         if !decay_factor.is_finite() || decay_factor < 0.0 {
             return Err(RSHashError::NotFinite);
         }
-        if self.resolved_subspace_size.is_none() || self.samples_seen < self.warm_up {
-            return Ok((1.0, Vec::new()));
-        }
-
-        let mut z_values = Vec::with_capacity(values.len());
-        self.normalize_into(values, &mut z_values);
-        let buckets = self.bucket_indices(&z_values);
-
-        let query_scale = if self.samples_seen == 0 || self.decay == 0.0 {
-            self.scale
-        } else {
-            self.scale * decay_factor
-        };
-        let mass = (self.mass * query_scale).max(1.0);
-        let n_members = self.n_members;
-        let n_hashes = self.n_hashes;
+        let scale = self.query_scale(decay_factor);
+        let (mass, buckets) =
+            if self.resolved_subspace_size.is_none() || self.samples_seen < self.warm_up {
+                (1.0, &[][..])
+            } else {
+                let indices = self.bucket_indices(values);
+                let bits = values.iter().map(|x| x.to_bits()).collect();
+                let saved = self.scored.insert((bits, indices));
+                ((self.mass * scale).max(1.0), saved.1.as_slice())
+            };
+        let counts = &self.counts;
         let width = self.sketch_width;
-        let mut minima = Vec::with_capacity(n_members);
-        for member in 0..n_members {
-            let mut min_occ = f64::INFINITY;
-            for table in 0..n_hashes {
-                let table_idx = member * n_hashes + table;
-                let bucket = buckets[table_idx];
-                let occ = self.counts[table_idx * width + bucket] * query_scale;
-                if occ < min_occ {
-                    min_occ = occ;
+        let hashes = self.n_hashes;
+        let minima = buckets
+            .chunks_exact(hashes)
+            .enumerate()
+            .map(move |(member, row)| {
+                let mut minimum = f64::INFINITY;
+                for (table, &bucket) in row.iter().enumerate() {
+                    let index = (member * hashes + table) * width + bucket;
+                    let count = counts[index] * scale;
+                    if count < minimum {
+                        minimum = count;
+                    }
                 }
-            }
-            minima.push(min_occ.max(0.0));
-        }
-        let bits: Vec<u64> = values.iter().map(|v| v.to_bits()).collect();
-        self.scored = Some((bits, buckets));
-
+                minimum.max(0.)
+            });
         Ok((mass, minima))
     }
 
@@ -666,6 +651,26 @@ impl RSHash {
 #[allow(clippy::float_cmp, reason = "exact round-trip checks")]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_counts_do_not_change_the_next_update() {
+        let mut a = RSHash::new(4, 2, 8, None, 1., 0.1, 2, 42).unwrap();
+        let mut b = a.clone();
+        let probe = [0., 1.];
+        assert_eq!(a.occupancies(&probe, 1.).unwrap().1.len(), 0);
+        for x in [0., 1., -0., 9., 7.] {
+            if a.samples_seen >= 2 {
+                let (_, mut counts) = a.occupancies(&probe, 0.75).unwrap();
+                assert_eq!(counts.len(), 4);
+                assert!(counts.all(|v| v >= 0.));
+            }
+            for model in [&mut a, &mut b] {
+                model.learn(&[x, 1.], 0.75).unwrap();
+            }
+            assert_eq!(a.counts, b.counts);
+            assert_eq!(a.rng.state(), b.rng.state());
+        }
+    }
 
     #[test]
     fn imported_state_continues_exactly() {

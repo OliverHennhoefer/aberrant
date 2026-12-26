@@ -1890,7 +1890,7 @@ mod aberrant_rs {
             values: Vec<f64>,
         ) -> PyResult<Bound<'py, PyBytes>> {
             let probabilities = self.inner.bin_probabilities(&values).map_err(loda_error)?;
-            float_bytes(py, &probabilities)
+            encode(py, probabilities.map(|p| Ok(p.to_le_bytes())))
         }
 
         /// Compute per-feature attribution shares above histogram entropy baseline.
@@ -2210,7 +2210,7 @@ mod aberrant_rs {
                 .inner
                 .occupancies(&values, decay_factor)
                 .map_err(rshash_error)?;
-            Ok((mass, float_bytes(py, &count)?))
+            Ok((mass, encode(py, count.map(|n| Ok(n.to_le_bytes())))?))
         }
 
         /// Reset learned state and re-seed the internal generator.
