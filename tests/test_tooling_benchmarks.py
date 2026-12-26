@@ -160,3 +160,10 @@ def test_transform_benchmarks_use_stable_seeds_and_cover_initialisation():
             tooling._measure(case, 101, 0)["trace"]
             == tooling._measure(case, 101, 0)["trace"]
         )
+
+
+def test_all_rolling_statistics_have_benchmarks():
+    from aberrant.transform._sequence import _STATISTIC  # noqa: PLC0415
+
+    names = {c.name for c in tooling.cases("python", 101) if c.suite == "sequence"}
+    assert {f"RollingStatistic@{s}" for s in _STATISTIC} <= names

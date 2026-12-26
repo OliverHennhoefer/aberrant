@@ -3,6 +3,7 @@
 from typing import Any, Self, final
 
 __all__ = [
+    "SequenceKernel",
     "minmax_learn",
     "minmax_transform",
     "standard_learn",
@@ -783,3 +784,19 @@ def projection_result(data: Any) -> dict[str, float]: ...
 def pca_matrix(
     values: Any, projected: Any, decay: float, residual: float | None, out: Any
 ) -> None: ...
+
+@final
+class SequenceKernel:
+    def __new__(
+        cls, name: str, size: int, parameter: float, lags: list[int], memory: int
+    ) -> Self: ...
+    def step(
+        self, state: tuple[Any, ...], value: float
+    ) -> tuple[tuple[Any, ...], tuple[float, ...]] | None: ...
+    def outputs(
+        self,
+        values: dict[str, float],
+        previous: dict[str, tuple[Any, ...]],
+        initial: tuple[Any, ...],
+        selected: frozenset[str] | None,
+    ) -> tuple[dict[str, float], dict[str, tuple[Any, ...]]] | None: ...

@@ -9,6 +9,8 @@ Semantic Versioning.
 
 ### Added
 
+- Optional Rust transitions for `Lags`, `Difference`, `ExponentialSmoother`,
+  `Deseasonalize`, `Despike` and all 17 `RollingStatistic` features.
 - Optional Rust scaling, schema checks, random projections and incremental
   PCA updates. Adding `backend` changes the catalog fingerprints of
   configurations that include these transformers.
