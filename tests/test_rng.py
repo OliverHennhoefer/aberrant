@@ -97,6 +97,25 @@ def test_sampling_without_replacement_is_a_partial_fisher_yates(n, size):
     assert rng.state == (reference.state, reference.increment)
 
 
+@pytest.mark.parametrize("seed", [0, 7, 42, 2**64 - 1])
+def test_repeated_rejections_preserve_order_and_stream_position(seed):
+    reference = Reference((seed,))
+    rng = Rng(seed)
+    bound = 2**63 + 1
+    population = 2**62 + 2**50
+    for size in (0, 1, 257, 4096):
+        actual = rng.integers(bound, size=(size, 1), dtype=np.uint64)
+        assert actual.ravel().tolist() == [
+            reference.bounded(bound) for _ in range(size)
+        ]
+        assert rng.state == (reference.state, reference.increment)
+        assert rng.choice(population, size, replace=False).tolist() == reference.sample(
+            population, size
+        )
+        assert rng.state == (reference.state, reference.increment)
+        assert rng.raw() == reference.next()
+
+
 def test_choice_with_replacement_pool_and_probabilities():
     reference = Reference((13,))
     rng = Rng(13)

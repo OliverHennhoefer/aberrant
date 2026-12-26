@@ -271,6 +271,9 @@ Semantic Versioning.
 
 ### Fixed
 
+- Avoid repeated work in the Python RNG when bounded integer arrays and
+  sampling without replacement reject many raw words. Both backends keep
+  the same values and generator positions.
 - MStream now keeps identical numeric projection coefficients, generator
   positions and signed-zero bounds across Python and Rust checkpoints.
   Its record hashes use NumPy when cancellation can change the sign.
