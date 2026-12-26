@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
+from types import ModuleType
+from typing import Any
 
 import numpy as np
 
+from aberrant._utils.backend import Backend
 from aberrant._utils.rng import Rng
-from aberrant._utils.validation import EdgeEventBoundary, coerce_integer_count
-from aberrant.base.model import BaseModel
+from aberrant._utils.validation import coerce_integer_count
 from aberrant.base.readiness import Readiness
+from aberrant.model.graph._base import EdgeModel
 
 _MatrixValue = Callable[[int, int], float]
 
@@ -153,7 +156,7 @@ class _DenseSubmatrix:
         return score / float(count)
 
 
-class AnoEdgeL(BaseModel):
+class AnoEdgeL(EdgeModel):
     """
     AnoEdge-L local dense-submatrix detector for dynamic graph edge streams.
 
@@ -190,6 +193,10 @@ class AnoEdgeL(BaseModel):
             submatrices when the time bucket advances.
         warm_up: Number of learned edges before scoring begins.
         seed: Seed for model-local sketch hash generation.
+        backend: ``"auto"`` uses Rust when the matching ``aberrant-rs`` is
+            installed and Python otherwise. ``"python"`` always uses Python.
+            ``"rust"`` requires ``aberrant[rust]`` and raises ``ImportError``
+            if it is unavailable.
 
     References:
         Bhatia, S., Wadhwa, M., Kawaguchi, K., Shah, N., Yu, P. S., &
@@ -197,23 +204,6 @@ class AnoEdgeL(BaseModel):
         https://doi.org/10.1145/3580305.3599273
         Original implementation: https://github.com/Stream-AD/AnoGraph
     """
-
-    @staticmethod
-    def _validate_parameters(
-        *,
-        sketch_rows: int,
-        sketch_cols: int,
-        n_hashes: int,
-        n_dense_submatrices: int,
-        time_decay_factor: float,
-        warm_up: int,
-    ) -> None:
-        if n_dense_submatrices > min(sketch_rows, sketch_cols):
-            raise ValueError(
-                "n_dense_submatrices cannot exceed either sketch dimension"
-            )
-        if not (0.0 < time_decay_factor <= 1.0):
-            raise ValueError("time_decay_factor must be in (0, 1]")
 
     def __init__(
         self,
@@ -228,6 +218,7 @@ class AnoEdgeL(BaseModel):
         time_decay_factor: float = 1.0,
         warm_up: int = 0,
         seed: int | None = None,
+        backend: Backend = "auto",
     ) -> None:
         sketch_rows = coerce_integer_count(sketch_rows, label="sketch_rows", minimum=1)
         sketch_cols = coerce_integer_count(sketch_cols, label="sketch_cols", minimum=1)
@@ -236,14 +227,10 @@ class AnoEdgeL(BaseModel):
             n_dense_submatrices, label="n_dense_submatrices", minimum=1
         )
         warm_up = coerce_integer_count(warm_up, label="warm_up", minimum=0)
-        self._validate_parameters(
-            sketch_rows=sketch_rows,
-            sketch_cols=sketch_cols,
-            n_hashes=n_hashes,
-            n_dense_submatrices=n_dense_submatrices,
-            time_decay_factor=time_decay_factor,
-            warm_up=warm_up,
-        )
+        if n_dense_submatrices > min(sketch_rows, sketch_cols):
+            raise ValueError(
+                "n_dense_submatrices cannot exceed either sketch dimension"
+            )
 
         self.source_key = source_key
         self.destination_key = destination_key
@@ -255,24 +242,29 @@ class AnoEdgeL(BaseModel):
         self.time_decay_factor = time_decay_factor
         self.warm_up = warm_up
         self.seed = seed
+        self.backend = backend
 
-        self._reset_state()
+        self._reset_state(seed)
 
-    def _reset_state(self) -> None:
-        self._boundary = EdgeEventBoundary(
-            source_key=self.source_key,
-            destination_key=self.destination_key,
-            time_key=self.time_key,
-        )
-        self._rng = Rng(self.seed)
+    def _init_sketches(self, rng: Rng, rust: ModuleType | None) -> None:
+        if rust is not None:
+            self._rust = rust.AnoEdgeL(
+                sketch_rows=self.sketch_rows,
+                sketch_cols=self.sketch_cols,
+                n_hashes=self.n_hashes,
+                n_dense_submatrices=self.n_dense_submatrices,
+                time_decay_factor=self.time_decay_factor,
+                seed=rng.key[0],
+            )
+            return
         hash_modulus = max(self.sketch_rows, self.sketch_cols)
-        self._hash_a = self._rng.integers(
+        self._hash_a = rng.integers(
             1,
             max(hash_modulus, 2),
             size=self.n_hashes,
             dtype=np.int64,
         )
-        self._hash_b = self._rng.integers(
+        self._hash_b = rng.integers(
             0,
             hash_modulus,
             size=self.n_hashes,
@@ -286,13 +278,52 @@ class AnoEdgeL(BaseModel):
             [_DenseSubmatrix(index, index) for index in range(self.n_dense_submatrices)]
             for _ in range(self.n_hashes)
         ]
-        self._current_bucket: int | None = None
-        self._samples_seen = 0
 
-    @property
-    def n_samples_seen(self) -> int:
-        """Number of observed samples processed via learn_one."""
-        return self._samples_seen
+    def _export_python(self) -> dict[str, Any]:
+        return {
+            "sketch": self._sketch.astype("<f8", copy=False).tobytes(),
+            "submatrices": [
+                (m.total, list(m.row_sums.items()), list(m.col_sums.items()))
+                for plane in self._dense_submatrices
+                for m in plane
+            ],
+        }
+
+    @staticmethod
+    def _restore_axis(entries: list[tuple[int, float]], size: int) -> dict[int, float]:
+        axis = dict(entries)
+        if (
+            not axis
+            or len(axis) != len(entries)
+            or any(
+                not 0 <= i < size or not math.isfinite(value) for i, value in entries
+            )
+        ):
+            raise ValueError("Invalid AnoEdgeL state: inconsistent submatrix")
+        return axis
+
+    def _import_python(self, state: dict[str, Any]) -> None:
+        sketch = np.frombuffer(state["sketch"], dtype="<f8").reshape(self._sketch.shape)
+        selections = state["submatrices"]
+        if (
+            len(selections) != self.n_hashes * self.n_dense_submatrices
+            or not np.isfinite(sketch).all()
+            or np.any(sketch < 0)
+        ):
+            raise ValueError("Invalid AnoEdgeL state: inconsistent sketch")
+        matrices = []
+        for total, rows, cols in selections:
+            if not math.isfinite(total) or total < 0:
+                raise ValueError("Invalid AnoEdgeL state: invalid total")
+            matrix = _DenseSubmatrix(0, 0, total)
+            matrix.row_sums = self._restore_axis(rows, self.sketch_rows)
+            matrix.col_sums = self._restore_axis(cols, self.sketch_cols)
+            matrices.append(matrix)
+        self._sketch[:] = sketch
+        dense = self.n_dense_submatrices
+        self._dense_submatrices = [
+            matrices[i : i + dense] for i in range(0, len(matrices), dense)
+        ]
 
     def _hash(self, value: int, plane: int, size: int) -> int:
         return (value * int(self._hash_a[plane]) + int(self._hash_b[plane])) % size
@@ -307,18 +338,11 @@ class AnoEdgeL(BaseModel):
             for plane in range(self.n_hashes)
         ]
 
-    def _rollover_for_learning(self, bucket: int) -> None:
-        if self._current_bucket is None:
-            self._current_bucket = bucket
-            return
-        if bucket == self._current_bucket:
-            return
-
+    def _rollover_sketches(self) -> None:
         self._sketch *= self.time_decay_factor
         for plane_submatrices in self._dense_submatrices:
             for submatrix in plane_submatrices:
                 submatrix.decay(self.time_decay_factor)
-        self._current_bucket = bucket
 
     def _preview_plane(
         self,
@@ -365,16 +389,16 @@ class AnoEdgeL(BaseModel):
         """Ready once ``warm_up`` edges have been learned."""
         return Readiness.after(self._samples_seen, max(self.warm_up, 1))
 
-    def learn_one(self, x: dict[str, float]) -> None:
-        """Insert an edge and update the local dense-submatrix states."""
-        event = self._boundary.preview(x)
-        bucket, src, dst = event.bucket, event.source, event.destination
-        self._rollover_for_learning(bucket)
+    def _learn_edge(self, src: int, dst: int, rollover: bool) -> None:
+        if self._rust is not None:
+            self._rust.learn_edge(
+                src % self.sketch_rows, dst % self.sketch_cols, rollover
+            )
+            return
+        if rollover:
+            self._rollover_sketches()
         for plane, row, col in self._hashed_cells(src, dst):
             self._update_plane(plane, row, col)
-
-        self._samples_seen += 1
-        self._boundary.commit(event)
 
     def score_one(self, x: dict[str, float]) -> float:
         """Preview the candidate-inclusive AnoEdge-L score without mutation."""
@@ -383,7 +407,13 @@ class AnoEdgeL(BaseModel):
         if self._samples_seen < max(self.warm_up, 1):
             return 0.0
 
-        rollover = self._current_bucket is not None and bucket > self._current_bucket
+        rollover = self._rollover(bucket)
+        if self._rust is not None:
+            return float(
+                self._rust.score_edge(
+                    src % self.sketch_rows, dst % self.sketch_cols, rollover
+                )
+            )
         score = min(
             self._preview_plane(plane, row, col, rollover=rollover)
             for plane, row, col in self._hashed_cells(src, dst)

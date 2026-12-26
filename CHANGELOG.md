@@ -16,21 +16,28 @@ Semantic Versioning.
   `.active_backend` on all seven forest detectors (`ASDIsolationForest`,
   `HalfSpaceTrees`, `MondrianIsolationForest`, `OnlineIsolationForest`, `RHF`,
   `RandomCutForest`, and `XStream`), three distance detectors
-  (`CellNeighborhoodDetector`, `LocalOutlierFactor`, and `SDOStream`), and all
-  three sketch detectors (`LODA`, `MStream`, and `RSHash`). `"auto"` uses the
+  (`CellNeighborhoodDetector`, `LocalOutlierFactor`, and `SDOStream`), all
+  three sketch detectors (`LODA`, `MStream`, and `RSHash`), and all four graph
+  detectors (`AnoEdgeL`, `ISCONNA`, `MIDAS`, and `StreamSpot`). `"auto"` uses the
   Rust port whenever a matching `aberrant-rs` is installed and falls back to
-  Python otherwise; `"rust"` requires it. Both backends produce the same
+  Python otherwise. Explicit `"rust"` requires it. Both backends produce the same
   structures and scores (bit for bit on `RandomCutForest`, `HalfSpaceTrees`
   including `attribute_one`, and `CellNeighborhoodDetector`, and up to last-bit
   `log`/`pow`/BLAS/tie-order rounding on the others, including
   `LODA.attribute_one`).
-- Portable pickles for all seven forest detectors, the three Rust-backed
-  distance detectors, and all three sketch detectors: pickles store a
-  backend-neutral state layout, so models pickled under Python or Rust restore
-  under either backend (with `backend="auto"`) and continue identically.
+- Portable pickles for all Rust-backed forest, distance, sketch and graph
+  detectors. With `backend="auto"`, models resume on either implementation.
+  Graph models retain the seed used to generate their hash functions even
+  when constructed with `seed=None`. Same-version graph checkpoints that
+  predate the shared `Rng` keep their original hash functions and use Python.
 
 ### Changed
 
+- `AnoEdgeL`, `ISCONNA` and `MIDAS` convert NumPy scalar decay factors to
+  Python floats so score previews use the same precision as the sketch
+  updates on both backends.
+- `StreamSpot` sums squared distances in the same pairwise order on every
+  backend. This can change ties for wide sketches on NumPy 2.2.
 - **Breaking for seeded results:** every seeded draw now comes from one
   random stream that aberrant specifies itself instead of NumPy's samplers.
   The generator is PCG64-DXSM, seeded through a SplitMix64 hash of the seed;
@@ -61,16 +68,19 @@ Semantic Versioning.
 ### Development
 
 - A Cargo workspace under `crates/` holds the optional Rust backend:
-  `aberrant-core` implements the random stream and all seven forest detectors
-  (`ASDIsolationForest`, `HalfSpaceTrees`, `MondrianIsolationForest`,
-  `OnlineIsolationForest`, `RHF`, `RandomCutForest`, and `XStream`), and
+  `aberrant-core` implements the random stream and the accelerated forest,
+  distance, sketch and graph detectors, and
   `aberrant-py` builds the `aberrant-rs` (`aberrant_rs`) abi3 extension with
   maturin via `uv sync --extra rust`. The `aberrant` distribution stays pure
   Python and leaves `crates/` out of its sdist. CI checks the crates with
-  rustfmt, clippy, cargo tests, and Python parity tests; the release workflow
+  rustfmt, clippy, cargo tests, and Python parity tests. It also checks
+  the type stubs against the compiled extension with `mypy.stubtest`.
+  The release workflow
   verifies the version lock across `aberrant/__init__.py`, `Cargo.toml`, and
   `pyproject.toml`, builds `aberrant-rs` abi3 wheels (Linux, macOS, Windows)
   and sdist, and publishes `aberrant-rs` to PyPI ahead of `aberrant`.
+- `benchmarks/detectors.py --suites graph` compares all four graph
+  detectors on discrete edge streams, including exact score fingerprints.
 
 ## [2.0.0] - 2026-12-07
 

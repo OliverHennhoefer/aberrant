@@ -136,6 +136,7 @@ class TestAnoEdgeL(unittest.TestCase):
 
     def test_dense_block_edge_scores_above_sparse_edge(self) -> None:
         model = self.create_model(
+            backend="python",
             sketch_rows=32,
             sketch_cols=32,
             n_hashes=1,
@@ -153,7 +154,7 @@ class TestAnoEdgeL(unittest.TestCase):
         self.assertGreater(dense_score, sparse_score)
 
     def test_score_one_does_not_mutate_or_advance_state(self) -> None:
-        model = self.create_model(n_hashes=1, time_decay_factor=0.5)
+        model = self.create_model(backend="python", n_hashes=1, time_decay_factor=0.5)
         for _ in range(10):
             model.learn_one({"src": 1.0, "dst": 2.0, "t": 1.0})
 
@@ -173,7 +174,7 @@ class TestAnoEdgeL(unittest.TestCase):
         )
 
     def test_rollover_decays_once_on_bucket_jump(self) -> None:
-        model = self.create_model(n_hashes=1, time_decay_factor=0.5)
+        model = self.create_model(backend="python", n_hashes=1, time_decay_factor=0.5)
         model.learn_one({"src": 1.0, "dst": 2.0, "t": 1.0})
         mass_before = float(np.sum(model._sketch))
         model.learn_one({"src": 3.0, "dst": 4.0, "t": 100.0})
@@ -221,6 +222,7 @@ class TestAnoEdgeL(unittest.TestCase):
 
     def test_state_shapes_are_bounded(self) -> None:
         model = self.create_model(
+            backend="python",
             sketch_rows=12,
             sketch_cols=13,
             n_hashes=5,
@@ -243,7 +245,7 @@ class TestAnoEdgeL(unittest.TestCase):
         )
 
     def test_reset_restores_cold_state(self) -> None:
-        model = self.create_model()
+        model = self.create_model(backend="python")
         model.learn_one({"src": 1.0, "dst": 2.0, "t": 1.0})
         model.reset()
         self.assertEqual(model.n_samples_seen, 0)

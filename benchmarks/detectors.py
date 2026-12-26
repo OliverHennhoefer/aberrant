@@ -81,6 +81,13 @@ correlated features, every injected anomaly kind, no download); any
 that dataset. Every stream is min-max scaled to ``[0, 1]`` with its global
 ranges before the clock starts, because Half-Space Trees expects that range.
 
+``--suites graph`` replays the same labels on discrete edges. The first
+two scaled features give 128 possible vertex IDs each. A one-feature
+stream uses the previous vertex as the destination. Sources map to 64
+graphs, and eight consecutive edges share a time bucket. These scores
+compare implementations on the same inputs. Graph-specific quality tests
+use synthetic edge streams in ``tests/integration``.
+
 ``--peers`` adds matched configurations of river and PySAD, when installed,
 in a ``peers`` suite. They use matched parameters: Half-Space Trees 10 trees
 of height 8 over windows of 250; LODA 100 projections and 10 bins; LOF 10
@@ -219,6 +226,19 @@ class Stream:
         dicts = [dict(zip(names, row.tolist(), strict=True)) for row in rows]
         return Stream(self.name, dicts, rows, self.labels[:n_events])
 
+    def for_case(self, case: Case) -> Stream:
+        """Prepare features or edge identifiers outside the timed loop."""
+        n = case.max_events or len(self.labels)
+        if case.suite != "graph":
+            return self.head(n, case.n_features)
+        vertices = np.rint(self.rows[:n, :2] * 127)
+        src = vertices[:, 0]
+        dst = vertices[:, 1] if vertices.shape[1] > 1 else np.r_[0.0, src[:-1]]
+        rows = np.column_stack((src, dst, np.arange(len(src)) // 8, src % 64))
+        names = ("src", "dst", "t", "graph")
+        events = [dict(zip(names, row, strict=True)) for row in rows.tolist()]
+        return Stream(self.name, events, rows, self.labels[:n])
+
 
 @dataclass(frozen=True)
 class Case:
@@ -268,8 +288,10 @@ def catalog_cases(suites: set[str]) -> list[Case]:
             n_features = SERIES_FEATURES.get(event_kind, 1)
             if model_id == "multivariate_rolling_matrix_profile":
                 n_features = 2
+        elif event_kind in {"edge", "graph_edge"}:
+            suite, n_features = "graph", None
         else:
-            continue  # graph and edge streams
+            continue
         if suite not in suites:
             continue
         variants = [(model_id, SERIES_PARAMS.get(model_id, {}))]
@@ -554,7 +576,7 @@ def measure(
     A detector that streams 10,000 events in 20 ms is timed mostly by the noise
     of the machine; more fresh models give its median something to work with.
     """
-    stream = stream.head(case.max_events or len(stream.labels), case.n_features)
+    stream = stream.for_case(case)
     throughputs: list[float] = []
     latencies: list[np.ndarray] = []
     prints: list[str] = []
@@ -1283,7 +1305,9 @@ def _append_log(log: Path, entries: list[list[str]]) -> None:
 def build_parser() -> argparse.ArgumentParser:
     """The command-line interface."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--suites", default="tabular,series", help="tabular, series")
+    parser.add_argument(
+        "--suites", default="tabular,series", help="tabular, series, graph"
+    )
     parser.add_argument(
         "--cases", default="", help="comma-separated catalog ids or names to keep"
     )
@@ -1386,7 +1410,7 @@ def profile_cases(cases: Sequence[Case], streams: Sequence[Stream], limit: int) 
     for stream in streams:
         for case in cases:
             print(f"\n## {stream.name}: {case.name} ({case.library})")
-            head = stream.head(case.max_events or len(stream.labels), case.n_features)
+            head = stream.for_case(case)
             profiler = cProfile.Profile()
             profiler.enable()
             run_once(case, head)

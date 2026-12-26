@@ -86,7 +86,7 @@ class TestMIDAS(unittest.TestCase):
         self.assertEqual(MIDAS._compute_score(1.0, 1.0, 1), 0.0)
 
     def test_current_and_total_sketches_share_hash_functions(self) -> None:
-        model = self.create_model()
+        model = self.create_model(backend="python")
         payload = model._edge_payload(1, 2)
         np.testing.assert_array_equal(
             model._edge_current.indices(payload),
@@ -94,7 +94,7 @@ class TestMIDAS(unittest.TestCase):
         )
 
     def test_normal_core_clears_current_counts_on_new_timestamp(self) -> None:
-        model = self.create_model(use_relational=False)
+        model = self.create_model(backend="python", use_relational=False)
         sample = {"src": 1.0, "dst": 2.0, "t": 1.0}
         model.learn_one(sample)
         model.learn_one(sample)
@@ -105,7 +105,9 @@ class TestMIDAS(unittest.TestCase):
         self.assertEqual(float(np.sum(model._edge_total.table)), 6.0)
 
     def test_relational_core_decays_current_counts_on_new_timestamp(self) -> None:
-        model = self.create_model(use_relational=True, time_decay_factor=0.5)
+        model = self.create_model(
+            backend="python", use_relational=True, time_decay_factor=0.5
+        )
         sample = {"src": 1.0, "dst": 2.0, "t": 1.0}
         model.learn_one(sample)
         model.learn_one(sample)
@@ -116,6 +118,7 @@ class TestMIDAS(unittest.TestCase):
 
     def test_relational_score_is_componentwise_maximum(self) -> None:
         model = self.create_model(
+            backend="python",
             n_hashes=1,
             sketch_width=10_007,
             use_relational=True,
@@ -155,7 +158,7 @@ class TestMIDAS(unittest.TestCase):
         )
 
     def test_score_one_does_not_advance_or_decay_state(self) -> None:
-        model = self.create_model()
+        model = self.create_model(backend="python")
         for _ in range(8):
             model.learn_one({"src": 1.0, "dst": 2.0, "t": 1.0})
         bucket = model._current_bucket
@@ -173,7 +176,7 @@ class TestMIDAS(unittest.TestCase):
         )
 
     def test_relational_toggle_disables_node_sketches(self) -> None:
-        model = self.create_model(use_relational=False)
+        model = self.create_model(backend="python", use_relational=False)
         self.assertIsNone(model._source_current)
         self.assertIsNone(model._source_total)
         self.assertIsNone(model._destination_current)
@@ -218,7 +221,7 @@ class TestMIDAS(unittest.TestCase):
         )
 
     def test_state_shapes_are_bounded(self) -> None:
-        model = self.create_model(n_hashes=5, sketch_width=128)
+        model = self.create_model(backend="python", n_hashes=5, sketch_width=128)
         shape = model._edge_current.table.shape
         for i in range(500):
             model.learn_one(

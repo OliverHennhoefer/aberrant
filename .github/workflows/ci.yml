@@ -161,12 +161,18 @@ jobs:
       - name: Build the extension
         run: uv sync --locked --extra rust
 
+      - name: Check extension type stubs
+        run: |
+          uv run --locked --extra rust python -m mypy.stubtest aberrant_rs \
+            --allowlist crates/aberrant-py/stubtest-allowlist.txt
+
       - name: Rust against Python
         run: |
           uv run --locked --extra rust python -m pytest \
             tests/test_rng_rust.py \
             tests/test_rng.py \
             tests/test_asd_rust.py \
+            tests/test_graph_rust.py \
             tests/test_halfspace_rust.py \
             tests/test_loda_rust.py \
             tests/test_lof_rust.py \
@@ -189,6 +195,8 @@ jobs:
             tests/models/test_forest_rand_hist.py \
             tests/models/test_forest_random_cut.py \
             tests/models/test_forest_xstream.py \
+            tests/models/test_graph_*.py \
+            tests/integration/test_graph_*.py \
             tests/models/test_sketch_loda.py \
             tests/models/test_sketch_mstream.py \
             tests/models/test_sketch_rshash.py \

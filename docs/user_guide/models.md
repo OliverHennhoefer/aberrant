@@ -175,6 +175,17 @@ either backend.
 | `MIDAS` | Candidate-inclusive edge microcluster statistic; MIDAS-R also scores endpoints | Non-negative raw chi-square-style score | Fixed count-min sketches |
 | `StreamSpot` | Change in a graph's signed shingle sketch relative to online centroids | Non-negative distance-plus-novelty score | At most `max_graphs` sketches plus fixed centroids |
 
+All four graph detectors accept `backend="auto"` (the default), `"python"`,
+or `"rust"`. Install `aberrant[rust]` to let `"auto"` select the matching
+Rust extension. Check `detector.active_backend` to see which implementation
+is running. Explicit `"rust"` raises `ImportError` if the extension is missing
+or its version differs.
+
+Both backends draw the same hash parameters from the same seed. A pickled
+`"auto"` model can resume on either backend, even when it started with
+`seed=None`. It keeps its hash functions, learned counts and clock, including
+the graph eviction order and incomplete shingles for `StreamSpot`.
+
 `AnoEdgeL`, `ISCONNA`, and `MIDAS` require integer-like source, destination,
 and explicit timestamp values. Their timestamps are non-decreasing integer
 buckets; equal timestamps represent edges in the same bucket. If

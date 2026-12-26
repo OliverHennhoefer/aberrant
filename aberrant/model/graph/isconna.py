@@ -5,17 +5,35 @@ from __future__ import annotations
 import math
 import sys
 from dataclasses import dataclass
+from types import ModuleType
+from typing import Any
 
 import numpy as np
 
+from aberrant._utils.backend import Backend
 from aberrant._utils.rng import Rng
-from aberrant._utils.validation import EdgeEventBoundary, coerce_integer_count
-from aberrant.base.model import BaseModel
+from aberrant._utils.validation import coerce_integer_count
 from aberrant.base.readiness import Readiness
+from aberrant.model.graph._base import EdgeModel
 
 # Width and gap occurrence counters stop growing at the signed int64 maximum.
 _COUNTER_LIMIT = int(np.iinfo(np.int64).max) - 1
 _LOG_FLOAT_MAX = math.log(sys.float_info.max)
+
+# Packed cells in the same order as Rust's Cell::encode.
+_CELL_FIELDS = [
+    ("busy_current", "u1"),
+    ("busy_previous", "u1"),
+    ("width_time", "<i8"),
+    ("gap_time", "<i8"),
+    ("frequency_current", "<f8"),
+    ("frequency_accumulated", "<f8"),
+    ("width_current", "<f8"),
+    ("width_accumulated", "<f8"),
+    ("gap_current", "<f8"),
+    ("gap_accumulated", "<f8"),
+]
+_CELL_DTYPE = np.dtype(_CELL_FIELDS)
 
 
 def _weighted_product(terms: tuple[tuple[float, float], ...]) -> float:
@@ -142,7 +160,7 @@ class _Cell:
         self.busy_current = True
 
 
-class ISCONNA(BaseModel):
+class ISCONNA(EdgeModel):
     """
     ISCONNA frequency-and-pattern detector for dynamic graph edge streams.
 
@@ -188,6 +206,10 @@ class ISCONNA(BaseModel):
             component-wise maxima. ``False`` scores only edge patterns.
         warm_up: Number of learned edges before scoring begins.
         seed: Seed for model-local sketch hash generation.
+        backend: ``"auto"`` uses Rust when the matching ``aberrant-rs`` is
+            installed and Python otherwise. ``"python"`` always uses Python.
+            ``"rust"`` requires ``aberrant[rust]`` and raises ``ImportError``
+            if it is unavailable.
 
     References:
         Liu, R., Bhatia, S., & Hooi, B. (2021). Isconna: Streaming Anomaly
@@ -211,14 +233,13 @@ class ISCONNA(BaseModel):
         include_endpoints: bool = True,
         warm_up: int = 0,
         seed: int | None = None,
+        backend: Backend = "auto",
     ) -> None:
         n_hashes = coerce_integer_count(n_hashes, label="n_hashes", minimum=1)
         sketch_width = coerce_integer_count(
             sketch_width, label="sketch_width", minimum=1
         )
         warm_up = coerce_integer_count(warm_up, label="warm_up", minimum=0)
-        if not (0.0 < time_decay_factor <= 1.0):
-            raise ValueError("time_decay_factor must be in (0, 1]")
         if alpha < 0.0:
             raise ValueError("alpha must be non-negative")
         if beta < 0.0:
@@ -238,24 +259,28 @@ class ISCONNA(BaseModel):
         self.include_endpoints = include_endpoints
         self.warm_up = warm_up
         self.seed = seed
+        self.backend = backend
 
-        self._reset_state()
+        self._reset_state(seed)
 
-    def _reset_state(self) -> None:
-        self._boundary = EdgeEventBoundary(
-            source_key=self.source_key,
-            destination_key=self.destination_key,
-            time_key=self.time_key,
-        )
-        self._rng = Rng(self.seed)
+    def _init_sketches(self, rng: Rng, rust: ModuleType | None) -> None:
+        if rust is not None:
+            self._rust = rust.ISCONNA(
+                n_hashes=self.n_hashes,
+                sketch_width=self.sketch_width,
+                time_decay_factor=self.time_decay_factor,
+                include_endpoints=bool(self.include_endpoints),
+                seed=rng.key[0],
+            )
+            return
         max_uint32 = np.iinfo(np.uint32).max
-        self._hash_multipliers = self._rng.integers(
+        self._hash_multipliers = rng.integers(
             1,
             max_uint32,
             size=self.n_hashes,
             dtype=np.uint64,
         )
-        self._hash_offsets = self._rng.integers(
+        self._hash_offsets = rng.integers(
             0,
             max_uint32,
             size=self.n_hashes,
@@ -281,14 +306,40 @@ class ISCONNA(BaseModel):
             else None
         )
 
-        self._current_bucket: int | None = None
-        self._first_bucket: int | None = None
-        self._samples_seen = 0
+    def _groups(self) -> tuple[_CMSGroup, ...]:
+        if self._source is not None and self._destination is not None:
+            return self._edge, self._source, self._destination
+        return (self._edge,)
 
-    @property
-    def n_samples_seen(self) -> int:
-        """Number of observed samples processed via learn_one."""
-        return self._samples_seen
+    def _export_python(self) -> dict[str, Any]:
+        groups = self._groups()
+        cells = np.empty(
+            (len(groups), self.n_hashes, self.sketch_width), dtype=_CELL_DTYPE
+        )
+        for i, group in enumerate(groups):
+            for name, _ in _CELL_FIELDS:
+                cells[name][i] = getattr(group, name)
+        return {"cells": cells.tobytes()}
+
+    def _import_python(self, state: dict[str, Any]) -> None:
+        groups = self._groups()
+        cells = np.frombuffer(state["cells"], dtype=_CELL_DTYPE).reshape(
+            len(groups), self.n_hashes, self.sketch_width
+        )
+        for name, dtype in _CELL_FIELDS:
+            values = cells[name]
+            if (
+                (dtype == "u1" and np.any(values > 1))
+                or (dtype == "<i8" and np.any(values < 1))
+                or (
+                    dtype == "<f8"
+                    and (np.any(values < 0) or not np.isfinite(values).all())
+                )
+            ):
+                raise ValueError("Invalid ISCONNA state: invalid cell")
+        for i, group in enumerate(groups):
+            for name, _ in _CELL_FIELDS:
+                getattr(group, name)[:] = cells[name][i]
 
     def _indices(self, a: int, b: int) -> list[int]:
         # The upstream implementation uses ((a + 347*b) * p + q) % cols.
@@ -325,24 +376,11 @@ class ISCONNA(BaseModel):
         group.busy_previous[:] = group.busy_current
         group.busy_current.fill(False)
 
-    def _rollover_for_learning(self, bucket: int) -> None:
-        if self._current_bucket is None:
-            self._current_bucket = bucket
-            self._first_bucket = bucket
-            return
-        if bucket == self._current_bucket:
-            return
-
+    def _rollover_sketches(self) -> None:
         self._reset_group(self._edge)
         if self._source is not None and self._destination is not None:
             self._reset_group(self._source)
             self._reset_group(self._destination)
-        self._current_bucket = bucket
-
-    def _time_index(self, bucket: int) -> int:
-        if self._first_bucket is None:
-            return 1
-        return bucket - self._first_bucket + 1
 
     def _preview_group(
         self,
@@ -410,8 +448,21 @@ class ISCONNA(BaseModel):
     def _component_scores(
         self, bucket: int, src: int, dst: int
     ) -> tuple[float, float, float]:
-        rollover = self._current_bucket is not None and bucket > self._current_bucket
+        rollover = self._rollover(bucket)
         time_index = self._time_index(bucket)
+        if self._rust is not None:
+            # Reduce before crossing the boundary. This preserves Python's
+            # modulo semantics for negative IDs and arbitrarily large ints.
+            elapsed = time_index - 1
+            large = time_index > 1e150
+            frequency, width, gap = self._rust.components(
+                src % self.sketch_width,
+                dst % self.sketch_width,
+                rollover,
+                math.inf if large else elapsed,
+                math.log(elapsed) if large else None,
+            )
+            return frequency, width, gap
         scores = [
             self._preview_group(
                 self._edge,
@@ -449,19 +500,19 @@ class ISCONNA(BaseModel):
         """Ready once ``warm_up`` edges have been learned."""
         return Readiness.after(self._samples_seen, self.warm_up)
 
-    def learn_one(self, x: dict[str, float]) -> None:
-        """Update detector state with one sample."""
-        event = self._boundary.preview(x)
-        bucket, src, dst = event.bucket, event.source, event.destination
-        self._rollover_for_learning(bucket)
+    def _learn_edge(self, src: int, dst: int, rollover: bool) -> None:
+        if self._rust is not None:
+            self._rust.learn_edge(
+                src % self.sketch_width, dst % self.sketch_width, rollover
+            )
+            return
+        if rollover:
+            self._rollover_sketches()
 
         self._update_group(self._edge, self._indices(src, dst))
         if self._source is not None and self._destination is not None:
             self._update_group(self._source, self._indices(src, 0))
             self._update_group(self._destination, self._indices(dst, 0))
-
-        self._samples_seen += 1
-        self._boundary.commit(event)
 
     def score_one(self, x: dict[str, float]) -> float:
         """Compute the candidate-inclusive anomaly score without mutating state."""

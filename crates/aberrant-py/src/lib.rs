@@ -3,6 +3,8 @@
 //! The bindings mirror the Python `aberrant._utils.rng.Rng` closely enough
 //! that tests can run both side by side; they are not a public API yet.
 
+mod graph;
+
 use pyo3::pymodule;
 
 /// Rust implementations of aberrant components, for testing and benchmarks.
@@ -32,7 +34,8 @@ mod aberrant_rs {
     #[pymodule_init]
     fn init(module: &Bound<'_, PyModule>) -> PyResult<()> {
         // `aberrant` uses this module only when the versions are equal.
-        module.add("__version__", env!("CARGO_PKG_VERSION"))
+        module.add("__version__", env!("CARGO_PKG_VERSION"))?;
+        crate::graph::register(module)
     }
 
     fn value_error(error: core::RngError) -> PyErr {
@@ -203,17 +206,20 @@ mod aberrant_rs {
         }
     }
 
-    fn required<'py>(state: &Bound<'py, PyDict>, key: &str) -> PyResult<Bound<'py, PyAny>> {
+    pub(super) fn required<'py>(
+        state: &Bound<'py, PyDict>,
+        key: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
         state
             .get_item(key)?
-            .ok_or_else(|| PyValueError::new_err(format!("forest state lacks '{key}'")))
+            .ok_or_else(|| PyValueError::new_err(format!("model state lacks '{key}'")))
     }
 
     fn words(item: &Bound<'_, PyAny>) -> PyResult<Vec<[u8; 8]>> {
         let bytes: Cow<'_, [u8]> = item.extract()?;
         if bytes.len() % 8 != 0 {
             return Err(PyValueError::new_err(
-                "forest state arrays must hold whole 8-byte values",
+                "model state arrays must hold whole 8-byte values",
             ));
         }
         Ok(bytes
@@ -222,7 +228,7 @@ mod aberrant_rs {
             .collect())
     }
 
-    fn floats(item: &Bound<'_, PyAny>) -> PyResult<Vec<f64>> {
+    pub(super) fn floats(item: &Bound<'_, PyAny>) -> PyResult<Vec<f64>> {
         Ok(words(item)?.into_iter().map(f64::from_le_bytes).collect())
     }
 
@@ -240,7 +246,7 @@ mod aberrant_rs {
             .collect()
     }
 
-    fn float_bytes(values: &[f64]) -> Vec<u8> {
+    pub(super) fn float_bytes(values: &[f64]) -> Vec<u8> {
         values
             .iter()
             .flat_map(|value| value.to_le_bytes())

@@ -259,7 +259,9 @@ def test_isconna_g_test_handles_large_time_span():
 
 
 def test_isconna_pattern_counters_never_wrap_negative():
-    model = ISCONNA(n_hashes=1, sketch_width=2, include_endpoints=False)
+    model = ISCONNA(
+        backend="python", n_hashes=1, sketch_width=2, include_endpoints=False
+    )
     group = model._edge
     largest = np.iinfo(np.int64).max
     group.width_time.fill(largest)

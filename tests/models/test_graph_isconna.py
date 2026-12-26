@@ -103,6 +103,7 @@ class TestISCONNA(unittest.TestCase):
 
     def test_component_preview_matches_author_update_formula(self) -> None:
         model = self.create_model(
+            backend="python",
             n_hashes=1,
             sketch_width=101,
             include_endpoints=False,
@@ -128,6 +129,7 @@ class TestISCONNA(unittest.TestCase):
 
     def test_reset_tracks_consecutive_absence_gap(self) -> None:
         model = self.create_model(
+            backend="python",
             n_hashes=1,
             sketch_width=10_007,
             include_endpoints=False,
@@ -144,7 +146,7 @@ class TestISCONNA(unittest.TestCase):
         self.assertFalse(model._edge.busy_current[0, target_index])
 
     def test_edge_node_aggregation_uses_componentwise_maxima(self) -> None:
-        model = self.create_model(n_hashes=1, sketch_width=10_007)
+        model = self.create_model(backend="python", n_hashes=1, sketch_width=10_007)
         for timestamp in range(1, 8):
             model.learn_one(
                 {"src": 1.0, "dst": float(timestamp + 10), "t": float(timestamp)}
@@ -178,7 +180,7 @@ class TestISCONNA(unittest.TestCase):
         self.assertEqual(model._component_scores(bucket, src, dst), expected)
 
     def test_score_one_does_not_advance_or_decay_state(self) -> None:
-        model = self.create_model(include_endpoints=False)
+        model = self.create_model(backend="python", include_endpoints=False)
         for timestamp in range(1, 8):
             model.learn_one({"src": 1.0, "dst": 2.0, "t": float(timestamp)})
 
@@ -237,7 +239,7 @@ class TestISCONNA(unittest.TestCase):
         )
 
     def test_state_shapes_are_bounded(self) -> None:
-        model = self.create_model(n_hashes=3, sketch_width=128)
+        model = self.create_model(backend="python", n_hashes=3, sketch_width=128)
         baseline_shape = model._edge.frequency_current.shape
 
         for i in range(500):
@@ -254,7 +256,7 @@ class TestISCONNA(unittest.TestCase):
         self.assertEqual(model._edge.gap_current.shape, baseline_shape)
 
     def test_reset_restores_cold_state(self) -> None:
-        model = self.create_model()
+        model = self.create_model(backend="python")
         model.learn_one({"src": 1.0, "dst": 2.0, "t": 1.0})
         model.reset()
         self.assertEqual(model.n_samples_seen, 0)
@@ -301,6 +303,7 @@ def test_candidate_preview_matches_learning_across_collisions_and_rollovers(
     include_endpoints,
 ):
     model = ISCONNA(
+        backend="python",
         n_hashes=3,
         sketch_width=7,
         include_endpoints=include_endpoints,
@@ -365,7 +368,7 @@ def _reference_g_test(current: float, accumulated: float, time: int) -> float:
 
 
 def test_preview_state_copies_only_one_cell_per_sketch_row():
-    model = ISCONNA(n_hashes=3, sketch_width=101, seed=22)
+    model = ISCONNA(backend="python", n_hashes=3, sketch_width=101, seed=22)
     group = model._edge
     indices = model._indices(1, 2)
     cells = group.cells(indices)
@@ -525,7 +528,7 @@ class TestISCONNAExactness(unittest.TestCase):
         )
         for config in configs:
             with self.subTest(config=config):
-                model = ISCONNA(**{"seed": 33, **config})
+                model = ISCONNA(backend="python", **{"seed": 33, **config})
                 events = score_sequences.make_edge_stream(
                     seed=34,
                     n_events=250,
