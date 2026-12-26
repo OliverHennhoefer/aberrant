@@ -325,6 +325,39 @@ def _features(backend: str, values: list[float]) -> Iterator[Case]:
         )
 
 
+def _regression_step(model: Any, values: list[float]) -> Step:
+    rows = [
+        {f"x{j}": values[(i + 7 * j) % len(values)] for j in range(8)}
+        for i in range(len(values))
+    ]
+
+    def step(i: int) -> Any:
+        x = rows[i]
+        issued = model.predict_one(x)
+        model.learn_one(x, values[(i + 1) % len(values)])
+        return issued
+
+    return step
+
+
+def _regressors(backend: str, values: list[float]) -> Iterator[Case]:
+    for cls, options, label in (
+        (forecast.RLSRegressor, {}, ""),
+        (forecast.RandomFourierRegressor, {"seed": 42}, ""),
+        (forecast.PassiveAggressiveRegressor, {}, ""),
+        (forecast.SGDRegressor, {}, ""),
+        (forecast.KNNRegressor, {}, ""),
+        (forecast.KNNRegressor, {"weighted": True}, "@weighted"),
+    ):
+        yield Case(
+            "regression",
+            cls.__name__ + label,
+            lambda cls=cls, options=options: _regression_step(
+                _component(cls, backend, **options), values
+            ),
+        )
+
+
 def cases(backend: str, events: int) -> Iterator[Case]:
     rng = np.random.default_rng(42)
     values = (
@@ -338,6 +371,7 @@ def cases(backend: str, events: int) -> Iterator[Case]:
     yield from _transforms(backend, values)
     yield from _sequences(backend, values)
     yield from _features(backend, values)
+    yield from _regressors(backend, values)
 
 
 def _trace(results: list[Any]) -> str:

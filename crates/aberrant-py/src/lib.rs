@@ -11,6 +11,7 @@ mod drift;
 mod features;
 mod forecast;
 mod graph;
+mod regression;
 mod sequence;
 mod stats;
 mod svm;
@@ -61,6 +62,7 @@ mod aberrant_rs {
         crate::transform::register(module)?;
         crate::sequence::register(module)?;
         crate::features::register(module)?;
+        crate::regression::register(module)?;
         crate::graph::register(module)
     }
 

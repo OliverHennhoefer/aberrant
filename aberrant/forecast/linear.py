@@ -3,20 +3,31 @@
 from __future__ import annotations
 
 import math
+from types import ModuleType
 
 import numpy as np
 
+from aberrant._utils.backend import Backend
 from aberrant._utils.validation import (
     FeatureSchema,
     PreparedFeatures,
     coerce_event_number,
     coerce_finite_number,
 )
+from aberrant.base._backend import BackendSupport
 from aberrant.base.forecast import Forecast
 from aberrant.base.protocols import FeatureMap
 from aberrant.base.readiness import Readiness
 from aberrant.forecast._arithmetic import blend
 from aberrant.forecast.base import BaseRegressor, check_spread_parameters
+
+
+def with_intercept(values: np.ndarray) -> np.ndarray:
+    """Append a constant column to a dense one-dimensional design."""
+    design = np.empty(values.size + 1, dtype=np.float64)
+    design[:-1] = values
+    design[-1] = 1.0
+    return design
 
 
 def rls_update(
@@ -25,6 +36,8 @@ def rls_update(
     z: np.ndarray,
     target: float,
     forgetting: float,
+    *,
+    rust: ModuleType | None = None,
 ) -> tuple[float, np.ndarray, np.ndarray]:
     """One recursive least-squares step: the prior error and the new state.
 
@@ -39,6 +52,14 @@ def rls_update(
         new_weights = weights + gain * error
         # Joseph form (I - k z')P(I - k z')' + lambda k k', in two rank-one
         # steps: it stays positive where P - k (Pz)' cancels to zero.
+        if rust is not None:
+            if not (math.isfinite(error) and math.isfinite(denominator)):
+                raise OverflowError("Regression arithmetic exceeds the float range")
+            new_covariance = np.empty_like(covariance)
+            rust.rls_reduce(covariance, gain, pz, new_covariance)
+            reduced_z = new_covariance @ z
+            rust.rls_finish(new_covariance, reduced_z, gain, forgetting, new_weights)
+            return error, new_weights, new_covariance
         buf = np.outer(gain, pz)
         new_covariance = covariance - buf
         reduced_z = new_covariance @ z
@@ -60,7 +81,7 @@ def rls_update(
     return error, new_weights, new_covariance
 
 
-class RLSRegressor(BaseRegressor):
+class RLSRegressor(BackendSupport, BaseRegressor):
     """Predict a target linearly from covariates, by recursive least squares.
 
     Each event updates the weights exactly as a least-squares refit with
@@ -68,6 +89,7 @@ class RLSRegressor(BaseRegressor):
     coefficients. The covariate names are fixed by the first learned event.
 
     Args:
+        backend: Select Python, require Rust, or use Rust when installed (auto).
         forgetting: Weight factor in (0, 1] applied to past events at every
             update. 1 weighs all events equally; 0.999 remembers roughly the
             last 1,000.
@@ -112,6 +134,7 @@ class RLSRegressor(BaseRegressor):
         fit_intercept: bool = True,
         residual_alpha: float = 0.05,
         min_scale: float = 1e-6,
+        backend: Backend = "auto",
     ) -> None:
         self.forgetting = coerce_finite_number(forgetting, label="forgetting")
         if not 0 < self.forgetting <= 1:
@@ -122,6 +145,7 @@ class RLSRegressor(BaseRegressor):
         if not isinstance(fit_intercept, bool):
             raise ValueError("fit_intercept must be a boolean")
         self.fit_intercept = fit_intercept
+        self._init_backend(backend)
         self.residual_alpha, self.min_scale = check_spread_parameters(
             residual_alpha, min_scale
         )
@@ -161,10 +185,14 @@ class RLSRegressor(BaseRegressor):
         self._mae: float | None = None
 
     def _design(self, x: FeatureMap) -> tuple[np.ndarray, PreparedFeatures]:
-        prepared = self._schema.preview(x)
+        prepared = self._schema.preview(x, rust=self._rust)
         values = prepared.values
         if self.fit_intercept:
-            values = np.append(values, 1.0)
+            values = (
+                with_intercept(values)
+                if self._rust is not None
+                else np.append(values, 1.0)
+            )
         return values, prepared
 
     def predict_one(self, x: FeatureMap) -> Forecast | None:
@@ -194,7 +222,7 @@ class RLSRegressor(BaseRegressor):
         else:
             weights, covariance = self._weights, self._covariance
         error, new_weights, new_covariance = rls_update(
-            weights, covariance, z, target, self.forgetting
+            weights, covariance, z, target, self.forgetting, rust=self._rust
         )
         mae = self._mae
         if self.n_samples_seen >= d:
