@@ -28,7 +28,7 @@ impl Calibration {
     pub fn restore(&mut self, values: Vec<f64>, ordered: Vec<f64>) -> Result<(), &'static str> {
         if values.len() > self.0.lookback
             || ordered.len() != self.0.size.min(values.len())
-            || ordered.windows(2).any(|p| p[0] > p[1])
+            || !ordered.is_sorted()
             || ordered.iter().chain(&values).any(|s| !s.is_finite())
         {
             return Err("invalid calibration window");
@@ -44,7 +44,13 @@ impl Calibration {
     }
 
     /// Insert a finite score and return the updated lifetime maximum.
-    pub fn push(&mut self, score: f64, maximum: f64) -> f64 {
+    ///
+    /// # Errors
+    /// Reject non-finite scores before changing either history.
+    pub fn push(&mut self, score: f64, maximum: f64) -> Result<f64, &'static str> {
+        if !score.is_finite() {
+            return Err("score must be finite");
+        }
         let history = &mut self.0;
         if history.recent.len() == history.lookback {
             history.recent.pop_front();
@@ -60,7 +66,7 @@ impl Calibration {
                 }
             }
         }
-        maximum.max(score.abs())
+        Ok(maximum.max(score.abs()))
     }
 
     /// Current sorted scores.
@@ -286,15 +292,15 @@ mod tests {
     #[test]
     fn left_ties_and_longer_lookback() {
         let mut h = Calibration::new(2, 4).unwrap();
-        h.push(0., 0.);
-        h.push(1., 0.);
-        h.push(-0., 1.);
+        h.push(0., 0.).unwrap();
+        h.push(1., 0.).unwrap();
+        h.push(-0., 1.).unwrap();
         assert_eq!(h.quantile(0.1).to_bits(), 0_f64.to_bits());
         assert_eq!(h.quantile(1.), f64::INFINITY);
         assert_eq!(h.beta(0.), 1.);
         assert_eq!(h.range(2, true), 1.);
-        h.push(-3., 1.);
-        h.push(2., 3.);
+        h.push(-3., 1.).unwrap();
+        h.push(2., 3.).unwrap();
         assert_eq!(h.recent(3), [-0., -3., 2.]);
         assert_eq!(h.range(4, true), 5.);
         assert_eq!(h.range(0, false), 0.);
@@ -304,7 +310,12 @@ mod tests {
         let mut h = Calibration::new(1, 1).unwrap();
         assert!(h.restore(vec![1., 2.], vec![1.]).is_err());
         assert!(h.restore(vec![1., 2.], vec![2.]).is_ok());
-        h.push(-1., 2.);
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(h.push(invalid, 2.).is_err());
+            assert_eq!(h.recent(2), [1., 2.]);
+            assert_eq!(h.ordered(), [2.]);
+        }
+        h.push(-1., 2.).unwrap();
         assert_eq!(h.ordered(), [-1.]);
     }
 

@@ -31,6 +31,22 @@ def test_native_student_quantiles_follow_all_cdf_branches(nu):
     assert rs.bayes_quantile([(nu, 0.0, 0.0, 1.0)], 0.5) is None
 
 
+def test_pruning_breaks_ties_by_dropping_the_fresh_run_first():
+    rs = pytest.importorskip("aberrant_rs")
+    prior = (0.0, 0.5, 1.0, 1.0)
+    run = (1.0, (0.0, 0.0, 0.0), prior, (2.0, 0.0, math.sqrt(3.0)))
+    [(source, weight, _, _)] = rs.bayes_update([run], prior, 0.0, 0.5, 1, 0.0)
+    assert source == 0
+    assert weight == 1.0
+
+
+def test_native_mixture_defers_to_python_on_accumulation_overflow():
+    rs = pytest.importorskip("aberrant_rs")
+    assert rs.bayes_quantile([(5.0, 0.0, 1.0, 1e308)] * 2, 0.5) is None
+    assert rs.bayes_quantile([(5.0, 1e308, 1.0, 2.0)], 0.5) is None
+    assert rs.bayes_quantile([(5.0, 0.0, 0.1, 1e308)], 0.5) is None
+
+
 @pytest.mark.parametrize(
     ("lam", "limit"), [(1.0, 32), (5.0, 1), (30.0, 4), (250.0, 32)]
 )
