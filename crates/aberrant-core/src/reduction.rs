@@ -74,9 +74,74 @@ fn pairwise<T: Copy>(xs: &[T], ys: &[T], term: &impl Fn(T, T) -> f64) -> f64 {
     total
 }
 
+/// Sum `value(i)` for `0..len` in `NumPy` pairwise order without materializing
+/// an intermediate buffer.
+#[inline]
+pub(crate) fn indexed_sum<F>(len: usize, block: usize, value: F) -> f64
+where
+    F: Fn(usize) -> f64,
+{
+    if len == 0 {
+        return 0.0;
+    }
+    if block != 0 && block < len {
+        return buffered_indexed_sum(len, block, &value);
+    }
+    sum_range(0, len, &value)
+}
+
+#[inline(never)]
+fn buffered_indexed_sum<F: Fn(usize) -> f64>(len: usize, block: usize, value: &F) -> f64 {
+    (0..len)
+        .step_by(block)
+        .map(|start| sum_range(start, start + block.min(len - start), value))
+        .sum()
+}
+
+#[inline]
+fn sum_range<F: Fn(usize) -> f64>(start: usize, end: usize, value: &F) -> f64 {
+    let n = end - start;
+    if n < 8 {
+        (start..end).map(value).sum()
+    } else if n <= 128 {
+        pairwise_leaf_range(start, end, value)
+    } else {
+        pairwise_range(start, end, value)
+    }
+}
+
+fn pairwise_range<F: Fn(usize) -> f64>(start: usize, end: usize, value: &F) -> f64 {
+    let n = end - start;
+    if n > 128 {
+        let mid = start + ((n / 2) & !7);
+        return pairwise_range(start, mid, value) + pairwise_range(mid, end, value);
+    }
+    pairwise_leaf_range(start, end, value)
+}
+
+#[inline]
+fn pairwise_leaf_range<F: Fn(usize) -> f64>(start: usize, end: usize, value: &F) -> f64 {
+    let n = end - start;
+    let full_end = start + (n & !7);
+    let mut partial = [-0.0; 8];
+    let mut i = start;
+    while i < full_end {
+        for (lane, slot) in partial.iter_mut().enumerate() {
+            *slot += value(i + lane);
+        }
+        i += 8;
+    }
+    let mut total = (partial[0] + partial[1]) + (partial[2] + partial[3]);
+    total += (partial[4] + partial[5]) + (partial[6] + partial[7]);
+    for j in full_end..end {
+        total += value(j);
+    }
+    total
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{array_sum, map_sum, zip_sum};
+    use super::{array_sum, indexed_sum, map_sum, zip_sum};
 
     #[test]
     fn cancellation_across_reduction_boundaries() {
@@ -89,6 +154,38 @@ mod tests {
             assert_eq!(array_sum(&row, block), expected);
             assert_eq!(map_sum(&row, block, |x| -x), -expected);
             assert_eq!(zip_sum(&row, &row, block, |a, b| a + b), 2. * expected);
+            assert_eq!(indexed_sum(row.len(), block, |i| row[i]), expected);
+        }
+    }
+
+    #[test]
+    fn indexed_sum_matches_array_sum_exactly() {
+        let large = 2_f64.powi(54);
+        let pattern = [large, 1.0, -0.0, -large, 1.0e-16, 1.0, 1.0, 0.25, -0.0];
+        let values: Vec<f64> = (0..512)
+            .map(|i| {
+                let base = pattern[i % pattern.len()];
+                if i % 37 == 0 {
+                    base + (i as f64) * 1.0e-15
+                } else {
+                    base
+                }
+            })
+            .collect();
+        let neg_zeros = [-0.0_f64; 512];
+        for len in 0..=512 {
+            for block in [0, 1, 8, 128] {
+                assert_eq!(
+                    indexed_sum(len, block, |i| values[i]).to_bits(),
+                    array_sum(&values[..len], block).to_bits(),
+                    "mismatch for len={len}, block={block}"
+                );
+                assert_eq!(
+                    indexed_sum(len, block, |i| neg_zeros[i]).to_bits(),
+                    array_sum(&neg_zeros[..len], block).to_bits(),
+                    "signed-zero mismatch for len={len}, block={block}"
+                );
+            }
         }
     }
 
