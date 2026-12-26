@@ -149,10 +149,100 @@ def test_native_shape_checks_and_expiration_are_atomic():
     rs = pytest.importorskip("aberrant_rs")
     window = rs.TailWindow([[1.0], [2.0]])
     with pytest.raises(ValueError):
-        window.learn([3.0, 4.0], [1.0, 1.0])
+        window.learn(np.array([3.0, 4.0]), np.array([1.0, 1.0]))
+    with pytest.raises(ValueError):
+        window.learn(np.array([[3.0, 4.0]]), None)
+    with pytest.raises(ValueError):
+        window.learn(np.array([3.0, 4.0]), np.array([[1.0, 2.0]]))
     assert window.row(0) == [1.0]
     assert window.row(1) == [2.0]
     values = np.arange(4.0)
     with pytest.raises(ValueError):
         rs.svm_update(values, values, values, 2, values[:3])
     np.testing.assert_array_equal(values, np.arange(4.0))
+
+
+def test_tail_buffer_preflights_and_frozen_digest():
+    rs = pytest.importorskip("aberrant_rs")
+    window = rs.TailWindow([[1.0], [2.0]])
+    left_out = np.empty(2)
+    right_out = np.empty(2)
+    readonly = np.zeros(2)
+    readonly.setflags(write=False)
+    with pytest.raises(ValueError):
+        window.masses(np.array([1.0, 2.0]), readonly, right_out)
+    with pytest.raises(ValueError):
+        window.masses(np.array([1.0, 2.0]), left_out, readonly)
+    with pytest.raises(ValueError):
+        window.masses(np.array([1.0]), left_out, right_out)
+
+    cols = tuple(np.array([1.0, 2.0]) for _ in range(7))
+    index = rs.DigestIndex([cols, cols])
+    with pytest.raises(AttributeError):
+        index.extra = 1
+    with pytest.raises(ValueError):
+        index.masses(np.array([1.0, 2.0]), readonly, right_out, 0)
+    with pytest.raises(ValueError):
+        index.masses(np.array([1.0, 2.0]), left_out, readonly, 0)
+    with pytest.raises(ValueError):
+        index.masses(np.array([1.0]), left_out, right_out, 0)
+
+    ro_matrix = np.zeros((7, 2))
+    ro_matrix.setflags(write=False)
+    with pytest.raises(ValueError):
+        rs.compress_tail(cols, 2.0, 1.5, ro_matrix)
+    with pytest.raises(ValueError):
+        rs.compress_tail(cols, 2.0, 1.5, np.empty((7, 1)))
+
+
+def test_tail_moments_and_aggregation_buffers():
+    rs = pytest.importorskip("aberrant_rs")
+    readonly = np.zeros(2)
+    readonly.setflags(write=False)
+    mean = np.zeros(2)
+    m2 = np.ones(2)
+    m3 = np.zeros(2)
+    delta = np.array([1.0, -1.0])
+    cubes = delta**3
+    for state in ((readonly, m2, m3), (mean, readonly, m3), (mean, m2, readonly)):
+        with pytest.raises(ValueError, match="expected writable moments"):
+            rs.tail_moments(3.0, state, delta, cubes, False)
+    with pytest.raises(ValueError, match="preview"):
+        rs.tail_moments(3.0, (mean, m2, m3), delta, cubes, False, np.empty(2))
+    with pytest.raises(ValueError):
+        rs.tail_moments(3.0, (mean, m2, m3), delta, cubes, True, readonly)
+    signs_out = np.empty(2)
+    assert rs.tail_moments(3.0, (mean, m2, m3), delta, cubes, True, signs_out) is None
+    assert (
+        rs.tail_moments(3.0, (mean, m2, m3), delta, cubes, True) == signs_out.tolist()
+    )
+
+    left = np.array([-2.0, -1.0])
+    right = np.array([-1.0, -2.0])
+    signs = np.array([0.0, 0.0])
+    terms_out = np.empty(2)
+    with pytest.raises(ValueError):
+        rs.aggregate_tails(left, right, signs, "paper", 0, readonly)
+    with pytest.raises(ValueError):
+        rs.aggregate_tails(left, right, signs, "paper", 0, np.empty(1))
+    assert rs.aggregate_tails(left, right, signs, "paper", 0) == 3.0
+    assert rs.aggregate_tails(left, right, signs, "paper", 0, terms_out) == 3.0
+    np.testing.assert_array_equal(terms_out, np.array([2.0, 1.0]))
+    aliased = left.copy()
+    assert rs.aggregate_tails(aliased, right, signs, "paper", 0, aliased) == 3.0
+    np.testing.assert_array_equal(aliased, np.array([2.0, 1.0]))
+
+    # Exercise heap scratch paths beyond stack thresholds (64 and 128).
+    wide = 130
+    w_mean = np.zeros(wide)
+    w_m2 = np.ones(wide)
+    w_m3 = np.zeros(wide)
+    w_delta = np.linspace(-1.0, 1.0, wide)
+    w_signs = np.empty(wide)
+    w_terms = np.empty(wide)
+    rs.tail_moments(10.0, (w_mean, w_m2, w_m3), w_delta, w_delta**3, True, w_signs)
+    w_left = -np.ones(wide)
+    w_right = -2.0 * np.ones(wide)
+    w_score = rs.aggregate_tails(w_left, w_right, w_signs, "paper", 0, w_terms)
+    assert w_score == 2.0 * wide
+    assert rs.aggregate_tails(w_left, w_right, w_signs, "paper", 0) == w_score
