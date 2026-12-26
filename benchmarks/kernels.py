@@ -46,7 +46,12 @@ def cases(backend: Backend, size: int) -> Iterator[tuple[str, Work]]:
         "rng.random": lambda rng: rng.random(size),
         "rng.uniform": lambda rng: rng.uniform(-5.0, 7.0, size),
         "rng.integers": lambda rng: rng.integers(0, 1000, size),
+        # These spans reject about half and a quarter of the words, respectively.
+        "rng.integers.wide": lambda rng: rng.integers(
+            2**63 + 1, size=size, dtype=np.uint64
+        ),
         "rng.choice": lambda rng: rng.choice(10 * size, size, replace=False),
+        "rng.choice.wide": lambda rng: rng.choice(2**62 + 2**50, size, replace=False),
         "rng.normal": lambda rng: rng.normal(size=size),
         "rng.exponential": lambda rng: rng.standard_exponential(size),
         "rng.poisson": lambda rng: rng.poisson(1.0, size),
