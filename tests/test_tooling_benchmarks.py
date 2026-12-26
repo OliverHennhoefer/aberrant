@@ -178,3 +178,19 @@ def test_all_builtin_transformers_have_component_benchmarks():
         if c.suite in {"features", "sequence", "transform"}
     }
     assert set(transform.__all__) == names
+
+
+def test_regression_cases_predict_before_learning():
+    cases = [c for c in tooling.cases("python", 130) if c.suite == "regression"]
+    assert {c.name for c in cases} >= {
+        "RLSRegressor",
+        "RandomFourierRegressor",
+        "KNNRegressor@weighted",
+    }
+    for case in cases:
+        step = case.build()
+        assert step(0) is None
+        for i in range(1, 130):
+            issued = step(i)
+        assert issued.origin == 129
+        assert issued.leads == (0,)

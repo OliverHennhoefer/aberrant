@@ -8,12 +8,14 @@ from typing import Any
 
 import numpy as np
 
+from aberrant._utils.backend import Backend
 from aberrant._utils.rng import Rng
 from aberrant._utils.validation import (
     FeatureSchema,
     coerce_event_number,
     coerce_integer_count,
 )
+from aberrant.base._backend import BackendSupport
 from aberrant.base.forecast import Forecast
 from aberrant.base.protocols import FeatureMap
 from aberrant.base.readiness import Readiness
@@ -21,14 +23,14 @@ from aberrant.forecast._arithmetic import blend
 from aberrant.forecast.base import BaseRegressor, check_spread_parameters
 
 
-def seeded_rng(seed: object) -> Rng:
+def seeded_rng(seed: object, backend: Backend = "python") -> Rng:
     """A generator from ``None`` or a non-negative integer seed."""
     if seed is None:
-        return Rng()
-    return Rng(coerce_integer_count(seed, label="seed", minimum=0))
+        return Rng(backend=backend)
+    return Rng(coerce_integer_count(seed, label="seed", minimum=0), backend=backend)
 
 
-class ScaledRegressor(BaseRegressor, abc.ABC):
+class ScaledRegressor(BackendSupport, BaseRegressor, abc.ABC):
     """An online regressor of standardized covariates and target.
 
     The first ``warm_up`` events fix each covariate's and the target's mean
@@ -41,8 +43,13 @@ class ScaledRegressor(BaseRegressor, abc.ABC):
     """
 
     def _init_scaling(
-        self, warm_up: object, residual_alpha: object, min_scale: object
+        self,
+        warm_up: object,
+        residual_alpha: object,
+        min_scale: object,
+        backend: Backend = "python",
     ) -> None:
+        self._init_backend(backend)
         self.warm_up = coerce_integer_count(warm_up, label="warm_up")
         self.residual_alpha, self.min_scale = check_spread_parameters(
             residual_alpha, min_scale
@@ -87,6 +94,10 @@ class ScaledRegressor(BaseRegressor, abc.ABC):
 
     def _scaled(self, values: np.ndarray) -> np.ndarray:
         assert self._center is not None
+        if self._rust is not None:
+            result = np.empty_like(values)
+            self._rust.regression_scale(values, self._center, self._spread_x, result)
+            return result
         scaled: np.ndarray = (values - self._center) / self._spread_x
         return scaled
 
@@ -102,7 +113,7 @@ class ScaledRegressor(BaseRegressor, abc.ABC):
 
     def predict_one(self, x: FeatureMap) -> Forecast | None:
         """Predict the target of the event with covariates ``x`` at lead 0."""
-        prepared = self._schema.preview(x)
+        prepared = self._schema.preview(x, rust=self._rust)
         if self._mae is None:
             return None
         with np.errstate(over="ignore", invalid="ignore"):
@@ -118,7 +129,7 @@ class ScaledRegressor(BaseRegressor, abc.ABC):
     def learn_one(self, x: FeatureMap, y: float) -> None:
         """Learn the target ``y`` of the event with covariates ``x``."""
         target = coerce_event_number(y, label="y")
-        prepared = self._schema.preview(x)
+        prepared = self._schema.preview(x, rust=self._rust)
         if self._center is None:
             self._warm(prepared.values, target)
         else:
@@ -173,11 +184,15 @@ class ScaledRegressor(BaseRegressor, abc.ABC):
             raise
         self._buffer = []
 
-    @staticmethod
-    def _checked(update: dict[str, Any]) -> dict[str, Any]:
+    def _finite_array(self, value: np.ndarray) -> bool:
+        if self._rust is not None and value.ndim and value.dtype == np.float64:
+            return bool(self._rust.tensor_finite_f64(value))
+        return bool(np.isfinite(value).all())
+
+    def _checked(self, update: dict[str, Any]) -> dict[str, Any]:
         for value in update.values():
             if isinstance(value, np.ndarray) and value.dtype.kind == "f":
-                finite = bool(np.isfinite(value).all())
+                finite = self._finite_array(value)
             elif isinstance(value, float):
                 finite = math.isfinite(value)
             else:

@@ -200,8 +200,14 @@ class FeatureSchema:
             return plain_values
         return cast(list[float], self.preview(features).values.tolist())
 
-    def preview(self, features: Mapping[str, object]) -> PreparedFeatures:
+    def preview(
+        self, features: Mapping[str, object], *, rust: ModuleType | None = None
+    ) -> PreparedFeatures:
         """Validate and vectorize features without mutating schema state."""
+        if rust is not None:
+            native = self.native_preview(features, rust)
+            if native is not None:
+                return native
         plain_values = self._well_formed_values(features)
         if plain_values is not None:
             return self._prepare(plain_values)

@@ -46,6 +46,20 @@ detector = ResidualDetector(model, target="load", lead=6, backend="auto")
 An `"auto"` checkpoint keeps its lead history, including missing events,
 across installations with and without Rust.
 
+### Regressors
+
+`RLSRegressor`, `RandomFourierRegressor`, `SGDRegressor`,
+`PassiveAggressiveRegressor` and `KNNRegressor` accept the same backend
+options. Both recursive least-squares implementations use the Joseph
+covariance update. NumPy performs the dot products between the two native
+rank-one updates. Nearest-neighbor regression preserves the window's
+physical order and uses the same NumPy partition and weighting rules.
+The Fourier map consumes the same seeded normal and uniform draws.
+
+Use `python benchmarks/tooling.py --suites regression` with the Rust
+extension installed to time predict-then-learn pairs and compare every
+issued forecast, including warm-up and spread.
+
 ## The Forecast value
 
 `forecast_one()` and `predict_one(x)` return a `Forecast`, or `None` until

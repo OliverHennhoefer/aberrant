@@ -5,7 +5,7 @@ from contextlib import contextmanager
 from copy import copy
 
 from aberrant._utils.backend import Backend
-from aberrant._utils.validation import FeatureSchema, PreparedFeatures
+from aberrant._utils.validation import FeatureSchema
 from aberrant.base._backend import BackendSupport
 from aberrant.base.readiness import Readiness
 from aberrant.base.transformer import BaseTransformer
@@ -55,7 +55,7 @@ class FeatureSchemaGuard(BackendSupport, BaseTransformer):
 
     def learn_one(self, x: dict[str, float]) -> None:
         """Validate an event and commit its schema after successful validation."""
-        prepared = self._prepare(x)
+        prepared = self._schema.preview(x, rust=self._rust)
         self._schema.commit(prepared)
 
     @contextmanager
@@ -76,12 +76,5 @@ class FeatureSchemaGuard(BackendSupport, BaseTransformer):
             )
             if row is not None:
                 return row
-        prepared = self._prepare(x)
+        prepared = self._schema.preview(x, rust=self._rust)
         return dict(zip(prepared.names, prepared.values.tolist(), strict=True))
-
-    def _prepare(self, x: dict[str, float]) -> PreparedFeatures:
-        if self._rust is not None:
-            prepared = self._schema.native_preview(x, self._rust)
-            if prepared is not None:
-                return prepared
-        return self._schema.preview(x)
