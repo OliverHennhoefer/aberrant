@@ -359,7 +359,9 @@ class LocalOutlierFactor(BaseModel):
         """Refresh the k-distance and last distance of a changed list."""
         near = self._near[slot]
         self._k_distances[slot] = near[self.k - 1] if len(near) >= self.k else math.inf
-        self._last[slot] = near[-1] if near else math.inf
+        # No distance can enter an empty, incomplete list before the rebuild.
+        # With k=1 a single new point would otherwise hide the missing neighbor.
+        self._last[slot] = near[-1] if near else -math.inf
 
     def score_one(self, x: dict[str, float]) -> float:
         """

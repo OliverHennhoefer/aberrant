@@ -305,11 +305,11 @@ impl LocalOutlierFactor {
                 continue;
             }
             let near = &mut self.near[row];
-            if !self.complete[row] {
-                let last = near.last().map_or(f64::INFINITY, |p| p.0);
-                if dist >= last || dist.is_nan() {
-                    continue;
-                }
+            // An empty, incomplete list has to be rebuilt. For k=1 a
+            // single insertion would hide the missing nearest neighbor.
+            let accept = self.complete[row] || near.last().is_some_and(|p| dist < p.0);
+            if !accept {
+                continue;
             }
             let idx = near.partition_point(|&(d, _)| d < dist);
             near.insert(idx, (dist, slot));
