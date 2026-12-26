@@ -1641,6 +1641,19 @@ mod aberrant_rs {
             self.inner.score(&values).map_err(lof_error)
         }
 
+        fn score_with_ties(&self, values: Vec<f64>, argsort: &Bound<'_, PyAny>) -> PyResult<f64> {
+            self.inner.score_with_order(
+                &values,
+                lof_error,
+                Some(&|arrival| {
+                    argsort
+                        .call1((float_bytes(arrival),))?
+                        .extract::<PyBuffer<usize>>()?
+                        .to_vec(argsort.py())
+                }),
+            )
+        }
+
         /// Export learned state in the portable layout shared with Python.
         fn export_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
             let state = self.inner.export();
@@ -2019,6 +2032,11 @@ mod aberrant_rs {
         /// Compute anomaly score for one observation without mutating state.
         fn score_values(&self, values: Vec<f64>) -> PyResult<f64> {
             self.inner.score(&values).map_err(loda_error)
+        }
+
+        fn bin_probabilities(&self, values: Vec<f64>) -> PyResult<Vec<u8>> {
+            let probabilities = self.inner.bin_probabilities(&values).map_err(loda_error)?;
+            Ok(float_bytes(&probabilities))
         }
 
         /// Compute per-feature attribution shares above histogram entropy baseline.
@@ -2401,6 +2419,14 @@ mod aberrant_rs {
             self.inner
                 .score(&values, decay_factor)
                 .map_err(rshash_error)
+        }
+
+        fn occupancies(&mut self, values: Vec<f64>, decay_factor: f64) -> PyResult<(f64, Vec<u8>)> {
+            let (mass, count) = self
+                .inner
+                .occupancies(&values, decay_factor)
+                .map_err(rshash_error)?;
+            Ok((mass, float_bytes(&count)))
         }
 
         /// Reset learned state and re-seed the internal generator.

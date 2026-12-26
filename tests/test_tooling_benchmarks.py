@@ -335,3 +335,17 @@ def test_catalog_cases_time_build_and_stream_separately():
             assert ready.ready
         else:
             assert step(0) == step(1)
+
+
+def test_history_cases_check_member_inputs_separately_from_final_scores():
+    cases = [case for case in tooling.cases("python", 42) if case.suite == "history"]
+    assert {c.name for c in cases} == {
+        "history@lof",
+        "history@lof-1000",
+        "history@loda",
+        "history@rshash",
+    }
+    for case in cases:
+        row = tooling._measure(case, 42, 0, include_scores=True)
+        assert len(row["scores"]) == 42
+        assert row["state_trace"]

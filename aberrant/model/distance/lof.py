@@ -8,7 +8,7 @@ from typing import Any, Literal, cast
 
 import numpy as np
 
-from aberrant._utils.backend import Backend, resolve_backend
+from aberrant._utils.backend import SCORE_IS_STATE, Backend, resolve_backend
 from aberrant._utils.validation import FeatureSchema, coerce_integer_count
 from aberrant.base._parameters import checked_state, versioned_state
 from aberrant.base.model import BaseModel
@@ -378,6 +378,8 @@ class LocalOutlierFactor(BaseModel):
         """
         if self._rust is not None:
             values = self._schema.preview_values(x)
+            if SCORE_IS_STATE.get():
+                return float(self._rust.score_with_ties(values, _tie_order))
             return float(self._rust.score_values(values))
         prepared = self._schema.preview(x)
 
@@ -504,6 +506,11 @@ class LocalOutlierFactor(BaseModel):
             ordered = ordered[distances[ordered] <= k_distance]
         neighbors: list[int] = ordered.tolist()
         return neighbors
+
+
+def _tie_order(distances: bytes) -> np.ndarray:
+    """Return NumPy's permutation as native, nonnegative buffer indices."""
+    return np.frombuffer(distances, dtype="<f8").argsort().view(np.uintp)
 
 
 def _sum_rows(values: np.ndarray) -> np.ndarray:

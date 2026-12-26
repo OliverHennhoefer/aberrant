@@ -7,7 +7,7 @@ from typing import Any, cast
 
 import numpy as np
 
-from aberrant._utils.backend import Backend, resolve_backend
+from aberrant._utils.backend import SCORE_IS_STATE, Backend, resolve_backend
 from aberrant._utils.rng import Rng
 from aberrant._utils.validation import NumericEventBoundary, coerce_integer_count
 from aberrant.base._parameters import checked_state, versioned_state
@@ -516,6 +516,11 @@ class LODA(BaseModel):
             _, values = self._boundary.preview_values(x)
             if not self._boundary.schema.is_established or not self._rust.ready:
                 return 0.0
+            if SCORE_IS_STATE.get():
+                probabilities = np.frombuffer(
+                    self._rust.bin_probabilities(values), dtype="<f8"
+                )
+                return float(np.add.reduce(-np.log(probabilities))) / self.n_projections
             return float(self._rust.score_values(values))
 
         event = self._boundary.preview(x)

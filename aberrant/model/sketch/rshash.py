@@ -8,7 +8,7 @@ from typing import Any
 
 import numpy as np
 
-from aberrant._utils.backend import Backend, resolve_backend
+from aberrant._utils.backend import SCORE_IS_STATE, Backend, resolve_backend
 from aberrant._utils.rng import Rng
 from aberrant._utils.validation import NumericEventBoundary, coerce_integer_count
 from aberrant.base._parameters import checked_state, versioned_state
@@ -548,19 +548,21 @@ class RSHash(BaseModel):
         # No bucket can hold more than the faded mass of all learned samples,
         # so the score keeps its scale on an endless fading stream.
         mass = max(self._mass * query_scale, 1.0)
-        normalizer = math.log(1.0 + mass)
-
         occupancy = self._counts[self._components, self._tables, buckets] * query_scale
         occupancy_min = np.maximum(occupancy.min(axis=1), 0.0)
+        return self._normalized_score(mass, occupancy_min)
+
+    @staticmethod
+    def _normalized_score(mass: float, occupancy_min: np.ndarray) -> float:
+        normalizer = math.log(1.0 + mass)
         # A bucket holding the whole mass scores exactly 0. Its count and the
         # mass take the same float steps, but NumPy's log1p and math.log can
         # round one ulp apart, so the ratio of the two logs is not reliably 1.
-        component_scores = np.where(
-            occupancy_min >= mass,
-            0.0,
-            np.clip(1.0 - np.log1p(occupancy_min) / normalizer, 0.0, 1.0),
-        )
-        return float(np.mean(component_scores))
+        # Occupancy is nonnegative, so the upper bound is already one.
+        scores = 1.0 - np.log1p(occupancy_min) / normalizer
+        scores[occupancy_min >= mass] = 0.0
+        np.maximum(scores, 0.0, out=scores)
+        return float(np.add.reduce(scores)) / scores.size
 
     @property
     def readiness(self) -> Readiness:
@@ -624,6 +626,9 @@ class RSHash(BaseModel):
             if not self._boundary.schema.is_established or not self._rust.ready:
                 return 0.0
             factor = self._decay_factor_for(timestamp.value)
+            if SCORE_IS_STATE.get():
+                mass, minima = self._rust.occupancies(values, factor)
+                return self._normalized_score(mass, np.frombuffer(minima, dtype="<f8"))
             return float(self._rust.score_values(values, factor))
 
         event = self._boundary.preview(x)
