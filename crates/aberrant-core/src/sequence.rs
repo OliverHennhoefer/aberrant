@@ -3,7 +3,7 @@
 
 #![allow(clippy::float_cmp, reason = "exact constant windows have zero spread")]
 
-use crate::stats::precise_sum;
+use crate::stats::{median_deviation, precise_sum};
 
 const MAD_SCALE: f64 = 1.4826;
 
@@ -104,30 +104,8 @@ fn quantile(sorted: &[f64], p: f64) -> f64 {
     }
 }
 
-fn deviation(sorted: &[f64], center: f64, rank: usize) -> f64 {
-    let mut lo = 0;
-    let mut hi = sorted.len() - rank;
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        if center - sorted[mid] > sorted[mid + rank] - center {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    let left = center - sorted[lo];
-    let right = sorted[lo + rank - 1] - center;
-    // Keep the first distance on a tie, including opposite signs of zero.
-    if right > left { right } else { left }
-}
-
 fn mad(sorted: &[f64], center: f64) -> f64 {
-    let middle = deviation(sorted, center, sorted.len() / 2 + 1);
-    if sorted.len() % 2 == 1 {
-        middle
-    } else {
-        0.5 * deviation(sorted, center, sorted.len() / 2) + 0.5 * middle
-    }
+    median_deviation(sorted, center, |lo, hi| 0.5 * lo + 0.5 * hi)
 }
 
 /// Replace a spike by the window median when there is enough history.

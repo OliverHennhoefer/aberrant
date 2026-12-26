@@ -77,6 +77,42 @@ pub fn median(sorted: &[f64]) -> Option<f64> {
     }
 }
 
+// The k closest values form a contiguous block in sorted order. Move
+// right while the next value is closer than the left endpoint.
+fn deviation(sorted: &[f64], center: f64, rank: usize) -> f64 {
+    let mut lo = 0;
+    let mut hi = sorted.len() - rank;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if center - sorted[mid] > sorted[mid + rank] - center {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let left = center - sorted[lo];
+    let right = sorted[lo + rank - 1] - center;
+    // Keep the first distance on a tie, including opposite signs of zero.
+    if right > left { right } else { left }
+}
+
+/// Median absolute deviation in a nonempty sorted window. Sequence features
+/// weight each endpoint before adding. `MovingMAD` follows the `NumPy` median
+/// and adds the pair before dividing, which matters at the limits of f64.
+pub(crate) fn median_deviation(
+    sorted: &[f64],
+    center: f64,
+    average: impl FnOnce(f64, f64) -> f64,
+) -> f64 {
+    let mid = sorted.len() / 2;
+    let high = deviation(sorted, center, mid + 1);
+    if sorted.len() % 2 == 1 {
+        high
+    } else {
+        average(deviation(sorted, center, mid), high)
+    }
+}
+
 /// Backing store for sliding ranks, deviations and calibrator quantiles.
 #[derive(Clone, Debug)]
 pub struct History {
@@ -174,16 +210,7 @@ impl History {
         let scale = if let Some(scale) = self.scale {
             scale
         } else {
-            let mut deviations: Vec<_> =
-                self.ordered().iter().map(|&v| (v - center).abs()).collect();
-            let mid = deviations.len() / 2;
-            let even = deviations.len() % 2 == 0;
-            let (left, high, _) = deviations.select_nth_unstable_by(mid, f64::total_cmp);
-            let mad = if even {
-                0.5 * (*high + left.iter().copied().reduce(f64::max)?)
-            } else {
-                *high
-            };
+            let mad = median_deviation(self.ordered(), center, |lo, hi| 0.5 * (hi + lo)).abs();
             let scale = 1.482_602_218_505_602 * mad;
             self.scale = Some(scale);
             scale
@@ -308,6 +335,27 @@ mod tests {
             Some(10_000_000_000_000_002.0)
         );
         assert_eq!(precise_sum([f64::MAX, f64::MAX]), None);
+    }
+
+    #[test]
+    fn deviation_ranks_match_sorted_distances() {
+        let tiny = f64::from_bits(1);
+        let zeros = [0., -0., -0., -0.];
+        assert!(median_deviation(&zeros, -0., |a, b| 0.5 * a + 0.5 * b).is_sign_negative());
+        for sorted in [
+            &[-3., -2., -2., 1., 9.][..],
+            &[-tiny, -0., 0., tiny],
+            &[1., 1., 1., 1., 1., 2.],
+            &[-f64::MAX, f64::MAX],
+            &[f64::MAX, f64::MAX],
+        ] {
+            let center = median(sorted).unwrap();
+            let mut expected: Vec<_> = sorted.iter().map(|x| (x - center).abs()).collect();
+            expected.sort_by(f64::total_cmp);
+            for (i, &distance) in expected.iter().enumerate() {
+                assert_eq!(deviation(sorted, center, i + 1).abs(), distance);
+            }
+        }
     }
 
     #[test]
