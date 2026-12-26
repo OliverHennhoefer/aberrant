@@ -83,8 +83,16 @@ impl AdwinBuckets {
     fn counts(&self) -> Vec<usize> {
         self.0.counts()
     }
-    fn restore(&mut self, rows: Vec<Vec<(f64, f64)>>, state: State) -> PyResult<()> {
-        self.0.restore(rows, state).map_err(PyValueError::new_err)
+    #[pyo3(signature = (rows, state, *, samples=None))]
+    fn restore(
+        &mut self,
+        rows: Vec<Vec<(f64, f64)>>,
+        state: State,
+        samples: Option<usize>,
+    ) -> PyResult<()> {
+        self.0
+            .restore(rows, state, samples.unwrap_or(state.0))
+            .map_err(PyValueError::new_err)
     }
     fn remove(&mut self, count: usize) -> PyResult<State> {
         self.0.remove(count).map_err(crate::numeric_error)?;

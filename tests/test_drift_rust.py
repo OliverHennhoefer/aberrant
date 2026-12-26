@@ -186,6 +186,56 @@ def test_adwin_rejects_inconsistent_restore_without_mutating_previous_state():
     with pytest.raises(ValueError):
         window.restore([[(0.0, 0.0)]] * 200, (1, 1.0, 0.0))
     assert old == window.buckets()
+    for rows in ([[(1.0, 0.0)] * 4], [old[0], []]):
+        with pytest.raises(ValueError):
+            window.restore(rows, (len(rows[0]), 1.0, 0.0))
+        assert window.buckets() == old
+
+    with pytest.raises(ValueError):
+        window.restore(old, (1, 1.0, 0.0), samples=0)
+    assert window.buckets() == old
+
+    for level, bucket in ((0, (math.inf, 0.0)), (0, (1.0, 1.0)), (1, (2.0, -1.0))):
+        with pytest.raises(ValueError, match="invalid ADWIN bucket"):
+            window.restore([[]] * level + [[bucket]], (2**level, 1.0, 0.0))
+        assert window.buckets() == old
+
+
+def test_adwin_restores_remaining_buckets_after_the_failed_pair_expires():
+    pytest.importorskip("aberrant_rs")
+    model = ADWIN(max_buckets=1, max_window_size=4, min_window_length=1, backend="rust")
+    model.update(-6.8e153)
+    for x in (6.8e153, 0.0, 0.0):
+        with pytest.raises(OverflowError):
+            model.update(x)
+    model.update(0.0)
+    assert model._bucket_count == [2, 1]
+    restored = pickle.loads(pickle.dumps(model))
+    assert restored.__getstate__() == model.__getstate__()
+    for x in range(8):
+        assert restored.update(x) == model.update(x)
+        assert restored.__getstate__() == model.__getstate__()
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+@pytest.mark.parametrize("level", [0, 1, 3])
+def test_adwin_restores_an_interrupted_merge(backend, level):
+    pytest.importorskip("aberrant_rs")
+    model = ADWIN(max_buckets=1, backend=backend)
+    with pytest.raises(OverflowError):
+        for x in (1e200, -1e200):
+            for _ in range(2**level):
+                model.update(x)
+    state = model.__getstate__() | {"backend": "rust"}
+    restored = ADWIN.__new__(ADWIN)
+    restored.__setstate__(state)
+    assert restored.__getstate__() == state
+    assert pickle.loads(pickle.dumps(restored)).__getstate__() == state
+    for instance in (model, restored):
+        with pytest.raises(OverflowError):
+            for _ in range(2**level):
+                instance.update(1.0)
+    assert restored.__getstate__() == model.__getstate__() | {"backend": "rust"}
 
 
 @pytest.mark.parametrize(

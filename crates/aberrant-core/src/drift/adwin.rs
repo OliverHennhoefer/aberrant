@@ -71,7 +71,9 @@ impl Window {
             .collect()
     }
 
-    /// Restore a complete histogram after checking its dimensions and width.
+    /// Restore a histogram using the sample count since the last reset.
+    /// A failed merge leaves excess buckets. Expiry can later remove the
+    /// offending pair before the remaining extra buckets have been merged.
     ///
     /// # Errors
     /// Reject mismatched counts, excessive levels and capacity violations.
@@ -79,10 +81,18 @@ impl Window {
         &mut self,
         data: Vec<Vec<(f64, f64)>>,
         state: (usize, f64, f64),
+        samples: usize,
     ) -> Result<(), &'static str> {
         let (width, total, variance) = state;
-        if data.len() > usize::BITS as usize
-            || data.last().is_some_and(Vec::is_empty)
+        // Python creates the next level before trying the merge. Rust
+        // creates it afterwards. Accept both layouts after an overflow.
+        let pending = matches!(data.as_slice(), [.., row, _] if row.len() > self.limit);
+        let peak = samples.min(self.capacity.unwrap_or(samples));
+        let max_levels = usize::BITS - peak.leading_zeros();
+        if data.len() > max_levels as usize
+            || samples < width
+            || (width == 0) != data.is_empty()
+            || (samples == width && data.last().is_some_and(Vec::is_empty) && !pending)
             || self.capacity.is_some_and(|max| width > max)
         {
             return Err("invalid ADWIN state");
@@ -90,10 +100,23 @@ impl Window {
         let mut computed = 0_usize;
         let mut levels = Vec::new();
         for (i, row) in data.into_iter().enumerate() {
-            if row.len() > self.limit {
-                return Err("too many ADWIN buckets");
+            let size = 1_usize << i;
+            // A leaf is a single finite observation. Combining finite inputs
+            // can overflow in a parent bucket, but never gives negative M2.
+            if row
+                .iter()
+                .any(|&(sum, m2)| m2 < 0. || (i == 0 && (!sum.is_finite() || m2 != 0.)))
+            {
+                return Err("invalid ADWIN bucket");
             }
-            computed = (1_usize << i)
+            if samples == width && row.len() > self.limit {
+                // Without expiry, the two oldest buckets must still fail to merge.
+                let n = size as f64;
+                if square(row[0].0 / n - row[1].0 / n).is_ok() {
+                    return Err("too many ADWIN buckets");
+                }
+            }
+            computed = size
                 .checked_mul(row.len())
                 .and_then(|v| computed.checked_add(v))
                 .ok_or("ADWIN width overflow")?;
@@ -267,7 +290,7 @@ mod tests {
             assert!(left.width <= 127);
         }
         let mut right = Window::new(4, Some(127)).unwrap();
-        right.restore(left.buckets(), left.moments()).unwrap();
+        right.restore(left.buckets(), left.moments(), 500).unwrap();
         for _ in 0..128 {
             left.insert(10.).unwrap();
             right.insert(10.).unwrap();
@@ -288,6 +311,7 @@ mod tests {
             .restore(
                 vec![vec![(1e200, 0.0), (-1e200, 0.0), (0.0, 0.0)]],
                 (3, 0.0, 0.0),
+                3,
             )
             .unwrap();
         let before_moments = window.moments();
