@@ -103,6 +103,8 @@ impl RangeCurves {
             return Err("invalid binary series or threshold grid");
         }
         let mut order: Vec<_> = (0..scores.len()).collect();
+        // Scores are finite. A stable numeric sort leaves -0.0 and +0.0
+        // in arrival order when accumulating fractional credit.
         order.sort_by(|&a, &b| scores[b].partial_cmp(&scores[a]).unwrap_or(Ordering::Equal));
         let mut ranges = Vec::new();
         let mut start = None;
@@ -144,31 +146,39 @@ impl RangeCurves {
         })
     }
 
+    /// Number of score thresholds, excluding the curve's extra endpoints.
+    #[must_use]
+    pub fn thresholds(&self) -> usize {
+        self.grid.len()
+    }
+
     /// Maximum score in each widened segment. Adjacent segments stay
     /// separate when their inclusive endpoints do not intersect.
     fn peaks(&self, half: usize) -> Vec<f64> {
-        let mut peaks = Vec::new();
-        let mut start = self.ranges[0].0.saturating_sub(half);
-        let mut end = 0;
-        for &(left, right) in &self.ranges {
-            let next = left.saturating_sub(half);
-            if next > end && start <= end {
-                peaks.push(
-                    self.scores[start..=end]
-                        .iter()
-                        .copied()
-                        .fold(f64::NEG_INFINITY, f64::max),
-                );
-                start = next;
-            }
-            end = right.saturating_add(half).min(self.scores.len() - 1);
-        }
-        peaks.push(
+        let widen = |(left, right): (usize, usize)| {
+            (
+                left.saturating_sub(half),
+                right.saturating_add(half).min(self.scores.len() - 1),
+            )
+        };
+        let maximum = |start: usize, end: usize| {
             self.scores[start..=end]
                 .iter()
                 .copied()
-                .fold(f64::NEG_INFINITY, f64::max),
-        );
+                .fold(f64::NEG_INFINITY, f64::max)
+        };
+        let mut peaks = Vec::new();
+        // Construction requires at least one positive label.
+        let (mut start, mut end) = widen(self.ranges[0]);
+        for &range in &self.ranges[1..] {
+            let (left, right) = widen(range);
+            if left > end {
+                peaks.push(maximum(start, end));
+                start = left;
+            }
+            end = right;
+        }
+        peaks.push(maximum(start, end));
         peaks.sort_unstable_by(f64::total_cmp);
         peaks
     }
@@ -235,6 +245,26 @@ mod tests {
         assert_eq!(ranking(vec![(0, 2.)], 0).unwrap(), (None, None, Some(0.)));
         assert!(ranking(vec![(2, 2.)], 0).is_err());
     }
+    #[test]
+    fn stable_score_ties_include_both_zero_signs() {
+        let curves =
+            RangeCurves::new(vec![0., 1., 0., 0.], vec![-0., 0., -0., 0.], vec![0.]).unwrap();
+        assert_eq!(curves.order, [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn late_first_segment_does_not_create_a_peak_at_zero() {
+        let state = RangeCurves::new(
+            vec![0., 0., 1., 0., 1.],
+            vec![9., 2., 1., 3., 2.],
+            vec![3., 2., 1.],
+        )
+        .unwrap();
+        assert_eq!(state.peaks(0), [1., 2.]);
+        assert_eq!(state.peaks(1), [3.]);
+        assert_eq!(state.peaks(2), [9.]);
+    }
+
     #[test]
     fn touching_and_separate_segments() {
         let state = RangeCurves::new(
