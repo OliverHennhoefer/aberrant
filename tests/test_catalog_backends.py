@@ -2,6 +2,7 @@
 
 import inspect
 import math
+from unittest.mock import Mock
 
 import pytest
 
@@ -192,9 +193,11 @@ def test_explicit_member_choices_and_runtime_components_are_preserved():
 
 
 def test_metadata_and_explicit_python_never_probe_rust(monkeypatch):
-    monkeypatch.setattr(
-        backend, "rust_module", lambda: pytest.fail("unexpected extension lookup")
-    )
+    # A lazily loaded model can import rust_module by name. Watch the import
+    # inside it so no module can keep a reference to the test double.
+    backend.rust_module.cache_clear()
+    imports = Mock()
+    monkeypatch.setattr(backend, "importlib", imports)
     catalog.catalog_manifest()
     config = _config()
     assert (
@@ -207,6 +210,7 @@ def test_metadata_and_explicit_python_never_probe_rust(monkeypatch):
         _implementations(catalog.build_detector(config.as_dict(), backend="python"))
         == ["python"] * 8
     )
+    imports.import_module.assert_not_called()
 
 
 def test_unavailable_rust_fails_only_on_a_required_build(monkeypatch):
