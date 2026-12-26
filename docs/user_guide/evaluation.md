@@ -24,7 +24,8 @@ Run `python benchmarks/tooling.py --suites evaluation` with the Rust and
 evaluation extras. A prequential step handles one event on a fixed Python
 null model. A ranking step computes both metrics from a full labeled window.
 A VUS step computes both volumes for the full input series. The latter two
-report complete metric calls per second.
+report complete metric calls per second. The `decisions` suite measures
+per-event costs when a learning filter or ranking window uses the score.
 
 ## Stateful evaluator
 
@@ -73,6 +74,12 @@ policy learns every event, including evaluated anomalies. An optional
 `learn_filter(event, score)` can skip learning without using labels. Its score
 is `None` during exclusion, and its descriptive `learn_policy_name` is recorded.
 The learning callback must return a Python boolean.
+
+A last-bit difference can turn a tie into a different learning decision or
+rank. Built-in detectors use the reference score when a learning filter
+receives it or the evaluator retains it for metrics. Scores returned only
+for display or external use can differ by rounding. If a custom model or
+filter uses randomness, seed it separately.
 
 Metrics are disabled by default, so the base install can still produce traces,
 counters and timings. `metrics=True` loads scikit-learn from the `eval` extra.

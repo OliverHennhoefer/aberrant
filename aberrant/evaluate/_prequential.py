@@ -10,7 +10,7 @@ from typing import Literal, cast
 import numpy as np
 
 from aberrant import __version__
-from aberrant._utils.backend import Backend
+from aberrant._utils.backend import SCORE_IS_STATE, Backend
 from aberrant._utils.validation import coerce_event_number, coerce_finite_number
 from aberrant.base import ModelProtocol
 from aberrant.base.protocols import FeatureMap
@@ -163,9 +163,18 @@ class PrequentialEvaluator(EvaluationBackend):
         score_ns = learn_ns = None
         if exclusion is None:
             score_event = dict(event)
-            started = perf_counter_ns() if self._measure_time else 0
-            raw_score = self.model.score_one(score_event)
-            score_ns = perf_counter_ns() - started if self._measure_time else None
+            # A rounded tie can change which events are learned or their rank.
+            exact = self._learn_filter is not None or (
+                self._metrics_enabled and y is not None
+            )
+            token = SCORE_IS_STATE.set(True) if exact else None
+            try:
+                started = perf_counter_ns() if self._measure_time else 0
+                raw_score = self.model.score_one(score_event)
+                score_ns = perf_counter_ns() - started if self._measure_time else None
+            finally:
+                if token is not None:
+                    SCORE_IS_STATE.reset(token)
             score = coerce_finite_number(raw_score, label="Anomaly score")
         learn = (
             True

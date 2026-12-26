@@ -1,4 +1,4 @@
-"""An ensemble learns from the scores it normalizes, including tied values."""
+"""Keep scores exact when they drive learning decisions or enter histories."""
 
 import pickle
 
@@ -6,6 +6,7 @@ import pytest
 
 from aberrant._utils import backend
 from aberrant.base import Pipeline
+from aberrant.evaluate import PrequentialEvaluator
 from aberrant.model import NullModel, ScoreEnsemble
 from aberrant.model.distance import LocalOutlierFactor
 from aberrant.model.sketch import LODA, RSHash
@@ -120,3 +121,68 @@ def test_failed_member_score_does_not_change_subsequent_scoring(monkeypatch):
         assert _histories(ensemble) == [([], []), ([], [])]
     ensemble.learn_one(point)
     assert len(ensemble._histories[0]) == 1
+
+
+def test_threshold_filter_preserves_learned_state():
+    pytest.importorskip("aberrant_rs")
+
+    def build(engine):
+        return PrequentialEvaluator(
+            _member("lof", engine),
+            warm_up=27,
+            learn_filter=lambda x, score: score is None or score <= 1.0,
+            learn_policy_name="inlier",
+            measure_time=False,
+            backend=engine,
+        )
+
+    reference, native = build("python"), build("rust")
+    # On a tie the first scored event can round to either side of the filter.
+    for x in _events(96):
+        assert reference.update(x) == native.update(x)
+    assert reference.model._export_state() == native.model._export_state()
+    assert reference.result() == native.result()
+
+
+@pytest.mark.parametrize("name", ["lof", "loda", "rshash"])
+def test_ranking_retains_the_original_labeled_scores(name):
+    pytest.importorskip("aberrant_rs")
+    pytest.importorskip("sklearn.metrics")
+
+    def build(engine):
+        return PrequentialEvaluator(
+            _member(name, engine),
+            warm_up=27,
+            metrics=True,
+            measure_time=False,
+            backend=engine,
+        )
+
+    reference, native = build("python"), build("rust")
+    for i, x in enumerate(_events(580), 1):
+        label = int(i % 3 == 1)
+        assert reference.update(x, label) == native.update(x, label)
+    assert reference._ranking.pairs == native._ranking.pairs
+    assert reference.result() == native.result()
+
+
+def test_evaluator_requests_exact_scores_only_during_stateful_calls(monkeypatch):
+    model = NullModel(backend="python")
+    seen = []
+
+    def score(x):
+        seen.append(backend.SCORE_IS_STATE.get())
+        if x["a"] < 0:
+            raise RuntimeError("score failed")
+        return 0.0
+
+    monkeypatch.setattr(model, "score_one", score)
+    plain = PrequentialEvaluator(model)
+    filtered = PrequentialEvaluator(
+        model, learn_filter=lambda x, score: True, learn_policy_name="all"
+    )
+    plain.update({"a": 0.0}, 1)
+    with pytest.raises(RuntimeError, match="score failed"):
+        filtered.update({"a": -1.0})
+    plain.update({"a": 0.0})
+    assert seen == [False, True, False]
