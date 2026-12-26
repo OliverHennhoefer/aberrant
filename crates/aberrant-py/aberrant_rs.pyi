@@ -3,6 +3,8 @@
 from typing import Any, Self, final
 
 __all__ = [
+    "PeakWindow",
+    "grimshaw_grid",
     "bayes_quantile",
     "bayes_update",
     "CalibrationWindow",
@@ -1021,3 +1023,20 @@ def bayes_update(
     ]
     | None
 ): ...
+
+@final
+class PeakWindow:
+    def __new__(
+        cls, size: int, depth: int, level: float, min_scores: int, min_peaks: int
+    ) -> Self: ...
+    def snapshot(
+        self,
+    ) -> tuple[list[float], list[float], list[float], float | None, int]: ...
+    def restore(
+        self, state: tuple[list[float], list[float], list[float], float | None, int]
+    ) -> None: ...
+    def push(self, score: float) -> bool | None: ...
+    def predict(self, alpha: float, tail: float | None = None) -> float: ...
+    def excesses(self, alpha: float) -> tuple[float, int, list[float]] | None: ...
+
+def grimshaw_grid(shifted: Any, logs: Any, block: int, out: Any) -> None: ...

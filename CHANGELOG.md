@@ -9,6 +9,8 @@ Semantic Versioning.
 
 ### Added
 
+- Native moving means, peak windows, refit selection and Grimshaw grid
+  reductions for SPOT and DSPOT tail calibration.
 - Rust Student-t mixture quantiles, changepoint posteriors, age weights
   and prior moments for the five Bayesian calibration methods.
 - Optional Rust score histories for every `ScoreCalibrator` method, plus
