@@ -3,6 +3,20 @@
 A pipeline is an ordered sequence of one or more transformers followed by zero
 or one terminal anomaly model. `|` composes aberrant transformers left to right.
 
+## Execution backend
+
+`Pipeline(first, second, backend="auto")` uses the matching Rust extension
+when installed. Set `backend="python"` for Python execution or `"rust"` to
+require the extension. An existing transformer pipeline keeps this choice
+when extended with `|`. Set each component’s backend separately. A pipeline
+leaves the supplied stages and their learned state intact.
+
+The Rust implementation calls each stage in order. Python owns the
+transaction stack so a rejected downstream update can still unwind earlier
+stages. Use `python benchmarks/tooling.py --suites pipelines` to time
+execution with the same Python stages (`wrapper`) and with the backend
+selected for every stage (`all`).
+
 ## Valid shapes
 
 | Shape | Available operation |

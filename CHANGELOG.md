@@ -9,6 +9,8 @@ Semantic Versioning.
 
 ### Added
 
+- Optional Rust pipeline execution, graph schema checks and ordered merges.
+  Each supplied component retains its own backend.
 - Optional Rust dataset replay and synthetic generation with a seeded
   stream shared with Python.
 - Optional Rust matching of due forecast leads and accumulation of

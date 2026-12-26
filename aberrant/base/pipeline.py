@@ -6,6 +6,8 @@ from collections.abc import Iterable
 from contextlib import ExitStack
 from typing import Any, NoReturn, Self, cast, overload
 
+from aberrant._utils.backend import Backend
+from aberrant.base._backend import BackendSelection
 from aberrant.exceptions import IncompatibleComponentError, PipelineError
 
 from .protocols import (
@@ -19,28 +21,41 @@ from .readiness import Readiness
 _NUMERIC_SCORE_TYPES = (int, float)
 
 
-class Pipeline:
+class Pipeline(BackendSelection):
     """Chain transformers with a transformer or model terminal.
 
     Construction returns a :class:`TransformerPipeline` or :class:`ModelPipeline`
     exposing only the terminal's capability. Learning uses post-update
     transformations; transformation and scoring never invoke learning methods.
-    Nested pipelines are flattened into one prefix and terminal.
+    Nested pipelines are flattened into one prefix and terminal. The optional
+    backend runs the prefix in order. Stages keep their own backend choices.
     """
 
     @overload
     def __new__(
-        cls, first: TransformerProtocol, second: TransformerProtocol
+        cls,
+        first: TransformerProtocol,
+        second: TransformerProtocol,
+        *,
+        backend: Backend = "auto",
     ) -> TransformerPipeline: ...
 
     @overload
     def __new__(
-        cls, first: TransformerProtocol, second: ModelProtocol
+        cls,
+        first: TransformerProtocol,
+        second: ModelProtocol,
+        *,
+        backend: Backend = "auto",
     ) -> ModelPipeline: ...
 
     # Mypy rejects a union in __new__ even when both variants subclass Pipeline.
     def __new__(  # type: ignore[misc]
-        cls, first: TransformerProtocol, second: TransformerProtocol | ModelProtocol
+        cls,
+        first: TransformerProtocol,
+        second: TransformerProtocol | ModelProtocol,
+        *,
+        backend: Backend = "auto",
     ) -> TransformerPipeline | ModelPipeline:
         if not isinstance(first, TransformerProtocol) or isinstance(
             first, ModelProtocol
@@ -71,6 +86,7 @@ class Pipeline:
                 second.__class__.__name__,
                 f"a terminal compatible with {cls.__name__}",
             )
+        pipeline._init_backend(backend)
         pipeline._initialize(first, second)
         return pipeline
 
@@ -101,7 +117,7 @@ class Pipeline:
         """Return the transformer prefix as a composable component."""
         first = self._prefix[0]
         for stage in self._prefix[1:]:
-            first = Pipeline(first, stage)
+            first = Pipeline(first, stage, backend=self.backend)
         return first
 
     @property
@@ -126,25 +142,10 @@ class Pipeline:
     def learn_one(self, x: FeatureMap) -> None:
         """Learn from one sample using each prefix transformer's updated state."""
         if not self._has_transactional:
-            current = x
-            for transformer in self._prefix:
-                transformer.learn_one(current)
-                current = self._checked_transform(transformer, current)
-            self._terminal.learn_one(current)
+            self._terminal.learn_one(self._transform_prefix(x, learn=True))
             return
         with ExitStack() as transaction:
-            current = x
-            for transformer, is_transactional in zip(
-                self._prefix, self._prefix_transactional, strict=True
-            ):
-                if is_transactional:
-                    transaction.enter_context(
-                        cast(
-                            "TransactionalLearnerProtocol", transformer
-                        ).learning_transaction(current)
-                    )
-                transformer.learn_one(current)
-                current = self._checked_transform(transformer, current)
+            current = self._transform_prefix(x, learn=True, transaction=transaction)
             if self._terminal_transactional:
                 transaction.enter_context(
                     cast(
@@ -153,14 +154,41 @@ class Pipeline:
                 )
             self._terminal.learn_one(current)
 
-    def _transform_prefix(self, x: FeatureMap) -> FeatureMap:
-        for transformer in self._prefix:
+    def _transform_prefix(
+        self,
+        x: FeatureMap,
+        *,
+        learn: bool = False,
+        transaction: ExitStack | None = None,
+    ) -> FeatureMap:
+        if self._rust is not None:
+            transformed: FeatureMap | None = self._rust.pipeline_forward(
+                self._prefix, x, learn, self._prefix_transactional, transaction
+            )
+            if transformed is None:
+                raise PipelineError(
+                    "Each transformer must return a dict[str, float] from transform_one."
+                )
+            return transformed
+
+        for index, transformer in enumerate(self._prefix):
+            if learn:
+                if transaction is not None and self._prefix_transactional[index]:
+                    transaction.enter_context(
+                        cast(
+                            "TransactionalLearnerProtocol", transformer
+                        ).learning_transaction(x)
+                    )
+                transformer.learn_one(x)
             x = self._checked_transform(transformer, x)
         return x
 
     def get_params(self) -> dict[str, Any]:
         """Return the two components this pipeline was built from."""
-        return {"first": self.first, "second": self.second}
+        params: dict[str, Any] = {"first": self.first, "second": self.second}
+        if self.backend != "auto":
+            params["backend"] = self.backend
+        return params
 
     def clone(self) -> Self:
         """Return a new, untrained pipeline of clones of every stage.
@@ -171,7 +199,7 @@ class Pipeline:
         stages = [_cloned(stage) for stage in (*self._prefix, self._terminal)]
         pipeline = stages[0]
         for stage in stages[1:]:
-            pipeline = Pipeline(pipeline, stage)
+            pipeline = Pipeline(pipeline, stage, backend=self.backend)
         return cast("Self", pipeline)
 
     def reset(self) -> None:
@@ -183,14 +211,28 @@ class Pipeline:
         self._terminal_transactional = fresh._terminal_transactional
         self._has_transactional = fresh._has_transactional
 
-    def __getnewargs__(
+    def __getnewargs_ex__(
         self,
-    ) -> tuple[TransformerProtocol, TransformerProtocol | ModelProtocol]:
-        return self.first, self.second
+    ) -> tuple[
+        tuple[TransformerProtocol, TransformerProtocol | ModelProtocol],
+        dict[str, Backend],
+    ]:
+        return (self.first, self.second), {"backend": self.backend}
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = vars(self).copy()
+        state.pop("_rust", None)
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        # Protocols 0 and 1 bypass __new__. Older pipelines have no selection.
+        vars(self).update(state)
+        self._init_backend(state.get("backend", "auto"))
 
     def __repr__(self) -> str:
         components = (*self._prefix, self._terminal)
-        return f"Pipeline({' | '.join(repr(component) for component in components)})"
+        selection = "" if self.backend == "auto" else f", backend={self.backend!r}"
+        return f"Pipeline({' | '.join(repr(component) for component in components)}{selection})"
 
     def __str__(self) -> str:
         return " | ".join(
@@ -240,7 +282,7 @@ class TransformerPipeline(Pipeline):
     def __or__(
         self, other: TransformerProtocol | ModelProtocol
     ) -> TransformerPipeline | ModelPipeline:
-        return Pipeline(self, other)
+        return Pipeline(self, other, backend=self.backend)
 
 
 class ModelPipeline(Pipeline):

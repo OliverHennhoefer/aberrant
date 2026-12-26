@@ -36,6 +36,15 @@ def test_comparison_rejects_mismatched_traces():
     }
     args = tooling.argparse.Namespace(min_gain=0.05, latency_tolerance=0.25)
     assert tooling._summary(rows, args)[0]["same"] is False
+    # Rounding in a score is acceptable only if all other outputs match.
+    rows["base"][0] = [{**row, "state_trace": "ready"}]
+    rows["candidate"][0] = [
+        {**row, "trace": "b", "close_scores": True, "state_trace": "ready"}
+    ]
+    assert tooling._summary(rows, args)[0]["same"] is True
+    rows["candidate"][0][0]["state_trace"] = "not ready"
+    assert tooling._summary(rows, args)[0]["same"] is False
+    rows["base"][0] = [row]
     # A close first pair cannot hide a nonrepeatable candidate.
     rows["candidate"][0] = [{**row, "trace": "c", "close_scores": True}]
     assert tooling._summary(rows, args)[0]["same"] is False
@@ -300,3 +309,16 @@ def test_dataset_cases_measure_generation_and_replay_separately():
             (x, y), injected = step(0)
             assert x.shape[0] == len(y) == 5000
             assert len(injected) == 10
+
+
+def test_pipeline_cases_check_child_and_wrapper_modes():
+    cases = [c for c in tooling.cases("python", 40) if c.suite == "pipelines"]
+    assert len(cases) == 8
+    for case in cases:
+        step = case.build()
+        for i in range(40):
+            score, ready, outcome = step(i)
+            assert score in (0.0, 1.0)
+            assert ready.ready
+            if outcome:
+                assert outcome.model_updates == i + 1

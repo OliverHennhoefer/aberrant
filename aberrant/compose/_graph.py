@@ -6,8 +6,9 @@ from collections.abc import Callable, Sequence
 from time import perf_counter_ns
 from typing import Literal, TypeVar, cast
 
+from aberrant._utils.backend import Backend
 from aberrant._utils.validation import coerce_finite_number
-from aberrant.base._parameters import Parameterized
+from aberrant.base._backend import BackendSupport
 from aberrant.base.protocols import ModelProtocol, TransformerProtocol
 from aberrant.base.readiness import Readiness
 from aberrant.compose._learning import LearningPass, LearningTransactions
@@ -29,7 +30,7 @@ T = TypeVar("T")
 MODEL = "$model"
 
 
-class GraphPipeline(Parameterized):
+class GraphPipeline(BackendSupport):
     """A numeric feature DAG ending in exactly one online model.
 
     Learning uses each transformer's post-update representation, but only when
@@ -43,7 +44,8 @@ class GraphPipeline(Parameterized):
 
     ``get_params()``, ``clone()``, ``reset()`` and ``repr`` work as on every
     component. The observer is a process-local diagnostic: a clone shares it,
-    and a pickle drops it.
+    and a pickle drops it. The optional backend checks feature schemas and
+    merges branches. Each supplied component keeps its own implementation.
     """
 
     _transient = ("observer",)
@@ -55,7 +57,9 @@ class GraphPipeline(Parameterized):
         output: str,
         *,
         observer: Observer | None = None,
+        backend: Backend = "auto",
     ) -> None:
+        self._init_backend(backend)
         self.nodes = ordered_nodes(tuple(nodes), model, output)
         self.model = model
         self.output = output
@@ -223,7 +227,18 @@ class GraphPipeline(Parameterized):
             ) from self._failure
 
     def _input(self, x: dict[str, float]) -> dict[str, float]:
-        return checked_features(x, self._schemas.get(INPUT))
+        return self._features(x, self._schemas.get(INPUT))
+
+    def _features(
+        self, values: object, schema: tuple[str, ...] | None
+    ) -> dict[str, float]:
+        if self._rust is not None and schema is not None:
+            checked: dict[str, float] | None = self._rust.select_features(
+                values, schema, True
+            )
+            if checked is not None:
+                return checked
+        return checked_features(values, schema)
 
     def _transform(
         self,
@@ -237,7 +252,7 @@ class GraphPipeline(Parameterized):
             current,
             lambda: node.transformer.transform_one(dict(current)),
         )
-        values = checked_features(output, schemas.get(node.id))
+        values = self._features(output, schemas.get(node.id))
         schemas[node.id] = tuple(values)
         return values
 
@@ -248,6 +263,16 @@ class GraphPipeline(Parameterized):
         schemas: dict[str, tuple[str, ...]],
     ) -> dict[str, float]:
         started = perf_counter_ns() if self.observer is not None else 0
+        if self._rust is not None and self.observer is None:
+            # Inputs have already passed _features and are in schema order.
+            result: dict[str, float] | None = self._rust.merge_branches(
+                available, node.inputs
+            )
+            if result is not None:
+                order = tuple(result)
+                if schemas.get(node.id, order) == order:
+                    schemas[node.id] = order
+                    return result
         merged: dict[str, float] = {}
         for source in node.inputs:
             values = available[source]

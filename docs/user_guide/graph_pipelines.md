@@ -2,8 +2,14 @@
 
 `aberrant.compose.GraphPipeline` applies a directed acyclic graph of online
 transformers to each observation and learns exactly one terminal anomaly model.
-It is a standalone Python API using the base package dependencies. Applications
+It runs on the base install. Applications
 own saved designs, bindings, user interfaces, calibration and alarm policies.
+
+The optional `backend` argument selects schema checks and branch merging.
+`"auto"` uses Rust when installed, `"python"` always uses Python and
+`"rust"` requires the extension. The model and transformers keep their
+own backend choices. Both paths validate feature order and collisions,
+and report observations in the same order.
 
 ```python
 from aberrant.compose import GraphNode, GraphPipeline, MergeNode
