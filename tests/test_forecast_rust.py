@@ -179,3 +179,31 @@ def test_custom_forecast_methods_and_unavailable_leads():
             nonconformity(basic, 2, 1.0, **options)
         with pytest.raises(ValueError, match="with a spread"):
             interval(basic, 2, 1.0, **options)
+
+
+def test_native_kernel_validation_and_readonly_atomicity():
+    rs = pytest.importorskip("aberrant_rs")
+
+    assert rs.quantile_score(1.0, (0.1, 0.9), (0.0, 2.0), float("nan")) is None
+    assert rs.quantile_interval(0.5, (0.1, 0.9), (0.0, 2.0), float("nan")) is None
+    with pytest.raises(ValueError, match="dimensions"):
+        rs.update_errors([0.5], 1.0, [1.0, 2.0], 0.1, None)
+
+    hist = np.zeros((3, 1, 1), dtype=np.float64)
+    outside = np.zeros(1, dtype=np.float64)
+    grid = (
+        np.zeros(1, dtype=np.float64),
+        np.zeros(1, dtype=np.float64),
+        np.ones(1, dtype=np.float64),
+    )
+    with pytest.raises(ValueError, match="invalid histogram"):
+        rs.regression_histogram(
+            (hist, outside), grid, 1.0, 1.0, (hist.copy(), outside.copy())
+        )
+
+    before = np.full((2, 2), -1.0, dtype=np.float64)
+    after = np.zeros((2, 3), dtype=np.float64)
+    after.setflags(write=False)
+    with pytest.raises(ValueError):
+        rs.centered_preview([1.0, 2.0], [3.0, 4.0], (5.0, 6.0), before, after, 8)
+    np.testing.assert_array_equal(before, np.full((2, 2), -1.0))

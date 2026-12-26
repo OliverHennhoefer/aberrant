@@ -163,6 +163,9 @@ impl Student {
 /// return `None` so the caller can retain Python's exception semantics.
 #[must_use]
 pub fn quantile(components: &[(Student, f64)], p: f64, guess: Option<f64>) -> Option<f64> {
+    if p.is_nan() {
+        return Some(f64::NAN);
+    }
     if p <= 0. {
         return Some(f64::NEG_INFINITY);
     }
@@ -175,7 +178,7 @@ pub fn quantile(components: &[(Student, f64)], p: f64, guess: Option<f64>) -> Op
     let mut weight_sum = 0.;
     for &(component, weight) in components {
         if weight > 0. {
-            if !component.valid() {
+            if !weight.is_finite() || !component.valid() {
                 return None;
             }
             active.push((component, weight, component.log_norm()));

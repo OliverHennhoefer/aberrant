@@ -44,7 +44,13 @@ fn regression_histogram(
         weight,
         target,
     )
-    .map_err(PyOverflowError::new_err)?;
+    .map_err(|message| {
+        if message.starts_with("invalid ") {
+            PyValueError::new_err(message)
+        } else {
+            PyOverflowError::new_err(message)
+        }
+    })?;
     out.0.copy_from_slice(py, &cells)?;
     out.1.copy_from_slice(py, &counts)
 }

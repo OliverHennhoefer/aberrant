@@ -143,7 +143,21 @@ impl StreamSpot {
     /// Observe one validated edge token and update the nearest cluster.
     pub fn learn(&mut self, graph_id: f64, token: &[u8]) {
         let id = key(graph_id);
-        let seen = self.order.last_key_value().map_or(0, |(&last, _)| last + 1);
+        let seen = match self.order.last_key_value() {
+            None => 0,
+            Some((&last, _)) if last < usize::MAX => last + 1,
+            Some(_) => {
+                let ordered: Vec<u64> = self.order.values().copied().collect();
+                self.order.clear();
+                for (rank, existing) in ordered.into_iter().enumerate() {
+                    if let Some(entry) = self.graphs.get_mut(&existing) {
+                        entry.last_seen = rank;
+                    }
+                    self.order.insert(rank, existing);
+                }
+                self.order.len()
+            }
+        };
         let update = self.shingle(self.graphs.get(&id), token);
         let graph = self.graphs.entry(id).or_insert_with(|| Graph {
             id: graph_id,
@@ -268,5 +282,26 @@ mod tests {
     fn ties_choose_first_center() {
         let (index, _) = StreamSpot::nearest(&[1.0, 0.0, 0.0, 1.0], &[1.0, 1.0]);
         assert_eq!(index, 0);
+    }
+
+    #[test]
+    fn recency_compacts_at_usize_max() {
+        let mut model = StreamSpot::new(13, 2, 1, 2, 5).unwrap();
+        model
+            .import(
+                vec![Graph {
+                    id: 1.0,
+                    last_seen: usize::MAX - 1,
+                    sketch: vec![0.0; 13],
+                    tail: VecDeque::new(),
+                }],
+                vec![0.0; 13],
+                vec![1.0],
+                1,
+            )
+            .unwrap();
+        model.learn(2.0, b"a");
+        model.learn(3.0, b"b");
+        assert_eq!(model.graphs().map(|g| g.id).collect::<Vec<_>>(), [2.0, 3.0]);
     }
 }
