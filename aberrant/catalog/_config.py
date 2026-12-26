@@ -499,27 +499,29 @@ def _build_pipeline(
     return Pipeline(prefix, model)
 
 
-def _strip_backend(value: object) -> object:
+def _canonicalize_backends(value: object) -> None:
+    """Normalize execution choices in the detached fingerprint payload."""
     if isinstance(value, dict):
-        if "id" in value and isinstance(value.get("params"), dict):
-            return {
-                **value,
-                "params": {
-                    key: _strip_backend(item)
-                    for key, item in value["params"].items()
-                    if key != "backend"
-                },
-            }
-        return {key: _strip_backend(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_strip_backend(item) for item in value]
-    return value
+        params = value.get("params")
+        if "id" in value and isinstance(params, dict):
+            backend = params.pop("backend", None)
+            if value["id"] == "knn":
+                # Preserve the original float64 NumPy and float32 FAISS identities.
+                params["backend"] = "faiss" if backend == "faiss" else "numpy"
+            value = params
+        for item in value.values():
+            _canonicalize_backends(item)
+    elif isinstance(value, list):
+        for item in value:
+            _canonicalize_backends(item)
 
 
 def _fingerprint(config: DetectorConfig) -> str:
     try:
+        payload = config.as_dict()
+        _canonicalize_backends(payload)
         encoded = json.dumps(
-            _strip_backend(config.as_dict()),
+            payload,
             allow_nan=False,
             separators=(",", ":"),
             sort_keys=True,
