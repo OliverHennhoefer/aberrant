@@ -8,6 +8,7 @@ mod covariance;
 mod deep;
 mod detectors;
 mod drift;
+mod features;
 mod forecast;
 mod graph;
 mod sequence;
@@ -59,6 +60,7 @@ mod aberrant_rs {
         crate::drift::register(module)?;
         crate::transform::register(module)?;
         crate::sequence::register(module)?;
+        crate::features::register(module)?;
         crate::graph::register(module)
     }
 
