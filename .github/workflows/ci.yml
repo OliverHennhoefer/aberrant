@@ -169,56 +169,27 @@ jobs:
       - name: Rust against Python
         run: |
           uv run --locked --extra rust python -m pytest \
-            tests/test_rng_rust.py \
-            tests/test_nested_forecast_rust.py \
-            tests/test_kalman_rust.py \
-            tests/test_recursive_rust.py \
-            tests/test_regression_trees_rust.py \
-            tests/test_regression_rust.py \
-            tests/test_features_rust.py \
-            tests/test_sequence_rust.py \
-            tests/test_transform_rust.py \
+            tests/test_*_rust.py \
             tests/transformers/ \
-            tests/test_drift_rust.py \
             tests/drift/ \
             tests/test_stream_longevity_core.py \
-            tests/test_forecast_rust.py \
             tests/test_tooling_benchmarks.py \
             tests/forecast/ \
             tests/test_forecast_evaluation.py \
             tests/integration/test_timeseries_seasonal_residual.py \
-            tests/test_deep_rust.py \
             tests/models/test_deep_*.py \
             tests/test_stream_longevity_timeseries_deep_stat.py \
             tests/test_stream_longevity_forests_distance.py::test_bounded_models_retained_python_allocations_plateau \
-            tests/test_timeseries_rust.py \
             tests/models/test_timeseries_*.py \
             tests/integration/test_timeseries_*matrix_profile.py \
             tests/integration/test_timeseries_damp.py \
-            tests/test_tails_rust.py \
             tests/models/test_svm_adaptive.py \
             tests/models/test_stat_ecdf.py \
-            tests/test_baselines_rust.py \
-            tests/test_statistics_rust.py \
             tests/models/test_ensemble.py \
             tests/models/test_stat_moving.py \
             tests/models/test_stat_multi.py \
             tests/test_detector_benchmarks.py \
             tests/test_rng.py \
-            tests/test_asd_rust.py \
-            tests/test_graph_rust.py \
-            tests/test_halfspace_rust.py \
-            tests/test_loda_rust.py \
-            tests/test_lof_rust.py \
-            tests/test_mondrian_rust.py \
-            tests/test_mstream_rust.py \
-            tests/test_nets_rust.py \
-            tests/test_online_rust.py \
-            tests/test_random_cut_rust.py \
-            tests/test_rhf_rust.py \
-            tests/test_rshash_rust.py \
-            tests/test_sdostream_rust.py \
-            tests/test_xstream_rust.py \
             tests/models/test_distance_lof.py \
             tests/models/test_distance_knn.py \
             tests/models/test_null.py \
@@ -240,7 +211,14 @@ jobs:
             tests/models/test_sketch_rshash.py \
             tests/models/test_attribution.py \
             tests/test_persistence.py \
-            -q
+            -n auto --dist=worksteal --cov=aberrant --cov-report=xml:coverage-rust.xml -q
+
+      - name: Save coverage of the Python paths used with Rust
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: coverage-xml-rust
+          path: coverage-rust.xml
+          if-no-files-found: error
 
   test:
     strategy:
@@ -352,9 +330,6 @@ jobs:
 
   coverage:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      id-token: write  # tokenless Codecov upload via OIDC
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -380,13 +355,31 @@ jobs:
           name: coverage-xml
           path: coverage.xml
 
+  upload-coverage:
+    # Upload both reports together. Fork pull requests cannot mint an OIDC token.
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+    needs: [coverage, rust]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write  # tokenless Codecov upload via OIDC
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Download Python and Rust backend reports
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: coverage-xml*
+          path: backend-reports
+          merge-multiple: true
+
       - name: Upload coverage to Codecov
-        # Fork pull requests cannot mint an OIDC token; skip them instead of failing.
-        if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
         with:
           use_oidc: true
-          files: coverage.xml
+          files: backend-reports/coverage.xml,backend-reports/coverage-rust.xml
+          disable_search: true
           fail_ci_if_error: false
 
   build:

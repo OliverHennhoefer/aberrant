@@ -219,3 +219,13 @@ def test_pre_backend_checkpoints_resume_on_auto(cls):
         assert resumed.p_value == python.p_value
     else:
         assert resumed.__getstate__() == python.__getstate__() | {"backend": "auto"}
+
+
+def test_adwin_rejects_conflicting_portable_bucket_counts():
+    pytest.importorskip("aberrant_rs")
+    model = ADWIN(backend="rust")
+    model.update(1.0)
+    state = model.__getstate__()
+    state["_bucket_count"][0] += 1
+    with pytest.raises(ValueError, match="invalid ADWIN bucket counts"):
+        ADWIN.__new__(ADWIN).__setstate__(state)
