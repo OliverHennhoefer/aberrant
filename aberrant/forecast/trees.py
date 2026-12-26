@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import math
+from types import ModuleType
 from typing import Any, Literal, NamedTuple
 
 import numpy as np
 
+from aberrant._utils.backend import Backend
 from aberrant._utils.rng import Rng
 from aberrant._utils.validation import coerce_finite_number, coerce_integer_count
 from aberrant.drift import ADWIN
 from aberrant.forecast._regression import ScaledRegressor, seeded_rng
-from aberrant.forecast.linear import rls_update
+from aberrant.forecast.linear import rls_update, with_intercept
 
 LeafPrediction = Literal["mean", "linear", "adaptive"]
 
@@ -36,6 +38,7 @@ class _Growth(NamedTuple):
     max_depth: int
     leaf_prediction: str
     max_features: int
+    rust: ModuleType | None = None
 
 
 class _Split(NamedTuple):
@@ -229,26 +232,38 @@ def _leaf_learned(
     _finite(square, mean_error, linear_error, *moments)
     outside = leaf.outside
     if leaf.features.size:
-        with np.errstate(over="ignore", invalid="ignore"):
-            position = (z[leaf.features] - leaf.low) / leaf.width * growth.n_bins
-        outside = outside + weight * ((position < 0) | (position > growth.n_bins))
-        bins = np.clip(np.floor(position), 0, growth.n_bins - 1).astype(np.intp)
-        rows = np.arange(leaf.features.size)
-        increments = np.empty((stats.shape[0], rows.size))
-        increments[:3] = ((weight,), (mass,), (square,))
-        if stats.shape[0] > 3:
-            x = z[leaf.features]
+        if growth.rust is not None:
+            stats = np.empty_like(leaf.stats)
+            outside = np.empty_like(leaf.outside)
+            growth.rust.regression_histogram(
+                (leaf.stats, leaf.outside),
+                (z[leaf.features], leaf.low, leaf.width),
+                weight,
+                target,
+                (stats, outside),
+            )
+        else:
             with np.errstate(over="ignore", invalid="ignore"):
-                increments[3:] = (weight * x, weight * x * x, mass * x)
-        stats = stats.copy()
-        stats[:, rows, bins] += increments
-        if not np.isfinite(stats[:, rows, bins]).all():
-            raise OverflowError("Regression arithmetic exceeds the float range")
+                position = (z[leaf.features] - leaf.low) / leaf.width * growth.n_bins
+            outside = outside + weight * ((position < 0) | (position > growth.n_bins))
+            bins = np.clip(np.floor(position), 0, growth.n_bins - 1).astype(np.intp)
+            rows = np.arange(leaf.features.size)
+            increments = np.empty((stats.shape[0], rows.size))
+            increments[:3] = ((weight,), (mass,), (square,))
+            if stats.shape[0] > 3:
+                x = z[leaf.features]
+                with np.errstate(over="ignore", invalid="ignore"):
+                    increments[3:] = (weight * x, weight * x * x, mass * x)
+            stats = stats.copy()
+            stats[:, rows, bins] += increments
+            if not np.isfinite(stats[:, rows, bins]).all():
+                raise OverflowError("Regression arithmetic exceeds the float range")
     weights, covariance = leaf.weights, leaf.covariance
     if weights.size:
         root = math.sqrt(weight)
+        design = with_intercept(z) if growth.rust is not None else np.append(z, 1.0)
         _, weights, covariance = rls_update(
-            weights, covariance, root * np.append(z, 1.0), root * target, 1.0
+            weights, covariance, root * design, root * target, 1.0, rust=growth.rust
         )
     return leaf._replace(
         seen_low=np.minimum(leaf.seen_low, z),
@@ -293,22 +308,39 @@ def _split(
     total = float(totals[2, 0] - totals[1, 0] ** 2 / n)
     if not total > 0:
         return None
-    lefts = np.cumsum(leaf.stats, axis=2)[:, :, :-1]
-    rights = totals[:, :, None] - lefts
     minimum = max(_MIN_SHARE * n, 1e-12)
-    valid = (lefts[0] >= minimum) & (rights[0] >= minimum)
-    parent = _remaining(totals)[:, None]
-    gain = (parent - _remaining(lefts) - _remaining(rights)) / total
-    merit = np.where(valid, gain, -math.inf)
-    choice = merit.argmax(axis=1)
-    best = merit[np.arange(merit.shape[0]), choice]
-    row = int(best.argmax())
-    rivals = np.delete(best, row)
-    second = max(0.0, float(rivals.max())) if rivals.size else 0.0
     epsilon = math.sqrt(math.log(1 / growth.delta) / (2 * n))
-    if not (best[row] > 0 and (best[row] - second > epsilon or epsilon < growth.tau)):
-        return None
-    k = int(choice[row])
+    if growth.rust is not None:
+        choice_native = growth.rust.regression_split(
+            leaf.stats,
+            totals,
+            total,
+            minimum,
+            epsilon,
+            growth.tau,
+        )
+        if choice_native is None:
+            return None
+        row, k, left_moments, right_moments = choice_native
+    else:
+        lefts = np.cumsum(leaf.stats, axis=2)[:, :, :-1]
+        rights = totals[:, :, None] - lefts
+        valid = (lefts[0] >= minimum) & (rights[0] >= minimum)
+        parent = _remaining(totals)[:, None]
+        gain = (parent - _remaining(lefts) - _remaining(rights)) / total
+        merit = np.where(valid, gain, -math.inf)
+        choice = merit.argmax(axis=1)
+        best = merit[np.arange(merit.shape[0]), choice]
+        row = int(best.argmax())
+        rivals = np.delete(best, row)
+        second = max(0.0, float(rivals.max())) if rivals.size else 0.0
+        if not (
+            best[row] > 0 and (best[row] - second > epsilon or epsilon < growth.tau)
+        ):
+            return None
+        k = int(choice[row])
+        left_moments = lefts[:3, row, k]
+        right_moments = rights[:3, row, k]
     feature = int(leaf.features[row])
     threshold = float(leaf.low[row] + leaf.width[row] * (k + 1) / growth.n_bins)
     left_upper, right_lower = leaf.upper.copy(), leaf.lower.copy()
@@ -321,7 +353,7 @@ def _split(
         depth,
         region=(leaf.lower, left_upper),
         seen=seen,
-        moments=tuple(float(v) for v in lefts[:3, row, k]),
+        moments=tuple(float(v) for v in left_moments),
         model=model,
         rng=rng,
     )
@@ -330,7 +362,7 @@ def _split(
         depth,
         region=(right_lower, leaf.upper),
         seen=seen,
-        moments=tuple(float(v) for v in rights[:3, row, k]),
+        moments=tuple(float(v) for v in right_moments),
         model=model,
         rng=rng,
     )
@@ -403,6 +435,7 @@ class HoeffdingTreeRegressor(ScaledRegressor):
     that finds its own regimes.
 
     Args:
+        backend: Select Python, require Rust, or use Rust when installed (auto).
         grace_period: Events a leaf learns between split attempts, at
             least 1.
         delta: Probability in (0, 1) that a split is not the best one.
@@ -452,6 +485,7 @@ class HoeffdingTreeRegressor(ScaledRegressor):
         warm_up: int = 32,
         residual_alpha: float = 0.05,
         min_scale: float = 1e-6,
+        backend: Backend = "auto",
     ) -> None:
         (
             self.grace_period,
@@ -468,7 +502,7 @@ class HoeffdingTreeRegressor(ScaledRegressor):
             max_depth=max_depth,
             leaf_prediction=leaf_prediction,
         )
-        self._init_scaling(warm_up, residual_alpha, min_scale)
+        self._init_scaling(warm_up, residual_alpha, min_scale, backend)
         self._reset_state()
 
     @property
@@ -485,6 +519,7 @@ class HoeffdingTreeRegressor(ScaledRegressor):
             self.max_depth,
             self.leaf_prediction,
             features,
+            self._rust,
         )
 
     def _reset_model(self) -> None:
@@ -517,6 +552,7 @@ class AdaptiveRandomForestRegressor(ScaledRegressor):
     2017 and 2018). The forest predicts the mean of its trees.
 
     Args:
+        backend: Select Python, require Rust, or use Rust when installed (auto).
         n_models: Number of trees, at least 1.
         max_features: Covariates each leaf considers, at least 1, or
             ``None`` for the rounded square root of their number.
@@ -571,6 +607,7 @@ class AdaptiveRandomForestRegressor(ScaledRegressor):
         residual_alpha: float = 0.05,
         min_scale: float = 1e-6,
         seed: int | None = None,
+        backend: Backend = "auto",
     ) -> None:
         self.n_models = coerce_integer_count(n_models, label="n_models")
         self.max_features = (
@@ -604,9 +641,9 @@ class AdaptiveRandomForestRegressor(ScaledRegressor):
             max_depth=max_depth,
             leaf_prediction=leaf_prediction,
         )
-        self._init_scaling(warm_up, residual_alpha, min_scale)
+        self._init_scaling(warm_up, residual_alpha, min_scale, backend)
         self.seed = seed
-        seeded_rng(seed)
+        seeded_rng(seed, backend)
         self._reset_state()
 
     @property
@@ -624,6 +661,7 @@ class AdaptiveRandomForestRegressor(ScaledRegressor):
             self.max_depth,
             self.leaf_prediction,
             min(count, features),
+            self._rust,
         )
 
     def _reset_model(self) -> None:
@@ -634,15 +672,27 @@ class AdaptiveRandomForestRegressor(ScaledRegressor):
         self._drifts: list[ADWIN] = []
         self._drifted = 0
 
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        super().__setstate__(state)
+        if "backend" not in state and self._rng is not None:
+            # Early forests always stored a Python generator, even with seed=None.
+            rng = Rng(self._rng.key[0], backend=self.backend)
+            rng.state = self._rng.state
+            self._rng = rng
+
     def _tree(self, features: int) -> tuple[_Node, ...]:
         return (_root(self._growth(features), features, self._rng),)
 
     def _start(self, features: int) -> None:
-        self._rng = seeded_rng(self.seed)
+        self._rng = seeded_rng(self.seed, self.backend)
         self._trees = tuple(self._tree(features) for _ in range(self.n_models))
         self._backgrounds = (None,) * self.n_models
-        self._warnings = [ADWIN(delta=self.warning_delta) for _ in self._trees]
-        self._drifts = [ADWIN(delta=self.drift_delta) for _ in self._trees]
+        self._warnings = [
+            ADWIN(delta=self.warning_delta, backend=self.backend) for _ in self._trees
+        ]
+        self._drifts = [
+            ADWIN(delta=self.drift_delta, backend=self.backend) for _ in self._trees
+        ]
 
     def _predict(self, z: np.ndarray) -> float:
         mode = self.leaf_prediction
@@ -693,7 +743,9 @@ class AdaptiveRandomForestRegressor(ScaledRegressor):
             if self._drifts[index].update(error):
                 trees[index] = backgrounds[index] or self._tree(z.size)
                 backgrounds[index] = None
-                self._warnings[index] = ADWIN(delta=self.warning_delta)
+                self._warnings[index] = ADWIN(
+                    delta=self.warning_delta, backend=self.backend
+                )
                 drifted += 1
         return {
             "_trees": tuple(trees),

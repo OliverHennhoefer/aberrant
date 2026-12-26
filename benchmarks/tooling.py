@@ -358,6 +358,36 @@ def _regressors(backend: str, values: list[float]) -> Iterator[Case]:
         )
 
 
+def _tree_step(component: Any, values: list[float]) -> Step:
+    def step(i: int) -> Any:
+        x = {
+            "a": values[i],
+            "b": values[(i + 7) % len(values)],
+            "c": values[(i + 11) % len(values)],
+        }
+        value = 1.0 if values[i] > 0.0 else -1.0
+        issued = component.predict_one(x)
+        component.learn_one(x, value if i < len(values) // 2 else -value)
+        return issued
+
+    return step
+
+
+def _trees(backend: str, values: list[float]) -> Iterator[Case]:
+    for cls, params in (
+        (forecast.HoeffdingTreeRegressor, {}),
+        (forecast.AdaptiveRandomForestRegressor, {"n_models": 3, "seed": 42}),
+    ):
+        for mode in ("mean", "linear", "adaptive"):
+            yield Case(
+                "trees",
+                f"{cls.__name__}@{mode}",
+                lambda cls=cls, params=params, mode=mode: _tree_step(
+                    _component(cls, backend, leaf_prediction=mode, **params), values
+                ),
+            )
+
+
 def cases(backend: str, events: int) -> Iterator[Case]:
     rng = np.random.default_rng(42)
     values = (
@@ -372,6 +402,7 @@ def cases(backend: str, events: int) -> Iterator[Case]:
     yield from _sequences(backend, values)
     yield from _features(backend, values)
     yield from _regressors(backend, values)
+    yield from _trees(backend, values)
 
 
 def _trace(results: list[Any]) -> str:
