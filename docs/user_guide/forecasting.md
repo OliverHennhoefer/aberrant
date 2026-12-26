@@ -80,6 +80,18 @@ forecast is calculated on a temporary path. Only `learn_one` advances the
 fitted series. Use `python benchmarks/tooling.py --suites recursive` to
 compare one-step and 24-step forecasts on a stream with gaps.
 
+### Kalman forecasts
+
+`KalmanForecaster(backend="rust")` updates the filtered state, covariance,
+variance ratios and their derivatives in Rust. It also computes the spread
+at each lead. Both backends use the same diffuse initialization and NumPy
+matrix products. The `kalman` suite in `benchmarks/tooling.py` compares a
+local level and a seasonal trend with both fixed and learned ratios.
+The seasonal benchmark observes every other value in the first cycle
+to identify the harmonic components before issuing forecasts. With
+closely spaced early observations and gaps, the diffuse filter can take
+longer to become ready on either backend.
+
 ## The Forecast value
 
 `forecast_one()` and `predict_one(x)` return a `Forecast`, or `None` until

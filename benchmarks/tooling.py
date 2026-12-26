@@ -65,9 +65,10 @@ def _component(cls: Callable[..., Any], backend: str, *args: Any, **kwargs: Any)
     return obj
 
 
-def _forecast_step(model: Any, values: list[float]) -> Step:
+def _forecast_step(model: Any, values: list[float], *, spaced_start: int = 0) -> Step:
     def step(i: int) -> Any:
-        model.learn_one(None if i % 43 in (1, 2) else values[i])
+        missing = i % 2 == 1 if i < spaced_start else i % 43 in (1, 2)
+        model.learn_one(None if missing else values[i])
         return model.forecast_one()
 
     return step
@@ -406,6 +407,33 @@ def _recursive(backend: str, values: list[float]) -> Iterator[Case]:
             )
 
 
+def _kalman(backend: str, values: list[float]) -> Iterator[Case]:
+    for label, options in (
+        ("level", {"horizon": 1}),
+        (
+            "seasonal",
+            {"horizon": 24, "season_length": 24, "harmonics": 4, "slope_ratio": 0.001},
+        ),
+    ):
+        for mode, learn in (("learned", True), ("fixed", False)):
+            yield Case(
+                "kalman",
+                f"kalman@{label}-{mode}",
+                lambda options=options, learn=learn: _forecast_step(
+                    _component(
+                        forecast.KalmanForecaster,
+                        backend,
+                        learn_ratios=learn,
+                        **options,
+                    ),
+                    values,
+                    # Spread the first observations over a full season so
+                    # the diffuse filter can separate neighboring harmonics.
+                    spaced_start=options.get("season_length", 0),
+                ),
+            )
+
+
 def cases(backend: str, events: int) -> Iterator[Case]:
     rng = np.random.default_rng(42)
     values = (
@@ -422,6 +450,7 @@ def cases(backend: str, events: int) -> Iterator[Case]:
     yield from _regressors(backend, values)
     yield from _trees(backend, values)
     yield from _recursive(backend, values)
+    yield from _kalman(backend, values)
 
 
 def _trace(results: list[Any]) -> str:

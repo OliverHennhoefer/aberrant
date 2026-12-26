@@ -50,17 +50,7 @@ pub fn finish(
             *element /= forgetting;
         }
     }
-    for i in 0..d {
-        for j in 0..=i {
-            #[allow(
-                clippy::manual_midpoint,
-                reason = "NumPy adds before scaling, so overflow must reject the update"
-            )]
-            let value = (matrix[i * d + j] + matrix[j * d + i]) * 0.5;
-            matrix[i * d + j] = value;
-            matrix[j * d + i] = value;
-        }
-    }
+    super::symmetrize(matrix, d);
     Ok(())
 }
 
