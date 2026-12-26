@@ -22,6 +22,9 @@ _PHASE_DETECTOR = "detector_warm_up"
 _PHASE_READY = "ready"
 
 
+_UNSET: Any = object()
+
+
 def _rebind_rng(rng: Rng, backend: Backend) -> Rng:
     if not isinstance(rng, Rng) or rng.backend == backend:
         return rng
@@ -122,11 +125,12 @@ class _NumpyAutoencoder:
         output = self.w2 @ hidden + self.b2
         return hidden, output
 
-    def score(self, x: np.ndarray) -> float:
+    def score(self, x: np.ndarray, *, rust: ModuleType | None = _UNSET) -> float:
         """Compute RMSE reconstruction error without updating parameters."""
         _, output = self._forward(x)
         error = output - x
-        return _rmse(error, rust=self._rust)
+        resolved = self._rust if rust is _UNSET else rust
+        return _rmse(error, rust=resolved)
 
     def learn(self, x: np.ndarray) -> float:
         """Update parameters on one sample and return RMSE."""
@@ -134,18 +138,20 @@ class _NumpyAutoencoder:
         self.apply_update(update)
         return update.error
 
-    def propose_update(self, x: np.ndarray) -> _AutoencoderUpdate:
+    def propose_update(
+        self, x: np.ndarray, *, rust: ModuleType | None = _UNSET
+    ) -> _AutoencoderUpdate:
         """Compute a complete finite training step without changing parameters."""
         hidden, output = self._forward(x)
         error = output - x
-        rust = self._rust
-        if rust is not None:
+        resolved = self._rust if rust is _UNSET else rust
+        if resolved is not None:
             grad_output = np.empty_like(error)
-            rmse = _rmse(error, rust=rust, gradient=grad_output)
+            rmse = _rmse(error, rust=resolved, gradient=grad_output)
             grad_hidden = self.w2.T @ grad_output
             w1, b1 = np.empty_like(self.w1), np.empty_like(self.b1)
             w2, b2 = np.empty_like(self.w2), np.empty_like(self.b2)
-            rust.kitnet_propose(
+            resolved.kitnet_propose(
                 (self.w1, self.b1, self.w2, self.b2),
                 (x, hidden, grad_output, grad_hidden),
                 self.learning_rate,
@@ -436,12 +442,13 @@ class OnlineAutoencoderEnsemble(BackendSupport, BaseModel):
         if not self._feature_groups or not self._ensemble:
             raise RuntimeError("Detector is not initialized")
 
+        rust = self._rust
         errors = np.empty(len(self._ensemble), dtype=np.float64)
         for idx, (group, autoencoder) in enumerate(
             zip(self._feature_groups, self._ensemble, strict=True)
         ):
             subset = x_vec[group]
-            errors[idx] = autoencoder.score(subset)
+            errors[idx] = autoencoder.score(subset, rust=rust)
         return errors
 
     @staticmethod
@@ -450,17 +457,19 @@ class OnlineAutoencoderEnsemble(BackendSupport, BaseModel):
         groups: list[np.ndarray],
         ensemble: list[_NumpyAutoencoder],
         output_ae: _NumpyAutoencoder | None,
+        *,
+        rust: ModuleType | None = _UNSET,
     ) -> None:
         """Validate every network's update before publishing any parameters."""
         if output_ae is None:
             raise RuntimeError("Output autoencoder is not initialized")
 
         updates = [
-            autoencoder.propose_update(x_vec[group])
+            autoencoder.propose_update(x_vec[group], rust=rust)
             for group, autoencoder in zip(groups, ensemble, strict=True)
         ]
         errors = np.asarray([update.error for update in updates], dtype=np.float64)
-        output_update = output_ae.propose_update(errors)
+        output_update = output_ae.propose_update(errors, rust=rust)
         for autoencoder, update in zip(ensemble, updates, strict=True):
             autoencoder.apply_update(update)
         output_ae.apply_update(output_update)
@@ -471,7 +480,7 @@ class OnlineAutoencoderEnsemble(BackendSupport, BaseModel):
             raise RuntimeError("Output autoencoder is not initialized")
 
         errors = self._ensemble_errors(x_vec)
-        return self._output_ae.score(errors)
+        return self._output_ae.score(errors, rust=self._rust)
 
     def _learn_feature_map(self, x_vec: np.ndarray) -> None:
         """Publish moments and an optional detector transition as one event."""
@@ -484,7 +493,9 @@ class OnlineAutoencoderEnsemble(BackendSupport, BaseModel):
             ensemble, output_ae = self._create_detector(groups, rng)
             if self.detector_warm_up == 0:
                 # Ensure "ready" implies detector weights saw at least one sample.
-                self._train_detector(x_vec, groups, ensemble, output_ae)
+                self._train_detector(
+                    x_vec, groups, ensemble, output_ae, rust=self._rust
+                )
 
             self._feature_groups, self._ensemble, self._output_ae = (
                 groups,
@@ -518,14 +529,22 @@ class OnlineAutoencoderEnsemble(BackendSupport, BaseModel):
             self._learn_feature_map(x_vec)
         elif self._phase == _PHASE_DETECTOR:
             self._train_detector(
-                x_vec, self._feature_groups, self._ensemble, self._output_ae
+                x_vec,
+                self._feature_groups,
+                self._ensemble,
+                self._output_ae,
+                rust=self._rust,
             )
             self._detector_samples += 1
             if self._detector_samples >= self.detector_warm_up:
                 self._phase = _PHASE_READY
         elif self._phase == _PHASE_READY and self.adaptive_after_warm_up:
             self._train_detector(
-                x_vec, self._feature_groups, self._ensemble, self._output_ae
+                x_vec,
+                self._feature_groups,
+                self._ensemble,
+                self._output_ae,
+                rust=self._rust,
             )
 
         self._samples_seen += 1

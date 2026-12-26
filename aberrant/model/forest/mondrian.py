@@ -760,6 +760,10 @@ class MondrianIsolationForest(BaseModel):
 
     def learn_one(self, x: dict[str, float]) -> None:
         """Update all trees with one feature dictionary."""
+        if self._rust is not None and self._schema.is_established:
+            self._rust.learn_values(self._schema.preview_values(x))
+            self.n_samples += 1
+            return
         prepared = self._schema.preview(x)
         if self._rust is not None:
             self._rust.learn_values(prepared.values.tolist())

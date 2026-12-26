@@ -148,6 +148,7 @@ class RSHash(BaseModel):
     def _init_constants(self) -> None:
         self._scale_renorm_threshold = 1e-12
         self._std_floor = 1e-6
+        self._unit_decay = math.exp(-self.decay)
         # With an array of buckets, these select one counter in every table.
         self._components = np.arange(self.n_members)[:, None]
         self._tables = np.arange(self.n_hashes)
@@ -167,6 +168,8 @@ class RSHash(BaseModel):
         self._n_stats: int = 0
 
         self._samples_seen: int = 0
+        self._n_samples_seen: int = 0
+        self._ready: bool = False
         # The faded number of learned samples, in the units of ``_counts``.
         self._mass: float = 0.0
         self._scale: float = 1.0
@@ -195,14 +198,23 @@ class RSHash(BaseModel):
 
     def __getstate__(self) -> dict[str, Any]:
         """Return parameters and portable state usable by either backend."""
+        if self._rust is not None and self.time_key is None:
+            clock = {
+                "arrival_index": self._n_samples_seen,
+                "max_time": self._n_samples_seen
+                if self._n_samples_seen
+                else float("-inf"),
+            }
+        else:
+            clock = {
+                "arrival_index": self._boundary.clock.arrival_index,
+                "max_time": self._boundary.clock.max_time,
+            }
         return versioned_state(
             {
                 "params": self.get_params(),
                 "schema": self._boundary.schema.names,
-                "clock": {
-                    "arrival_index": self._boundary.clock.arrival_index,
-                    "max_time": self._boundary.clock.max_time,
-                },
+                "clock": clock,
                 "_scored": None,
                 "rshash": self._export_state(),
             }
@@ -287,6 +299,8 @@ class RSHash(BaseModel):
         """Replace learned state with one from ``_export_state``."""
         if self._rust is not None:
             self._rust.import_state(state)
+            self._n_samples_seen = int(state["samples_seen"])
+            self._ready = self._n_samples_seen >= max(self.warm_up, 1)
             return
         required = (
             "dim",
@@ -407,7 +421,7 @@ class RSHash(BaseModel):
     def n_samples_seen(self) -> int:
         """Number of samples processed with learn_one."""
         if self._rust is not None:
-            return int(self._rust.n_samples_seen)
+            return self._n_samples_seen
         return self._samples_seen
 
     def _initialize_hash_state(self, n_features: int) -> None:
@@ -576,14 +590,27 @@ class RSHash(BaseModel):
         """Update detector state with one sample."""
         if self._rust is not None:
             if self._boundary.schema.is_established:
-                timestamp, values = self._boundary.preview_values(x)
-                factor = self._decay_factor_for(timestamp.value)
-                self._rust.learn_values(values, factor)
-                self._boundary.clock.commit(timestamp)
+                if self.time_key is None:
+                    values = self._boundary.schema.preview_values(x)
+                    factor = (
+                        1.0
+                        if self._n_samples_seen == 0 or self.decay == 0.0
+                        else self._unit_decay
+                    )
+                    self._rust.learn_values(values, factor)
+                else:
+                    timestamp, values = self._boundary.preview_values(x)
+                    factor = self._decay_factor_for(timestamp.value)
+                    self._rust.learn_values(values, factor)
+                    self._boundary.clock.commit(timestamp)
+                self._n_samples_seen += 1
+                self._ready = self._n_samples_seen >= max(self.warm_up, 1)
                 return
             event = self._boundary.preview(x)
             factor = self._decay_factor_for(event.timestamp.value)
             self._rust.learn_values(event.features.values.tolist(), factor)
+            self._n_samples_seen += 1
+            self._ready = self._n_samples_seen >= max(self.warm_up, 1)
             self._boundary.commit(event)
             return
 
@@ -622,10 +649,18 @@ class RSHash(BaseModel):
     def score_one(self, x: dict[str, float]) -> float:
         """Compute anomaly score for one sample."""
         if self._rust is not None:
-            timestamp, values = self._boundary.preview_values(x)
-            if not self._boundary.schema.is_established or not self._rust.ready:
+            if self.time_key is None:
+                values = self._boundary.schema.preview_values(x)
+                timestamp = None
+            else:
+                timestamp, values = self._boundary.preview_values(x)
+            if not self._boundary.schema.is_established or not self._ready:
                 return 0.0
-            factor = self._decay_factor_for(timestamp.value)
+            factor = (
+                (1.0 if self.decay == 0.0 else self._unit_decay)
+                if timestamp is None
+                else self._decay_factor_for(timestamp.value)
+            )
             if SCORE_IS_STATE.get():
                 mass, minima = self._rust.occupancies(values, factor)
                 return self._normalized_score(mass, np.frombuffer(minima, dtype="<f8"))

@@ -253,10 +253,14 @@ class _SequenceTransformer(BackendSupport, BaseTransformer):
         selected = self._apply_to_set
         if values and self._kernel is not None:
             try:
+                keys = values.keys() if selected is None else selected
+                initial = (
+                    ()
+                    if self._states and keys <= self._states.keys()
+                    else self.initial_state()
+                )
                 native: tuple[dict[str, float], dict[str, State]] | None = (
-                    self._kernel.outputs(
-                        values, self._states, self.initial_state(), selected
-                    )
+                    self._kernel.outputs(values, self._states, initial, selected)
                 )
             except OverflowError:
                 native = None
