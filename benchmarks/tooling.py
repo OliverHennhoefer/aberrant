@@ -28,7 +28,7 @@ from typing import Any
 
 import numpy as np
 
-from aberrant import calibration, drift, evaluate, forecast, transform
+from aberrant import calibration, datasets, drift, evaluate, forecast, transform
 from aberrant.model import NullModel, RandomModel
 from aberrant.model.distance import LocalOutlierFactor
 from aberrant.model.sketch import LODA
@@ -618,6 +618,46 @@ def _forecast_evaluation(backend: str, values: list[float]) -> Iterator[Case]:
             )
 
 
+def _replay(backend: str, size: int, width: int, dtype: str) -> Step:
+    # Construct once, outside the timed iteration. Use Fortran order like Shuttle.
+    values = np.arange(size * width).astype(dtype).reshape((width, size)).T
+    stream = _component(
+        datasets.SyntheticStream, backend, values, np.arange(size) % 2, ()
+    )
+    events = iter(stream)
+    return lambda i: next(events)
+
+
+def _generate(backend: str, size: int, width: int) -> Step:
+    options = _options(datasets.synthetic, backend)
+
+    def step(i: int) -> Any:
+        stream = datasets.synthetic(
+            seed=42 + i, n_samples=size, n_features=width, **options
+        )
+        return stream.arrays(), stream.anomalies
+
+    return step
+
+
+def _datasets(backend: str, values: list[float]) -> Iterator[Case]:
+    for width, dtype in ((3, "float64"), (9, "int16"), (32, "float32")):
+        yield Case(
+            "datasets",
+            f"replay@{width}-{dtype}",
+            lambda width=width, dtype=dtype: _replay(
+                backend, len(values), width, dtype
+            ),
+        )
+    for width in (3, 32):
+        yield Case(
+            "datasets",
+            f"synthetic@5000x{width}",
+            lambda width=width: _generate(backend, 5000, width),
+            max_steps=3,
+        )
+
+
 def cases(backend: str, events: int) -> Iterator[Case]:
     rng = np.random.default_rng(42)
     values = (
@@ -640,6 +680,7 @@ def cases(backend: str, events: int) -> Iterator[Case]:
     yield from _extreme(backend, values)
     yield from _evaluation(backend, values)
     yield from _forecast_evaluation(backend, values)
+    yield from _datasets(backend, values)
 
 
 def _trace(results: list[Any]) -> str:

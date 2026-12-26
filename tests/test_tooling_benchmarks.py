@@ -285,3 +285,18 @@ def test_forecast_evaluation_includes_final_totals():
             record, result = step(i)
         assert result.n_seen == 105
         assert len(record.errors) == len(result.leads) == result.horizon
+
+
+def test_dataset_cases_measure_generation_and_replay_separately():
+    cases = [c for c in tooling.cases("python", 99) if c.suite == "datasets"]
+    assert len(cases) == 5
+    for case in cases:
+        step = case.build()
+        if case.max_steps is None:
+            rows = [step(i) for i in range(99)]
+            assert rows[-1][1] == 0
+            assert len(rows[0][0]) in (3, 9, 32)
+        else:
+            (x, y), injected = step(0)
+            assert x.shape[0] == len(y) == 5000
+            assert len(injected) == 10

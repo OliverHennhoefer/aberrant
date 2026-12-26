@@ -60,6 +60,21 @@ written to a temporary file in that directory and moved into place only once
 its checksum matches, so interrupted or concurrent downloads never leave a
 partial file under a dataset's name. To free the space, delete the directory.
 
+## Choose the backend
+
+`load`, `DatasetStream`, `SyntheticStream` and `synthetic` accept
+`backend="auto"` (the default), `"python"` and `"rust"`. Install
+`aberrant[rust]` to use Rust. Inspect `stream.active_backend` to see
+which implementation replays the rows. Both use the same archive checks,
+feature order and label conversions. A stream builds one dictionary at a
+time from bounded chunks of array values.
+
+For synthetic streams Rust also generates the seeded random bits and
+computes the mean-reverting walk. NumPy applies the same transforms in
+both implementations. The feature values, labels and injected anomalies
+match for the same arguments. To measure generation and replay separately,
+run `python benchmarks/tooling.py --suites datasets`.
+
 ## Generate a stream with known anomalies
 
 `synthetic` generates a labelled stream without a download, for tests,

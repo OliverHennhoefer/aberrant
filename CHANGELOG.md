@@ -9,6 +9,8 @@ Semantic Versioning.
 
 ### Added
 
+- Optional Rust dataset replay and synthetic generation with a seeded
+  stream shared with Python.
 - Optional Rust matching of due forecast leads and accumulation of
   forecast errors and spreads in `ForecastEvaluator`.
 - Optional Rust prequential event validation, average precision, ROC AUC

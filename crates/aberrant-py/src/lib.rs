@@ -7,6 +7,7 @@ mod bayes;
 mod buffers;
 mod calibration;
 mod covariance;
+mod datasets;
 mod deep;
 mod detectors;
 mod drift;
@@ -81,6 +82,7 @@ mod aberrant_rs {
         crate::extreme::register(module)?;
         crate::evaluate::register(module)?;
         crate::forecast_evaluation::register(module)?;
+        crate::datasets::register(module)?;
         crate::graph::register(module)
     }
 
