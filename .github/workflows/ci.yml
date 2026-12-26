@@ -170,6 +170,7 @@ jobs:
         run: |
           uv run --locked --extra rust python -m pytest \
             tests/test_rng_rust.py \
+            tests/test_nested_forecast_rust.py \
             tests/test_kalman_rust.py \
             tests/test_recursive_rust.py \
             tests/test_regression_trees_rust.py \
