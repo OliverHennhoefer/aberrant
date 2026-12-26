@@ -358,6 +358,16 @@ mod aberrant_rs {
             .collect()
     }
 
+    // Pickle memoizes by identity. Every tree should reuse the same field
+    // names so that a checkpoint only stores each string once.
+    macro_rules! tree_state {
+        ($py:ident, $($key:literal => $value:expr),+ $(,)?) => {{
+            let item = PyDict::new($py);
+            $(item.set_item(pyo3::intern!($py, $key), $value)?;)+
+            item
+        }};
+    }
+
     fn forest_error(error: rcf::ForestError) -> PyErr {
         PyValueError::new_err(error.to_string())
     }
@@ -503,15 +513,15 @@ mod aberrant_rs {
             let state = self.inner.export();
             let trees = PyList::empty(py);
             for tree in &state.trees {
-                let item = PyDict::new(py);
-                item.set_item("rng", tree.rng)?;
-                item.set_item("cut_dim", PyBytes::new(py, &int_bytes(&tree.cut_dim)))?;
-                item.set_item("cut", PyBytes::new(py, &float_bytes(&tree.cut)))?;
-                item.set_item("size", PyBytes::new(py, &count_bytes(&tree.size)))?;
-                item.set_item("low", PyBytes::new(py, &float_bytes(&tree.low)))?;
-                item.set_item("high", PyBytes::new(py, &float_bytes(&tree.high)))?;
-                item.set_item("leaves", PyBytes::new(py, &count_bytes(&tree.leaves)))?;
-                trees.append(item)?;
+                trees.append(tree_state!(py,
+                    "rng" => tree.rng,
+                    "cut_dim" => PyBytes::new(py, &int_bytes(&tree.cut_dim)),
+                    "cut" => PyBytes::new(py, &float_bytes(&tree.cut)),
+                    "size" => PyBytes::new(py, &count_bytes(&tree.size)),
+                    "low" => PyBytes::new(py, &float_bytes(&tree.low)),
+                    "high" => PyBytes::new(py, &float_bytes(&tree.high)),
+                    "leaves" => PyBytes::new(py, &count_bytes(&tree.leaves)),
+                ))?;
             }
             let out = PyDict::new(py);
             out.set_item("dim", state.dim)?;
@@ -681,34 +691,22 @@ mod aberrant_rs {
             let state = self.inner.export();
             let trees = PyList::empty(py);
             for tree in &state.trees {
-                let item = PyDict::new(py);
-                item.set_item("rng", tree.rng)?;
-                item.set_item(
-                    "selected_indices",
-                    PyBytes::new(py, &index_bytes(&tree.selected_indices)),
-                )?;
-                item.set_item("n_samples", tree.n_samples)?;
-                item.set_item(
-                    "split_feature",
-                    PyBytes::new(py, &int_bytes(&tree.split_feature)),
-                )?;
-                item.set_item(
-                    "split_threshold",
-                    PyBytes::new(py, &float_bytes(&tree.split_threshold)),
-                )?;
-                item.set_item(
-                    "split_time",
-                    PyBytes::new(py, &float_bytes(&tree.split_time)),
-                )?;
-                item.set_item("count", PyBytes::new(py, &count_bytes(&tree.count)))?;
-                item.set_item("min", PyBytes::new(py, &float_bytes(&tree.min)))?;
-                item.set_item("max", PyBytes::new(py, &float_bytes(&tree.max)))?;
-                trees.append(item)?;
+                trees.append(tree_state!(py,
+                    "rng" => tree.rng,
+                    "selected_indices" => PyBytes::new(py, &index_bytes(&tree.selected_indices)),
+                    "n_samples" => tree.n_samples,
+                    "split_feature" => PyBytes::new(py, &int_bytes(&tree.split_feature)),
+                    "split_threshold" => PyBytes::new(py, &float_bytes(&tree.split_threshold)),
+                    "split_time" => PyBytes::new(py, &float_bytes(&tree.split_time)),
+                    "count" => PyBytes::new(py, &count_bytes(&tree.count)),
+                    "min" => PyBytes::new(py, &float_bytes(&tree.min)),
+                    "max" => PyBytes::new(py, &float_bytes(&tree.max)),
+                ))?;
             }
             let out = PyDict::new(py);
             out.set_item("dim", state.dim)?;
-            out.set_item("rng", state.rng)?;
-            out.set_item("n_samples", state.n_samples)?;
+            out.set_item(pyo3::intern!(py, "rng"), state.rng)?;
+            out.set_item(pyo3::intern!(py, "n_samples"), state.n_samples)?;
             out.set_item("window", PyBytes::new(py, &float_bytes(&state.window)))?;
             out.set_item("trees", trees)?;
             Ok(out)
@@ -861,41 +859,26 @@ mod aberrant_rs {
             let state = self.inner.export();
             let trees = PyList::empty(py);
             for tree in &state.trees {
-                let item = PyDict::new(py);
-                item.set_item("rng", tree.rng)?;
-                item.set_item("data_size", tree.data_size)?;
-                item.set_item("depth_limit_population", tree.depth_limit_population)?;
-                item.set_item("next_node_index", tree.next_node_index)?;
-                item.set_item(
-                    "sample_membership",
-                    PyBytes::new(py, &tree.sample_membership),
-                )?;
-                item.set_item("kind", PyBytes::new(py, &tree.kind))?;
-                item.set_item("node_size", PyBytes::new(py, &index_bytes(&tree.node_size)))?;
-                item.set_item("depth", PyBytes::new(py, &index_bytes(&tree.depth)))?;
-                item.set_item(
-                    "node_index",
-                    PyBytes::new(py, &index_bytes(&tree.node_index)),
-                )?;
-                item.set_item("feature", PyBytes::new(py, &int_bytes(&tree.feature)))?;
-                item.set_item(
-                    "split_values",
-                    PyBytes::new(py, &float_bytes(&tree.split_values)),
-                )?;
-                item.set_item("has_bounds", PyBytes::new(py, &tree.has_bounds))?;
-                item.set_item(
-                    "bounds_min",
-                    PyBytes::new(py, &float_bytes(&tree.bounds_min)),
-                )?;
-                item.set_item(
-                    "bounds_max",
-                    PyBytes::new(py, &float_bytes(&tree.bounds_max)),
-                )?;
-                trees.append(item)?;
+                trees.append(tree_state!(py,
+                    "rng" => tree.rng,
+                    "data_size" => tree.data_size,
+                    "depth_limit_population" => tree.depth_limit_population,
+                    "next_node_index" => tree.next_node_index,
+                    "sample_membership" => PyBytes::new(py, &tree.sample_membership),
+                    "kind" => PyBytes::new(py, &tree.kind),
+                    "node_size" => PyBytes::new(py, &index_bytes(&tree.node_size)),
+                    "depth" => PyBytes::new(py, &index_bytes(&tree.depth)),
+                    "node_index" => PyBytes::new(py, &index_bytes(&tree.node_index)),
+                    "feature" => PyBytes::new(py, &int_bytes(&tree.feature)),
+                    "split_values" => PyBytes::new(py, &float_bytes(&tree.split_values)),
+                    "has_bounds" => PyBytes::new(py, &tree.has_bounds),
+                    "bounds_min" => PyBytes::new(py, &float_bytes(&tree.bounds_min)),
+                    "bounds_max" => PyBytes::new(py, &float_bytes(&tree.bounds_max)),
+                ))?;
             }
             let out = PyDict::new(py);
             out.set_item("dim", state.dim)?;
-            out.set_item("data_size", state.data_size)?;
+            out.set_item(pyo3::intern!(py, "data_size"), state.data_size)?;
             out.set_item("normalization_factor", state.normalization_factor)?;
             out.set_item("window", PyBytes::new(py, &float_bytes(&state.window)))?;
             out.set_item("trees", trees)?;
@@ -1494,34 +1477,25 @@ mod aberrant_rs {
             let state = self.inner.export();
             let trees = PyList::empty(py);
             for ts in &state.trees {
-                let item = PyDict::new(py);
                 let nr = PyList::empty(py);
                 for (words, a, b) in &ts.node_random {
                     nr.append((words.clone(), *a, *b))?;
                 }
-                item.set_item("node_random", nr)?;
-                item.set_item("is_branch", PyBytes::new(py, &ts.is_branch))?;
-                item.set_item("depth", PyBytes::new(py, &index_bytes(&ts.depth)))?;
                 let nids = PyList::empty(py);
                 for words in &ts.node_ids {
                     nids.append(words.clone())?;
                 }
-                item.set_item("node_ids", nids)?;
-                item.set_item(
-                    "split_feature",
-                    PyBytes::new(py, &index_bytes(&ts.split_feature)),
-                )?;
-                item.set_item(
-                    "split_value",
-                    PyBytes::new(py, &float_bytes(&ts.split_value)),
-                )?;
-                item.set_item("moments", PyBytes::new(py, &float_bytes(&ts.moments)))?;
-                item.set_item("leaf_sizes", PyBytes::new(py, &index_bytes(&ts.leaf_sizes)))?;
-                item.set_item(
-                    "leaf_points",
-                    PyBytes::new(py, &float_bytes(&ts.leaf_points)),
-                )?;
-                trees.append(item)?;
+                trees.append(tree_state!(py,
+                    "node_random" => nr,
+                    "is_branch" => PyBytes::new(py, &ts.is_branch),
+                    "depth" => PyBytes::new(py, &index_bytes(&ts.depth)),
+                    "node_ids" => nids,
+                    "split_feature" => PyBytes::new(py, &index_bytes(&ts.split_feature)),
+                    "split_value" => PyBytes::new(py, &float_bytes(&ts.split_value)),
+                    "moments" => PyBytes::new(py, &float_bytes(&ts.moments)),
+                    "leaf_sizes" => PyBytes::new(py, &index_bytes(&ts.leaf_sizes)),
+                    "leaf_points" => PyBytes::new(py, &float_bytes(&ts.leaf_points)),
+                ))?;
             }
             let out = PyDict::new(py);
             out.set_item("dim", state.dim)?;
