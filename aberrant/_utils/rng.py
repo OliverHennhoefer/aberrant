@@ -344,23 +344,19 @@ class Rng:
             if product & _MASK64 >= threshold:
                 return product >> 64
 
-    def _bounded_many(self, spans: np.ndarray) -> np.ndarray:
-        """Return integers in ``[0, spans[i])``, spans below ``2**64``."""
-        out = np.empty(spans.size, dtype=np.uint64)
-        thresholds = (np.uint64(0) - spans) % spans
+    def _bounded_many(self, span: int, count: int) -> np.ndarray:
+        """Sample one fixed span without discarding draws after a rejection."""
+        bound = np.asarray(span, dtype=np.uint64)
+        threshold = np.uint64(_TWO_64 % span)
+        out = np.empty(count, dtype=np.uint64)
         start = 0
-        while start < spans.size:
-            raw = self.raw(spans.size - start)
-            high, low = _product(raw, spans[start:])
-            rejected = np.flatnonzero(low < thresholds[start:])
-            if rejected.size == 0:
-                out[start:] = high
-                break
-            first = int(rejected[0])
-            out[start : start + first] = high[:first]
-            # Return the outputs after the rejected one to the stream.
-            self.advance(-(raw.size - first - 1))
-            start += first
+        while start < count:
+            # At most this many draws can be accepted. Keep them in stream
+            # order and request only as many more as are still missing.
+            high, low = _product(self.raw(count - start), bound)
+            accepted = high[low >= threshold]
+            out[start : start + accepted.size] = accepted
+            start += accepted.size
         return out
 
     def integers(
@@ -391,7 +387,7 @@ class Rng:
         elif span == _TWO_64:
             offsets = self.raw(count)
         else:
-            offsets = self._bounded_many(np.full(count, span, dtype=np.uint64))
+            offsets = self._bounded_many(span, count)
         values = offsets + np.uint64(lo & _MASK64)
         if kind.kind == "i":
             values = values.view(np.int64)
@@ -405,9 +401,16 @@ class Rng:
         if self._native is not None:
             return np.asarray(self._native.sample(n, size), dtype=np.int64)
         spans = np.arange(n, n - size, -1, dtype=np.uint64)
-        targets = (
-            self._bounded_many(spans) + np.arange(size, dtype=np.uint64)
-        ).tolist()
+        high, low = _product(self.raw(size), spans)
+        rejected = np.flatnonzero(low < (np.uint64(0) - spans) % spans)
+        if rejected.size:
+            # Each shuffle step has a different bound. After the first
+            # rejection the remaining words belong to different steps.
+            first = int(rejected[0])
+            self.advance(first + 1 - size)
+            for i in range(first, size):
+                high[i] = self._bounded(n - i)
+        targets = (high + np.arange(size, dtype=np.uint64)).tolist()
         moved: dict[int, int] = {}
         out = []
         for i, j in enumerate(targets):

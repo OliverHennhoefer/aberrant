@@ -167,6 +167,7 @@ def test_mixed_array_and_scalar_stream_survives_backend_switch(seed, monkeypatch
         lambda r: r.integers(2**63 + 1, size=513, dtype="uint64"),
         lambda r: r.integers(-(2**63), 1),
         lambda r: r.choice(101, size=(7, 11), replace=False),
+        lambda r: r.choice(2**62 + 2**50, size=513, replace=False),
         lambda r: r.choice(["x", "y", "z"], size=7, p=[0.1, 0.6, 0.3]),
         lambda r: r.standard_normal(),
         lambda r: r.normal(2.0, 0.25),
