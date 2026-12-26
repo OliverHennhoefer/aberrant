@@ -52,6 +52,8 @@ def cases(backend: Backend, size: int) -> Iterator[tuple[str, Work]]:
         ),
         "rng.choice": lambda rng: rng.choice(10 * size, size, replace=False),
         "rng.choice.wide": lambda rng: rng.choice(2**62 + 2**50, size, replace=False),
+        "rng.standard_normal.scalar": lambda rng: rng.standard_normal(),
+        "rng.normal.scalar": lambda rng: rng.normal(1.5, 0.75),
         "rng.normal": lambda rng: rng.normal(size=size),
         "rng.exponential": lambda rng: rng.standard_exponential(size),
         "rng.poisson": lambda rng: rng.poisson(1.0, size),
@@ -92,7 +94,7 @@ def main() -> None:
     args = parser.parse_args()
     if args.rounds < 1 or args.size < 1 or not 0 < args.min_seconds < float("inf"):
         parser.error("rounds, size and min-seconds must be positive and finite")
-    print(f"{args.rounds} paired rounds, {args.size} values per call")
+    print(f"{args.rounds} paired rounds, {args.size} values per array call")
     print("| Operation | Python µs | Rust µs | Speedup |")
     print("| --- | ---: | ---: | ---: |")
     pairs = zip(cases("python", args.size), cases("rust", args.size), strict=True)

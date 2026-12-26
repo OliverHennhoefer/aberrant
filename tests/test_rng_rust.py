@@ -9,7 +9,6 @@ generator state after each draw.
 from __future__ import annotations
 
 import copy
-import math
 import pickle
 
 import numpy as np
@@ -25,11 +24,6 @@ aberrant_rs = pytest.importorskip("aberrant_rs")
 WORDS = st.integers(0, 2**64 - 1)
 KEYS = st.tuples(WORDS, st.lists(WORDS, max_size=3))
 FLOATS = st.floats(-1e6, 1e6, allow_nan=False)
-
-
-def _close(a: float, b: float) -> bool:
-    """Values through log or cos may differ in the last place."""
-    return abs(a - b) <= 2 * math.ulp(max(abs(a), abs(b)))
 
 
 def _int64_bounds() -> st.SearchStrategy[tuple[int, int]]:
@@ -77,7 +71,7 @@ def _apply(op: tuple, py: Rng, rs: aberrant_rs.Rng) -> None:
     elif name == "weighted":
         assert rs.weighted(op[1]) == py.choice(len(op[1]), p=op[1])
     elif name == "normal":
-        assert _close(rs.standard_normal(), py.standard_normal())
+        assert rs.standard_normal() == py.standard_normal()
     elif name == "exponential":
         assert rs.standard_exponential() == py.standard_exponential()
     elif name == "poisson":
@@ -107,6 +101,30 @@ def test_children_match(key, path):
     rs = aberrant_rs.Rng(seed, path=root_path).child(*path)
     assert rs.key == list(py.key)
     assert rs.state == py.state
+
+
+def test_normal_calls_match_bitwise_and_consume_two_uniforms_each():
+    python = Rng(42, backend="python")
+    native = Rng(42, backend="rust")
+    direct = aberrant_rs.Rng(42)
+    for _ in range(2048):
+        expected = python.standard_normal().hex()
+        assert (
+            native.standard_normal().hex() == direct.standard_normal().hex() == expected
+        )
+        expected = python.normal(1.5, 0.75).hex()
+        assert (
+            native.normal(1.5, 0.75).hex() == direct.normal(1.5, 0.75).hex() == expected
+        )
+        assert python.state == native.state == direct.state
+    for shape in ((), (0,), (1,), (65, 17), (65_536,)):
+        expected = python.standard_normal(shape)
+        actual = native.standard_normal(shape)
+        assert expected.shape == actual.shape == shape
+        assert expected.dtype == actual.dtype == np.float64
+        assert expected.tobytes() == actual.tobytes()
+        direct.advance(2 * expected.size)
+        assert python.state == native.state == direct.state
 
 
 def test_bulk_draws_match():
