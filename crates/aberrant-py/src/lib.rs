@@ -92,6 +92,17 @@ mod aberrant_rs {
         PyValueError::new_err(error.to_string())
     }
 
+    // Resolve any caller-specific override before asking Python for entropy.
+    fn resolve_seed(py: Python<'_>, seed: Option<u64>) -> PyResult<u64> {
+        match seed {
+            Some(seed) => Ok(seed),
+            None => py
+                .import("secrets")?
+                .call_method1("randbits", (64,))?
+                .extract(),
+        }
+    }
+
     /// A seeded PCG64-DXSM stream, the Rust port of `aberrant`'s `Rng`.
     #[pyclass(module = "aberrant_rs", name = "Rng")]
     #[derive(Clone)]
@@ -108,13 +119,7 @@ mod aberrant_rs {
         #[new]
         #[pyo3(signature = (seed = None, *, path = Vec::new()))]
         fn new(py: Python<'_>, seed: Option<u64>, path: Vec<u64>) -> PyResult<Self> {
-            let seed = match seed {
-                Some(seed) => seed,
-                None => py
-                    .import("secrets")?
-                    .call_method1("randbits", (64,))?
-                    .extract()?,
-            };
+            let seed = resolve_seed(py, seed)?;
             Ok(Self {
                 inner: core::Rng::with_path(seed, &path),
             })
@@ -460,13 +465,7 @@ mod aberrant_rs {
             warm_up: Option<usize>,
             seed: Option<u64>,
         ) -> PyResult<Self> {
-            let stream_seed = match seed {
-                Some(seed) => seed,
-                None => py
-                    .import("secrets")?
-                    .call_method1("randbits", (64,))?
-                    .extract()?,
-            };
+            let stream_seed = resolve_seed(py, seed)?;
             let inner =
                 rcf::RandomCutForest::new(n_trees, sample_size, shingle_size, warm_up, stream_seed)
                     .map_err(forest_error)?;
@@ -658,13 +657,7 @@ mod aberrant_rs {
             seed: Option<u64>,
             window_size: Option<usize>,
         ) -> PyResult<Self> {
-            let stream_seed = match seed {
-                Some(seed) => seed,
-                None => py
-                    .import("secrets")?
-                    .call_method1("randbits", (64,))?
-                    .extract()?,
-            };
+            let stream_seed = resolve_seed(py, seed)?;
             let inner = mondrian::MondrianIsolationForest::new(
                 n_trees,
                 subspace_size,
@@ -824,13 +817,7 @@ mod aberrant_rs {
                     ));
                 }
             };
-            let stream_seed = match seed {
-                Some(seed) => seed,
-                None => py
-                    .import("secrets")?
-                    .call_method1("randbits", (64,))?
-                    .extract()?,
-            };
+            let stream_seed = resolve_seed(py, seed)?;
             let inner = online::OnlineIsolationForest::new(
                 n_trees,
                 max_leaf_samples,
@@ -1021,13 +1008,7 @@ mod aberrant_rs {
             seed: Option<u64>,
             rng_seed: Option<u64>,
         ) -> PyResult<Self> {
-            let stream_seed = match rng_seed.or(seed) {
-                Some(s) => s,
-                None => py
-                    .import("secrets")?
-                    .call_method1("randbits", (64,))?
-                    .extract()?,
-            };
+            let stream_seed = resolve_seed(py, rng_seed.or(seed))?;
             let inner = xstream::XStream::new(
                 k,
                 n_chains,
@@ -1210,13 +1191,7 @@ mod aberrant_rs {
         ) -> PyResult<Self> {
             let resolved_window = window_size.unwrap_or(max_samples);
             let resolved_interval = retrain_interval.unwrap_or(resolved_window);
-            let stream_seed = match seed {
-                Some(s) => s,
-                None => py
-                    .import("secrets")?
-                    .call_method1("randbits", (64,))?
-                    .extract()?,
-            };
+            let stream_seed = resolve_seed(py, seed)?;
             let inner = asd::ASDIsolationForest::new(
                 n_trees,
                 max_samples,
@@ -1329,13 +1304,7 @@ mod aberrant_rs {
             window_size: usize,
             seed: Option<u64>,
         ) -> PyResult<Self> {
-            let stream_seed = match seed {
-                Some(s) => s,
-                None => py
-                    .import("secrets")?
-                    .call_method1("randbits", (64,))?
-                    .extract()?,
-            };
+            let stream_seed = resolve_seed(py, seed)?;
             let inner = halfspace::HalfSpaceTrees::new(n_trees, height, window_size, stream_seed)
                 .map_err(hst_error)?;
             Ok(Self { inner, seed })
@@ -1450,13 +1419,7 @@ mod aberrant_rs {
             window_size: usize,
             seed: Option<u64>,
         ) -> PyResult<Self> {
-            let stream_seed = match seed {
-                Some(s) => s,
-                None => py
-                    .import("secrets")?
-                    .call_method1("randbits", (64,))?
-                    .extract()?,
-            };
+            let stream_seed = resolve_seed(py, seed)?;
             let inner = rand_hist::RHF::new(n_trees, max_depth, window_size, stream_seed)
                 .map_err(rhf_error)?;
             Ok(Self { inner, seed })
@@ -1819,13 +1782,7 @@ mod aberrant_rs {
                     ));
                 }
             };
-            let stream_seed = match seed {
-                Some(s) => s,
-                None => py
-                    .import("secrets")?
-                    .call_method1("randbits", (64,))?
-                    .extract()?,
-            };
+            let stream_seed = resolve_seed(py, seed)?;
             let inner = sdostream::SDOStream::new(
                 max_observers,
                 time_scale,
@@ -1852,13 +1809,7 @@ mod aberrant_rs {
         /// Reset learned state and re-seed the internal generator.
         #[pyo3(signature = (seed = None))]
         fn reset(&mut self, py: Python<'_>, seed: Option<u64>) -> PyResult<()> {
-            let stream_seed = match seed.or(self.seed) {
-                Some(s) => s,
-                None => py
-                    .import("secrets")?
-                    .call_method1("randbits", (64,))?
-                    .extract()?,
-            };
+            let stream_seed = resolve_seed(py, seed.or(self.seed))?;
             self.inner.reset(stream_seed);
             Ok(())
         }
@@ -1978,13 +1929,7 @@ mod aberrant_rs {
             pseudocount: f64,
             seed: Option<u64>,
         ) -> PyResult<Self> {
-            let stream_seed = match seed {
-                Some(s) => s,
-                None => py
-                    .import("secrets")?
-                    .call_method1("randbits", (64,))?
-                    .extract()?,
-            };
+            let stream_seed = resolve_seed(py, seed)?;
             let inner = loda::Loda::new(
                 n_projections,
                 n_bins,
@@ -2021,13 +1966,7 @@ mod aberrant_rs {
         /// Reset learned state and re-seed the internal generator.
         #[pyo3(signature = (seed = None))]
         fn reset(&mut self, py: Python<'_>, seed: Option<u64>) -> PyResult<()> {
-            let stream_seed = match seed.or(self.seed) {
-                Some(s) => s,
-                None => py
-                    .import("secrets")?
-                    .call_method1("randbits", (64,))?
-                    .extract()?,
-            };
+            let stream_seed = resolve_seed(py, seed.or(self.seed))?;
             self.inner.reset(stream_seed);
             Ok(())
         }
@@ -2148,13 +2087,7 @@ mod aberrant_rs {
             alpha: f64,
             seed: Option<u64>,
         ) -> PyResult<Self> {
-            let stream_seed = match seed {
-                Some(s) => s,
-                None => py
-                    .import("secrets")?
-                    .call_method1("randbits", (64,))?
-                    .extract()?,
-            };
+            let stream_seed = resolve_seed(py, seed)?;
             let mut inner = mstream::MStream::new(n_hashes, sketch_width, alpha, stream_seed)
                 .map_err(mstream_error)?;
             inner.resolve_cancellation_with(projection);
@@ -2200,13 +2133,7 @@ mod aberrant_rs {
         /// Reset learned state and re-seed the internal generator.
         #[pyo3(signature = (seed = None))]
         fn reset(&mut self, py: Python<'_>, seed: Option<u64>) -> PyResult<()> {
-            let stream_seed = match seed.or(self.seed) {
-                Some(s) => s,
-                None => py
-                    .import("secrets")?
-                    .call_method1("randbits", (64,))?
-                    .extract()?,
-            };
+            let stream_seed = resolve_seed(py, seed.or(self.seed))?;
             self.inner.reset(stream_seed);
             Ok(())
         }
@@ -2360,13 +2287,7 @@ mod aberrant_rs {
             warm_up: usize,
             seed: Option<u64>,
         ) -> PyResult<Self> {
-            let stream_seed = match seed {
-                Some(s) => s,
-                None => py
-                    .import("secrets")?
-                    .call_method1("randbits", (64,))?
-                    .extract()?,
-            };
+            let stream_seed = resolve_seed(py, seed)?;
             let inner = rshash::RSHash::new(
                 n_members,
                 n_hashes,
@@ -2406,13 +2327,7 @@ mod aberrant_rs {
         /// Reset learned state and re-seed the internal generator.
         #[pyo3(signature = (seed = None))]
         fn reset(&mut self, py: Python<'_>, seed: Option<u64>) -> PyResult<()> {
-            let stream_seed = match seed.or(self.seed) {
-                Some(s) => s,
-                None => py
-                    .import("secrets")?
-                    .call_method1("randbits", (64,))?
-                    .extract()?,
-            };
+            let stream_seed = resolve_seed(py, seed.or(self.seed))?;
             self.inner.reset(stream_seed);
             Ok(())
         }
