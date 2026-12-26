@@ -33,6 +33,7 @@ class MultivariateRollingMatrixProfile(
         exclusion_zone: Exclude reference starts within this many positions of
             the query start. Defaults to ``ceil(subsequence_length / 4)``.
             Set to ``subsequence_length - 1`` for nonoverlapping matches.
+        backend: Select Python, require Rust, or use Rust when installed (auto).
 
     Notes:
         - Each event contains one or more consistently named finite numeric
@@ -94,7 +95,7 @@ class MultivariateRollingMatrixProfile(
             return 0.0, None, {}
         series, query, statistics, window_start = self._query(prepared.values)
         distance, local_start, channel_distances = _nearest_multivariate_match(
-            series, query, statistics, normalize=self.normalize
+            series, query, statistics, normalize=self.normalize, rust=self._rust
         )
         return (
             distance,

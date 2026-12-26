@@ -10,6 +10,7 @@ mod graph;
 mod stats;
 mod svm;
 mod tails;
+mod timeseries;
 
 use pyo3::pymodule;
 
@@ -47,6 +48,7 @@ mod aberrant_rs {
         crate::covariance::register(module)?;
         crate::tails::register(module)?;
         crate::svm::register(module)?;
+        crate::timeseries::register(module)?;
         crate::graph::register(module)
     }
 

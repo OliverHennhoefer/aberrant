@@ -9,6 +9,9 @@ Semantic Versioning.
 
 ### Added
 
+- Optional Rust histories and distance bounds for `RollingMatrixProfile`
+  and `MultivariateRollingMatrixProfile`, plus native sliding moments and
+  distance reductions for `DAMP`. Checkpoints retain their Python layout.
 - Optional Rust tail ranks, digest compression, skew signs and aggregation
   for `OnlineECOD` and `OnlineCOPOD`. `AdaptiveOneClassSVM` can use Rust for
   running statistics, kernel inputs, support-vector selection and seeded
