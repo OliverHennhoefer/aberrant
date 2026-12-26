@@ -2,6 +2,7 @@
 
 pub mod regression;
 pub mod seasonal;
+pub mod trees;
 
 /// Absolute or scale-normalized error and the corresponding signed residual.
 #[must_use]

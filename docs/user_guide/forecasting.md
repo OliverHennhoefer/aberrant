@@ -60,6 +60,16 @@ Use `python benchmarks/tooling.py --suites regression` with the Rust
 extension installed to time predict-then-learn pairs and compare every
 issued forecast, including warm-up and spread.
 
+### Regression trees
+
+`HoeffdingTreeRegressor` and `AdaptiveRandomForestRegressor` can use Rust
+for feature histograms, split decisions and linear leaf updates. The
+forest passes its backend to the seeded sampler, drift detectors and
+warning detectors. A checkpoint made with `backend="auto"` carries those
+windows and the current position in the random stream. The benchmark
+`python benchmarks/tooling.py --suites trees` uses a target that reverses
+direction halfway through each stream and compares all three leaf modes.
+
 ## The Forecast value
 
 `forecast_one()` and `predict_one(x)` return a `Forecast`, or `None` until
