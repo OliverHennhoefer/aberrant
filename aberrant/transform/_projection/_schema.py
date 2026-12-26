@@ -1,6 +1,9 @@
 """Projection-specific dimensional checks over the shared feature schema."""
 
 from collections.abc import Mapping
+from types import ModuleType
+
+import numpy as np
 
 from aberrant._utils.validation import (
     FeatureSchema,
@@ -26,7 +29,14 @@ class ProjectionSchema(FeatureSchema):
                 f"to the number of features ({count})"
             )
 
-    def prepare(self, x: Mapping[str, float]) -> PreparedFeatures:
+    def prepare(
+        self, x: Mapping[str, float], rust: ModuleType | None = None
+    ) -> PreparedFeatures:
+        names = self.names
+        if rust is not None and names is not None:
+            data = np.empty(len(names), dtype=np.float64)
+            if rust.projection_values(x, names, data):
+                return PreparedFeatures(names, data, self._revision)
         plain_values = self._well_formed_values(x)
         if plain_values is not None:
             return self._prepare(plain_values)

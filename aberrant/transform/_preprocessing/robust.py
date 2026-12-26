@@ -1,18 +1,22 @@
 """Exact rolling median/IQR scaling with explicit calibration control."""
 
 import math
+import sys
 from bisect import bisect_left, insort
 from collections.abc import Iterator
 from contextlib import contextmanager
+from typing import Any
 
+from aberrant._utils.backend import Backend
 from aberrant._utils.statistics import linear_quantile
 from aberrant._utils.validation import coerce_feature_values, coerce_finite_number
+from aberrant.base._backend import BackendSupport
 from aberrant.base.readiness import Readiness
 from aberrant.base.transformer import BaseTransformer
 from aberrant.exceptions import ValidationError
 
 
-class RollingRobustScaler(BaseTransformer):
+class RollingRobustScaler(BackendSupport, BaseTransformer):
     """Center each feature by its recent median and divide by its recent IQR.
 
     Quartiles use linear interpolation at positions ``(n - 1) * q``. Each
@@ -33,6 +37,7 @@ class RollingRobustScaler(BaseTransformer):
     validates inputs in O(F) and leaves calibration unchanged.
 
     Args:
+        backend: Select Python, require Rust, or use Rust when installed (auto).
         window_size: Maximum observations retained per feature.
         warm_up: Minimum retained observations per learned feature for
             readiness; this does not disable provisional transformation.
@@ -45,6 +50,7 @@ class RollingRobustScaler(BaseTransformer):
         window_size: int = 256,
         warm_up: int = 1,
         fallback_scale: float = 1.0,
+        backend: Backend = "auto",
     ) -> None:
         for name, value in (("window_size", window_size), ("warm_up", warm_up)):
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
@@ -57,10 +63,35 @@ class RollingRobustScaler(BaseTransformer):
         self.window_size = window_size
         self.warm_up = warm_up
         self.fallback_scale = scale
-        self._windows: dict[str, tuple[float, ...]] = {}
+        self._init_backend(backend)
+        self._windows: dict[str, Any] = {}
         self._sorted: dict[str, list[float]] = {}
         self._statistics: dict[str, tuple[float, float]] = {}
         self._frozen = False
+
+    def _new_window(self) -> Any:
+        assert self._rust is not None
+        return self._rust.ScoreWindow(min(self.window_size, sys.maxsize), True)
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = super().__getstate__()
+        if self._rust is not None:
+            state["_windows"] = {
+                key: tuple(w.recent) for key, w in self._windows.items()
+            }
+            state["_sorted"] = {key: w.ordered for key, w in self._windows.items()}
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        super().__setstate__(state)
+        if self._rust is not None:
+            restored = {}
+            for key, values in self._windows.items():
+                window = self._new_window()
+                window.extend(list(values))
+                restored[key] = window
+            self._windows = restored
+            self._sorted = {}
 
     @property
     def readiness(self) -> Readiness:
@@ -110,13 +141,14 @@ class RollingRobustScaler(BaseTransformer):
             yield
         except BaseException:
             for feature, (window, ordered, statistics) in previous.items():
-                if window is None or ordered is None or statistics is None:
+                if window is None or statistics is None:
                     self._windows.pop(feature, None)
                     self._sorted.pop(feature, None)
                     self._statistics.pop(feature, None)
                 else:
                     self._windows[feature] = window
-                    self._sorted[feature] = ordered
+                    if ordered is not None:
+                        self._sorted[feature] = ordered
                     self._statistics[feature] = statistics
             raise
 
@@ -126,6 +158,9 @@ class RollingRobustScaler(BaseTransformer):
         if self._frozen:
             for feature in values:
                 self._require_seen(feature)
+            return
+        if self._rust is not None:
+            self._learn_native(values)
             return
         windows: dict[str, tuple[float, ...]] = {}
         sorted_windows: dict[str, list[float]] = {}
@@ -151,6 +186,24 @@ class RollingRobustScaler(BaseTransformer):
             statistics[feature] = (median, iqr if iqr > 0.0 else self.fallback_scale)
         self._windows.update(windows)
         self._sorted.update(sorted_windows)
+        self._statistics.update(statistics)
+
+    def _learn_native(self, values: dict[str, float]) -> None:
+        # Keep each old histogram intact until every feature is valid.
+        # This also lets a failed downstream update restore it by reference.
+        windows = {}
+        statistics = {}
+        for feature, value in values.items():
+            current = self._windows.get(feature)
+            if current is None:
+                current = self._new_window()
+            proposal = current.robust_preview(value, self.fallback_scale)
+            if proposal is None:
+                raise ValidationError(
+                    f"Feature '{feature}' median and IQR must be finite"
+                )
+            windows[feature], statistics[feature] = proposal
+        self._windows.update(windows)
         self._statistics.update(statistics)
 
     def transform_one(self, x: dict[str, float]) -> dict[str, float]:

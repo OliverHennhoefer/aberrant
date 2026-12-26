@@ -54,7 +54,7 @@ def test_each_component_occurrence_resolves_once(monkeypatch, operation):
         resolved.build()
         assert (
             resolved.fingerprint
-            == "a0049e392c28f2ce5aa13393a3f5b2fc16fd786ef0c977d4a3f15049d7c41681"
+            == "9b0769721e313c6e2fba1815dd29ab46a1e25b9d9c453df1bff8e3708a22c6b2"
         )
     else:
         config.build()
@@ -138,13 +138,13 @@ def test_runtime_values_remain_buildable_but_cannot_be_fingerprinted():
 @pytest.mark.parametrize(
     ("config", "fingerprint"),
     [
-        (example(), "a0049e392c28f2ce5aa13393a3f5b2fc16fd786ef0c977d4a3f15049d7c41681"),
+        (example(), "9b0769721e313c6e2fba1815dd29ab46a1e25b9d9c453df1bff8e3708a22c6b2"),
         (
             DetectorConfig(
                 ComponentConfig("moving_zscore", {"window_size": 8}),
                 (ComponentConfig("min_max_scaler", {"feature_range": [0, 1]}),),
             ),
-            "4f5432f1a8f109d243bbaab55024b1ea51bdf294243a30b9f8e5a0e35008565c",
+            "05af35aff199727cafc98456cb31c0a357d18bbc77715e15efa17e3fc9ea454a",
         ),
     ],
 )

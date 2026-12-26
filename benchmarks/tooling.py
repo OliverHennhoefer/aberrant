@@ -28,7 +28,7 @@ from typing import Any
 
 import numpy as np
 
-from aberrant import drift, forecast
+from aberrant import drift, forecast, transform
 from aberrant.model.distance import LocalOutlierFactor
 from aberrant.model.sketch import LODA
 
@@ -112,6 +112,29 @@ def _forecasts(backend: str, values: list[float]) -> Iterator[Case]:
         )
 
 
+def _lof_ties(backend: str, events: int) -> Step:
+    model = _component(LocalOutlierFactor, backend, k=3, window_size=31)
+    rows = [{"a": i % 7 + 0.1, "b": i % 3 + 0.2} for i in range(events)]
+
+    def step(i: int) -> float:
+        score = model.score_one(rows[i])
+        model.learn_one(rows[i])
+        return score
+
+    return step
+
+
+def _loda_attribution(backend: str, events: int, width: int = 8) -> Step:
+    model = _component(LODA, backend, seed=7)
+    values = np.random.default_rng(42).standard_normal((events + model.warm_up, width))
+    names = [f"f{i}" for i in range(width)]
+    rows = [dict(zip(names, row, strict=True)) for row in values.tolist()]
+    for row in rows[: model.warm_up]:
+        model.learn_one(row)
+    queries = rows[model.warm_up :]
+    return lambda i: model.attribute_one(queries[i])
+
+
 def _drift_step(detector: Any, values: list[float]) -> Step:
     def step(i: int) -> Any:
         return detector.update(values[i])
@@ -139,27 +162,54 @@ def _drift(backend: str, values: list[float]) -> Iterator[Case]:
         )
 
 
-def _lof_ties(backend: str, events: int) -> Step:
-    model = _component(LocalOutlierFactor, backend, k=3, window_size=31)
-    rows = [{"a": i % 7 + 0.1, "b": i % 3 + 0.2} for i in range(events)]
+def _transform_step(component: Any, values: list[float]) -> Step:
+    rows = [
+        {
+            f"x{j}": v + values[(i + 7 * j) % len(values)] * (1.0 + j / 16)
+            for j in range(16)
+        }
+        for i, v in enumerate(values)
+    ]
 
-    def step(i: int) -> float:
-        score = model.score_one(rows[i])
-        model.learn_one(rows[i])
-        return score
+    def step(i: int) -> Any:
+        x = rows[i]
+        result = component.transform_one(x)
+        component.learn_one(x)
+        return result
 
     return step
 
 
-def _loda_attribution(backend: str, events: int, width: int = 8) -> Step:
-    model = _component(LODA, backend, seed=7)
-    values = np.random.default_rng(42).standard_normal((events + model.warm_up, width))
-    names = [f"f{i}" for i in range(width)]
-    rows = [dict(zip(names, row, strict=True)) for row in values.tolist()]
-    for row in rows[: model.warm_up]:
-        model.learn_one(row)
-    queries = rows[model.warm_up :]
-    return lambda i: model.attribute_one(queries[i])
+def _transforms(backend: str, values: list[float]) -> Iterator[Case]:
+    names = [f"x{i}" for i in range(16)]
+    params = {"features": names, "n_components": 4}
+    for cls, options in (
+        (transform.StandardScaler, {}),
+        (transform.MinMaxScaler, {"clip": True}),
+        (transform.RollingRobustScaler, {}),
+        (transform.RandomProjection, {**params, "seed": 42}),
+        (transform.IncrementalPCA, params),
+    ):
+        yield Case(
+            "transform",
+            cls.__name__,
+            lambda cls=cls, options=options: _transform_step(
+                _component(cls, backend, **options), values
+            ),
+        )
+
+    # Seeded initialisation is separate from the per-event projection.
+    def prepare() -> Step:
+        options = _options(transform.RandomProjection, backend)
+
+        def step(i: int) -> Any:
+            return transform.RandomProjection(
+                **params, seed=42 + i, **options
+            ).random_matrix
+
+        return step
+
+    yield Case("transform", "RandomProjection@init", prepare)
 
 
 def cases(backend: str, events: int) -> Iterator[Case]:
@@ -168,10 +218,11 @@ def cases(backend: str, events: int) -> Iterator[Case]:
         np.sin(np.arange(events) * np.pi / 12) + rng.normal(0.0, 0.1, events)
     ).tolist()
     yield from _forecasts(backend, values)
-    yield from _drift(backend, values)
     yield Case("parity", "lof@ties", lambda: _lof_ties(backend, events))
     yield Case("parity", "loda@attribute", lambda: _loda_attribution(backend, events))
     yield Case("parity", "loda@256", lambda: _loda_attribution(backend, events, 256))
+    yield from _drift(backend, values)
+    yield from _transforms(backend, values)
 
 
 def _trace(results: list[Any]) -> str:
