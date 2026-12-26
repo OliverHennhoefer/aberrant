@@ -626,8 +626,8 @@ pub struct CellNeighborhoodDetector {
     cell_members: HashMap<CellKey, CellMembers>,
     /// Single-entry neighbor cache for an existing cell (cleared on cell birth/death).
     neighbor_cache: Option<(CellKey, Vec<CellKey>)>,
-    /// Cached offset table for `(dim, span)` when enumeration is small enough.
-    neighbor_offsets: Option<(usize, Vec<Vec<i64>>)>,
+    /// Dimension and radius are fixed until reset, which clears the table.
+    neighbor_offsets: Option<Vec<Vec<i64>>>,
 }
 
 impl CellNeighborhoodDetector {
@@ -865,66 +865,56 @@ impl CellNeighborhoodDetector {
         }
     }
 
+    // Enumerate the grid only when it is no larger than the occupied-cell scan.
+    fn offset_span(&self, dim: usize) -> Option<i64> {
+        let CellDelta::U64(span) = self.max_cell_delta else {
+            return None;
+        };
+        let side = span.checked_mul(2)?.checked_add(1)?;
+        let count = side.checked_pow(dim.try_into().ok()?)?;
+        let limit = self.cell_members.len().min(MAX_NEIGHBOR_OFFSETS);
+        (count <= limit as u64).then_some(span as i64)
+    }
+
     fn candidate_cells(&mut self, cell: &CellKey) -> Vec<CellKey> {
-        if let Some((cached_cell, cached_list)) = &self.neighbor_cache {
-            if cached_cell == cell {
-                return cached_list.clone();
-            }
-        }
-
-        let n_dims = cell.dim();
-        let offset_limit = self.cell_members.len().min(MAX_NEIGHBOR_OFFSETS);
-        let mut use_offsets: Option<i64> = None;
-
-        if let CellDelta::U64(span_u64) = self.max_cell_delta {
-            if span_u64 <= MAX_NEIGHBOR_OFFSETS as u64 {
-                let side = 2 * (span_u64 as usize) + 1;
-                let mut offset_count: usize = 1;
-                let mut fits = true;
-                for _ in 0..n_dims {
-                    offset_count = offset_count.saturating_mul(side);
-                    if offset_count > offset_limit {
-                        fits = false;
-                        break;
-                    }
-                }
-                if fits {
-                    use_offsets = Some(span_u64 as i64);
-                }
-            }
-        }
-
-        let candidates = if let Some(span_i64) = use_offsets {
-            let need_build = !matches!(&self.neighbor_offsets, Some((d, _)) if *d == n_dims);
-            if need_build {
-                self.neighbor_offsets = Some((n_dims, Self::build_offsets(n_dims, span_i64)));
-            }
+        let dim = cell.dim();
+        if let Some(span) = self.offset_span(dim) {
             let offsets = self
                 .neighbor_offsets
-                .as_ref()
-                .map_or(&[][..], |(_, list)| list.as_slice());
-            let mut found = Vec::new();
-            for offset in offsets {
-                let candidate = cell.offset_by(offset);
-                if self.cell_members.contains_key(&candidate) {
-                    found.push(candidate);
-                }
-            }
-            found
+                .get_or_insert_with(|| Self::build_offsets(dim, span));
+            offsets
+                .iter()
+                .map(|offset| cell.offset_by(offset))
+                .filter(|candidate| self.cell_members.contains_key(candidate))
+                .collect()
         } else {
-            let mut found = Vec::new();
-            for other in self.cell_members.keys() {
-                if other.is_neighbor(cell, &self.max_cell_delta) {
-                    found.push(other.clone());
+            self.cell_members
+                .keys()
+                .filter(|other| other.is_neighbor(cell, &self.max_cell_delta))
+                .cloned()
+                .collect()
+        }
+    }
+
+    fn score_cells(&self, values: &[f64], cells: &[CellKey]) -> f64 {
+        let dim = values.len();
+        let limit = self.distance_limit_sq;
+        let close = 4.0 * (dim + 2) as f64 * f64::EPSILON * limit.abs() + 1e-300;
+        let mut neighbors = 0;
+        for cell in cells {
+            let Some(members) = self.cell_members.get(cell) else {
+                continue;
+            };
+            for row in members.live_slice().chunks_exact(dim) {
+                if within_radius(row, values, limit, close) {
+                    neighbors += 1;
+                    if neighbors >= self.k {
+                        return 0.0;
+                    }
                 }
             }
-            found
-        };
-
-        if self.cell_members.contains_key(cell) {
-            self.neighbor_cache = Some((cell.clone(), candidates.clone()));
         }
-        candidates
+        1.0 - (neighbors as f64) / (self.k as f64)
     }
 
     /// Count exact neighbors within `radius`, returning `1 - min(count / k, 1)`.
@@ -940,50 +930,19 @@ impl CellNeighborhoodDetector {
         if !self.ready() {
             return Ok(0.0);
         }
-        let dim = values.len();
-        let limit = self.distance_limit_sq;
-        let close = 4.0 * (dim + 2) as f64 * f64::EPSILON * limit.abs() + 1e-300;
-        let query_cell = CellKey::from_point(values, self.radius_m, self.radius_e);
-
-        // Fast path: check cached neighbor cells without allocating a clone of the list.
-        if let Some((cached_cell, _)) = &self.neighbor_cache {
-            if cached_cell == &query_cell {
-                let mut neighbors = 0usize;
-                if let Some((_, list)) = &self.neighbor_cache {
-                    for cell in list {
-                        if let Some(members) = self.cell_members.get(cell) {
-                            let data = members.live_slice();
-                            for row in data.chunks_exact(dim) {
-                                if within_radius(row, values, limit, close) {
-                                    neighbors += 1;
-                                    if neighbors >= self.k {
-                                        return Ok(0.0);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                return Ok(1.0 - (neighbors as f64) / (self.k as f64));
+        let query = CellKey::from_point(values, self.radius_m, self.radius_e);
+        if let Some((cell, candidates)) = &self.neighbor_cache {
+            if *cell == query {
+                return Ok(self.score_cells(values, candidates));
             }
         }
 
-        let candidates = self.candidate_cells(&query_cell);
-        let mut neighbors = 0usize;
-        for cell in &candidates {
-            if let Some(members) = self.cell_members.get(cell) {
-                let data = members.live_slice();
-                for row in data.chunks_exact(dim) {
-                    if within_radius(row, values, limit, close) {
-                        neighbors += 1;
-                        if neighbors >= self.k {
-                            return Ok(0.0);
-                        }
-                    }
-                }
-            }
+        let candidates = self.candidate_cells(&query);
+        let score = self.score_cells(values, &candidates);
+        if self.cell_members.contains_key(&query) {
+            self.neighbor_cache = Some((query, candidates));
         }
-        Ok(1.0 - (neighbors as f64) / (self.k as f64))
+        Ok(score)
     }
 
     /// Export learned state in FIFO arrival order (oldest first).
@@ -1101,6 +1060,33 @@ mod tests {
             far.learn(&[v]).unwrap();
         }
         assert_eq!(far.score(&[offset + 2.0]).unwrap(), 0.5);
+    }
+
+    #[test]
+    fn offsets_and_cached_neighbors_follow_the_window() {
+        let mut model = CellNeighborhoodDetector::new(4, 1.0, 25, 1, 1, 0.0).unwrap();
+        for x in 0..5 {
+            model.learn(&[f64::from(x)]).unwrap();
+        }
+        assert_eq!(model.score(&[0.0]).unwrap(), 0.5);
+        assert!(model.neighbor_offsets.is_some());
+        // A score-only query outside the window must not evict an occupied cell.
+        let cached = model.neighbor_cache.clone();
+        assert_eq!(model.score(&[-1.0]).unwrap(), 0.75);
+        assert_eq!(model.neighbor_cache, cached);
+
+        model.reset();
+        for x in 0..5 {
+            for y in 0..5 {
+                model.learn(&[f64::from(x), f64::from(y)]).unwrap();
+            }
+        }
+        // Exactly 25 occupied cells. The table now spans two axes.
+        assert_eq!(model.score(&[0.0, 0.0]).unwrap(), 0.25);
+        assert_eq!(model.score(&[0.0, 0.0]).unwrap(), 0.25);
+        model.learn(&[4.0, 4.0]).unwrap();
+        // Eviction invalidates the cache and brings the scan below 25 cells.
+        assert_eq!(model.score(&[0.0, 0.0]).unwrap(), 0.5);
     }
 
     #[test]
