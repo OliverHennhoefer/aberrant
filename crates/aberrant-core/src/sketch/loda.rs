@@ -429,9 +429,22 @@ impl Loda {
     ///
     /// Returns [`LodaError`] if `values` is empty, non-finite, or mismatched in width.
     pub fn score(&self, values: &[f64]) -> Result<f64, LodaError> {
+        let mut terms = self.bin_probabilities(values)?;
+        for p in &mut terms {
+            *p = -p.ln();
+        }
+        Ok(sum_like_numpy(&terms) / (self.n_projections as f64))
+    }
+
+    /// Per-projection bin probabilities, empty before fitting. The host can
+    /// apply its own logarithm when it will retain the result as state.
+    ///
+    /// # Errors
+    /// Returns a validation error for an invalid feature vector.
+    pub fn bin_probabilities(&self, values: &[f64]) -> Result<Vec<f64>, LodaError> {
         self.validate_values(values)?;
         if !self.ready || self.dim.is_none() {
-            return Ok(0.0);
+            return Ok(Vec::new());
         }
         let nb = self.n_bins;
         let pseudo = self.pseudocount;
@@ -446,9 +459,9 @@ impl Loda {
             let b = self.bin_index(p, proj);
             let count = self.bin_counts[p * nb + b];
             let mass = (count + pseudo) / (self.bin_totals[p] + pseudo_bins);
-            terms.push(-mass.ln());
+            terms.push(mass);
         }
-        Ok(sum_like_numpy(&terms) / (self.n_projections as f64))
+        Ok(terms)
     }
 
     /// Compute per-feature attribution shares above the mean histogram entropy.

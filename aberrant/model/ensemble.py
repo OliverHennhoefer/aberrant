@@ -10,7 +10,7 @@ from contextlib import ExitStack, contextmanager
 from sys import maxsize
 from typing import Any, Literal, cast
 
-from aberrant._utils.backend import Backend
+from aberrant._utils.backend import SCORE_IS_STATE, Backend
 from aberrant._utils.validation import coerce_integer_count
 from aberrant.base._backend import BackendSupport
 from aberrant.base.model import BaseModel
@@ -179,10 +179,15 @@ class ScoreEnsemble(BackendSupport, BaseModel):
     def _member_scores(self, x: dict[str, float]) -> list[float | None]:
         if self._scored is not None and self._scored[0] == x:
             return self._scored[1]
-        return [
-            float(member.score_one(x)) if member.readiness.ready else None
-            for member in self.models
-        ]
+        # Even a one-bit difference can turn a tie into a different rank.
+        token = SCORE_IS_STATE.set(True)
+        try:
+            return [
+                float(member.score_one(x)) if member.readiness.ready else None
+                for member in self.models
+            ]
+        finally:
+            SCORE_IS_STATE.reset(token)
 
     def score_one(self, x: dict[str, float]) -> float:
         """The combined normalized score, or 0.0 before readiness."""

@@ -540,6 +540,14 @@ normalization in Rust. Each supplied detector keeps its own backend. The
 default `"auto"` uses Rust when installed, and `"python"` always uses
 the Python histories.
 
+A member score is part of the ensemble's learned state. A rounding difference
+can break a tie in a rank or be magnified in a low-variance window. For
+members using Rust, the ensemble therefore uses NumPy's tie order for
+`LocalOutlierFactor` and NumPy's vector logarithms for `LODA` and `RSHash`.
+Standalone scoring and feature attribution keep their usual rounding
+tolerance. To measure this path, run
+`python benchmarks/tooling.py --suites history`.
+
 Every member learns every event and must take the same kind of event. An
 event costs the members' own work plus O(M W) for M members and window W.
 When a member fails to learn, the members that support `learning_transaction`

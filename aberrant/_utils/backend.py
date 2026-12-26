@@ -12,6 +12,7 @@ from __future__ import annotations
 import functools
 import importlib
 import warnings
+from contextvars import ContextVar
 from types import ModuleType
 from typing import Literal
 
@@ -21,6 +22,10 @@ from aberrant import __version__
 
 Backend = Literal["auto", "python", "rust"]
 BACKENDS: tuple[Backend, ...] = ("auto", "python", "rust")
+
+# ScoreEnsemble learns a history of member scores. Keep that calculation
+# local to the call, including through pipelines and nested ensembles.
+SCORE_IS_STATE = ContextVar("score_is_state", default=False)
 
 
 def reduction_block() -> int:

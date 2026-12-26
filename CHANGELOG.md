@@ -103,6 +103,9 @@ Semantic Versioning.
 
 ### Changed
 
+- Keep the scores that enter `ScoreEnsemble` histories exact across
+  backends, including tied LOF neighborhoods and logarithms in LODA and
+  RSHash. Standalone scores can still differ by rounding.
 - `AnoEdgeL`, `ISCONNA` and `MIDAS` convert NumPy scalar decay factors to
   Python floats so score previews use the same precision as the sketch
   updates on both backends.
