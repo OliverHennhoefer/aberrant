@@ -73,20 +73,15 @@ def nonconformity(
         lo = forecast.quantile(lead, alpha / 2)
         hi = forecast.quantile(lead, 1 - alpha / 2)
         return max(lo - value, value - hi)
-    if rust is not None and type(forecast) is Forecast:
-        # A Forecast aligns its fields on the same leads. Look up both
-        # values once, leaving custom point/spread methods to their owners.
-        scale = forecast.scale if score == "scaled" else None
-        if scale is not None or score == "absolute":
-            index = forecast._index(lead)
-            error: float = rust.score_error(
-                value, forecast.mean[index], None if scale is None else scale[index]
-            )
-            return error
-    residual = abs(value - forecast.point(lead))
-    if score == "scaled":
-        return residual / _spread(forecast, lead)
-    return residual
+    if score == "absolute":
+        return abs(value - forecast.point(lead))
+    if rust is not None and type(forecast) is Forecast and forecast.scale is not None:
+        index = forecast._index(lead)
+        error: float = rust.score_error(
+            value, forecast.mean[index], forecast.scale[index]
+        )
+        return error
+    return abs(value - forecast.point(lead)) / _spread(forecast, lead)
 
 
 def interval(
@@ -131,16 +126,19 @@ def interval(
         if lo > hi:
             lo = hi = (lo + hi) / 2
         return lo, hi
-    if rust is not None and type(forecast) is Forecast and type(threshold) is float:
-        scale = forecast.scale if score == "scaled" else None
-        if scale is not None or score == "absolute":
+    width = 0.0 if threshold < 0.0 else threshold
+    if score == "scaled":
+        if (
+            rust is not None
+            and type(forecast) is Forecast
+            and type(threshold) is float
+            and forecast.scale is not None
+        ):
             index = forecast._index(lead)
             bounds: tuple[float, float] = rust.score_interval(
-                forecast.mean[index], None if scale is None else scale[index], threshold
+                forecast.mean[index], forecast.scale[index], threshold
             )
             return bounds
-    width = max(threshold, 0.0)
-    if score == "scaled":
         width *= _spread(forecast, lead)
     mean = forecast.point(lead)
     return mean - width, mean + width
