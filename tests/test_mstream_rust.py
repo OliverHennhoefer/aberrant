@@ -71,7 +71,8 @@ def test_projection_cancellation_picks_the_same_bucket():
         assert rs._export_state() == py._export_state()
 
 
-def test_failed_sign_resolution_precedes_rollover_and_bound_changes(monkeypatch):
+@pytest.mark.parametrize("error", [ValueError, MemoryError, KeyboardInterrupt])
+def test_failed_sign_resolution_precedes_rollover_and_bound_changes(monkeypatch, error):
     model = MStream(n_hashes=1, sketch_width=2, backend="rust", seed=0)
     model.learn_one({"a": 0.0, "b": 0.0})
     state = model._export_state()
@@ -79,13 +80,16 @@ def test_failed_sign_resolution_precedes_rollover_and_bound_changes(monkeypatch)
     model._import_state(state)
     saved = pickle.dumps(model)
 
+    failure = error("projection failed")
+
     def fail(*args):
-        raise ValueError("projection failed")
+        raise failure
 
     monkeypatch.setattr(np, "einsum", fail)
     for operation in (model.score_one, model.learn_one):
-        with pytest.raises(ValueError, match="projection"):
+        with pytest.raises(error) as caught:
             operation({"a": 1.0, "b": 1.0})
+        assert caught.value is failure
         assert pickle.dumps(model) == saved
 
 

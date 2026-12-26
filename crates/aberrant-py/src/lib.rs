@@ -2118,16 +2118,25 @@ mod aberrant_rs {
     }
 
     fn mstream_error(error: mstream::MStreamError) -> PyErr {
+        if let mstream::MStreamError::Projection(source) = error {
+            return match source.downcast::<PyErr>() {
+                Ok(original) => *original,
+                Err(other) => PyValueError::new_err(other.to_string()),
+            };
+        }
         PyValueError::new_err(error.to_string())
     }
 
     fn projection(row: &[f64], values: &[f64]) -> Result<f64, mstream::MStreamError> {
         Python::attach(|py| {
-            py.import("numpy")?
-                .call_method1("einsum", ("i,i->", row, values))?
+            py.import(pyo3::intern!(py, "numpy"))?
+                .call_method1(
+                    pyo3::intern!(py, "einsum"),
+                    (pyo3::intern!(py, "i,i->"), row, values),
+                )?
                 .extract::<f64>()
         })
-        .map_err(|_| mstream::MStreamError::InvalidState("cannot resolve MStream projection"))
+        .map_err(|error| mstream::MStreamError::Projection(error.into()))
     }
 
     /// Rust port of `aberrant.model.sketch.MStream`.
