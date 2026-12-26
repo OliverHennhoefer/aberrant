@@ -182,3 +182,41 @@ def test_noncontiguous_gradients_and_float32_range():
     with pytest.raises(OverflowError):
         rs.tensor_input_f32(np.asarray([1.0, 1e280]), out)
     np.testing.assert_array_equal(out, [-1.0, -1.0])
+
+
+def test_kitnet_legacy_checkpoint_aligns_subnetwork_backends():
+    pytest.importorskip("aberrant_rs")
+    model = OnlineAutoencoderEnsemble(
+        max_ae_size=2,
+        feature_map_warm_up=4,
+        detector_warm_up=2,
+        seed=5,
+        backend="python",
+    )
+    for i in range(6):
+        model.learn_one({"a": float(i), "b": float(i * 2), "c": float(i * 3)})
+    state = model.__getstate__()
+    state.pop("backend", None)
+    restored = OnlineAutoencoderEnsemble.__new__(OnlineAutoencoderEnsemble)
+    restored.__setstate__(state)
+    assert restored.active_backend == "rust"
+    assert restored.rng.active_backend == "rust"
+    assert all(ae.rng.active_backend == "rust" for ae in restored._ensemble)
+    assert restored._output_ae is not None
+    assert restored._output_ae.rng.active_backend == "rust"
+
+
+def test_autoencoder_large_tensor_finite_check_uses_torch_path():
+    pytest.importorskip("aberrant_rs")
+    torch = pytest.importorskip("torch")
+    net = deep.VanillaAutoencoder(input_size=2, seed=1)
+    model = deep.Autoencoder(
+        model=net,
+        optimizer=torch.optim.SGD(net.parameters(), lr=0.01),
+        criterion=torch.nn.MSELoss(),
+        backend="rust",
+    )
+    large = torch.ones(2048, dtype=torch.float32)
+    assert model._finite(large)
+    large[-1] = float("nan")
+    assert not model._finite(large)

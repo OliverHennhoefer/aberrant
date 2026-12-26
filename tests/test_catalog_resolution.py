@@ -54,7 +54,7 @@ def test_each_component_occurrence_resolves_once(monkeypatch, operation):
         resolved.build()
         assert (
             resolved.fingerprint
-            == "9b0769721e313c6e2fba1815dd29ab46a1e25b9d9c453df1bff8e3708a22c6b2"
+            == "4deb6d7d58961f8b818ffa73e98a53e33a54a0dd3a88a961282512397e34292b"
         )
     else:
         config.build()
@@ -138,19 +138,39 @@ def test_runtime_values_remain_buildable_but_cannot_be_fingerprinted():
 @pytest.mark.parametrize(
     ("config", "fingerprint"),
     [
-        (example(), "9b0769721e313c6e2fba1815dd29ab46a1e25b9d9c453df1bff8e3708a22c6b2"),
+        (example(), "4deb6d7d58961f8b818ffa73e98a53e33a54a0dd3a88a961282512397e34292b"),
         (
             DetectorConfig(
                 ComponentConfig("moving_zscore", {"window_size": 8}),
                 (ComponentConfig("min_max_scaler", {"feature_range": [0, 1]}),),
             ),
-            "05af35aff199727cafc98456cb31c0a357d18bbc77715e15efa17e3fc9ea454a",
+            "0b63cd9d5255d483b116e3c503685b379c707d7ba8780eb2e548905ad0f50283",
         ),
     ],
 )
 def test_canonical_fingerprints_are_unchanged(config, fingerprint):
     assert config.fingerprint() == fingerprint
     assert config.resolve().fingerprint == fingerprint
+
+
+def test_canonical_fingerprint_ignores_backend():
+    base = DetectorConfig(
+        ComponentConfig("moving_zscore", {"window_size": 8}),
+        (ComponentConfig("min_max_scaler", {"feature_range": [0, 1]}),),
+    )
+    explicit_python = DetectorConfig(
+        ComponentConfig("moving_zscore", {"window_size": 8, "backend": "python"}),
+        (
+            ComponentConfig(
+                "min_max_scaler", {"feature_range": [0, 1], "backend": "python"}
+            ),
+        ),
+    )
+    assert explicit_python.fingerprint() == base.fingerprint()
+    assert explicit_python.normalized().model.params["backend"] == "python"
+    built = explicit_python.normalized().build()
+    assert built._prefix[0].backend == "python"
+    assert built._terminal.backend == "python"
 
 
 class AnnotatedParameters:
