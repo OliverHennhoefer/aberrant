@@ -137,3 +137,29 @@ def test_deseasonalize_can_continue_python_length_counters():
     native = Deseasonalize(season_length=2, backend="rust")
     assert native.valid_state(state)
     assert native.step(state, 4.0) == reference.step(state, 4.0)
+
+    for component in (native, reference):
+        component._states["x"] = state
+        component._seen["x"] = count
+        component.learn_one({"x": 4.0})
+    assert native._states == reference._states
+    assert native.transform_one({"x": 4.0}) == reference.transform_one({"x": 4.0})
+
+
+@pytest.mark.parametrize(
+    ("cls", "params"),
+    [
+        (Lags, {"lags": [1, 2**150]}),
+        (Deseasonalize, {"season_length": 2, "memory": 2**150}),
+    ],
+)
+def test_configuration_beyond_native_integer_limits(cls, params):
+    pytest.importorskip("aberrant_rs")
+    native = cls(backend="rust", **params)
+    reference = cls(backend="python", **params)
+    for x in (2.0, 3.0, 5.0, 8.0):
+        event = {"x": x}
+        native.learn_one(event)
+        reference.learn_one(event)
+        assert native.transform_one(event) == reference.transform_one(event)
+        assert native._states == reference._states
