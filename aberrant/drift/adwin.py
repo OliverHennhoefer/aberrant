@@ -1,12 +1,16 @@
 """ADWIN (ADaptive WINdowing) drift detector."""
 
 import math
+import sys
+from typing import Any
 
+from aberrant._utils.backend import Backend
 from aberrant._utils.validation import coerce_integer_count
+from aberrant.base._backend import BackendSupport
 from aberrant.drift.base import BaseDriftDetector, _finite_observation
 
 
-class ADWIN(BaseDriftDetector):
+class ADWIN(BackendSupport, BaseDriftDetector):
     """
     ADWIN (ADaptive WINdowing) drift detector.
 
@@ -19,6 +23,7 @@ class ADWIN(BaseDriftDetector):
     significance testing.
 
     Args:
+        backend: Select Python, require Rust, or use Rust when installed (auto).
         delta: Significance level for drift detection. Lower values make
             the detector more conservative. Default is 0.002.
         clock: How often to check for drift (every `clock` samples).
@@ -62,6 +67,7 @@ class ADWIN(BaseDriftDetector):
         min_window_length: int = 5,
         warm_up: int = 10,
         max_window_size: int | None = None,
+        backend: Backend = "auto",
     ) -> None:
         if not 0 < delta < 1:
             raise ValueError("delta must be in (0, 1)")
@@ -86,16 +92,18 @@ class ADWIN(BaseDriftDetector):
         self.min_window_length = min_window_length
         self.warm_up = warm_up
         self.max_window_size = max_window_size
+        self._init_backend(backend)
 
         self._reset_state()
 
     def _reset_state(self) -> None:
         """Initialize or reset internal state."""
+        self._native = self._new_histogram()
         # Bucket structure: list of levels, each level has buckets
         # Each bucket stores (count, sum, variance_sum)
-        self._bucket_count: list[int] = []  # Number of buckets at each level
-        self._bucket_sum: list[list[float]] = []  # Sum at each bucket
-        self._bucket_variance: list[list[float]] = []  # Variance contribution
+        self._counts: list[int] = []  # Number of buckets at each level
+        self._sums: list[list[float]] = []  # Sum at each bucket
+        self._variances: list[list[float]] = []  # Variance contribution
 
         self._total: float = 0.0  # Total sum of all elements
         self._variance: float = 0.0  # Total variance
@@ -103,6 +111,62 @@ class ADWIN(BaseDriftDetector):
         self._n_detections: int = 0
         self._drift_detected: bool = False
         self._samples_since_reset: int = 0
+
+    def _new_histogram(self) -> Any:
+        if self._rust is None:
+            return None
+        # A limit beyond Python's address space can never bind.
+        capacity = self.max_window_size
+        return self._rust.AdwinBuckets(
+            min(self.max_buckets, sys.maxsize),
+            None if capacity is None else min(capacity, sys.maxsize),
+        )
+
+    @property
+    def _bucket_count(self) -> list[int]:
+        if self._native is None:
+            return self._counts
+        return list(self._native.counts())
+
+    @property
+    def _bucket_sum(self) -> list[list[float]]:
+        if self._native is None:
+            return self._sums
+        return [[total for total, _ in row] for row in self._native.buckets()]
+
+    @property
+    def _bucket_variance(self) -> list[list[float]]:
+        if self._native is None:
+            return self._variances
+        return [[m2 for _, m2 in row] for row in self._native.buckets()]
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = super().__getstate__()
+        for key in ("_counts", "_sums", "_variances", "_native"):
+            state.pop(key)
+        state["_bucket_count"] = self._bucket_count
+        state["_bucket_sum"] = self._bucket_sum
+        state["_bucket_variance"] = self._bucket_variance
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        props = state.copy()
+        counts = props.pop("_bucket_count")
+        sums = props.pop("_bucket_sum")
+        variances = props.pop("_bucket_variance")
+        super().__setstate__(props)
+        self._native = self._new_histogram()
+        if self._native is None:
+            self._counts, self._sums, self._variances = counts, sums, variances
+        else:
+            rows = [
+                list(zip(totals, moments, strict=True))
+                for totals, moments in zip(sums, variances, strict=True)
+            ]
+            if [len(row) for row in rows] != counts:
+                raise ValueError("invalid ADWIN bucket counts")
+            self._native.restore(rows, (self._width, self._total, self._variance))
+            self._counts, self._sums, self._variances = [], [], []
 
     def _soft_reset(self) -> None:
         """Reset detector state but preserve n_detections counter."""
@@ -147,7 +211,7 @@ class ADWIN(BaseDriftDetector):
             x: The observed value.
 
         Returns:
-            self: Returns self for method chaining.
+            Whether the current observation signalled drift.
         """
         x = _finite_observation(x)
 
@@ -156,13 +220,32 @@ class ADWIN(BaseDriftDetector):
             self._soft_reset()
         self._drift_detected = False
         self._samples_since_reset += 1
+        if self._native is not None:
+            check = (
+                self._samples_since_reset % self.clock == 0
+                and self._samples_since_reset > self.warm_up
+            )
+            try:
+                state, detected = self._native.update(
+                    x, check, min(self.min_window_length, sys.maxsize), self.delta
+                )
+            except (ArithmeticError, ValueError):
+                # The reference admits the observation before checking for
+                # overflow in compression or a cut.
+                self._width, self._total, self._variance = self._native.moments()
+                raise
+            self._width, self._total, self._variance = state
+            self._drift_detected = bool(detected)
+            if self._drift_detected:
+                self._n_detections += 1
+            return self._drift_detected
 
         if self.max_window_size is not None:
             while self._width >= self.max_window_size:
                 # Remove a complete oldest bucket to preserve its exact moments.
                 # Expire before insertion so compression cannot merge the new
                 # observation into one oversized bucket and discard it as well.
-                self._remove_oldest(2 ** (len(self._bucket_count) - 1))
+                self._remove_oldest(2 ** (len(self._counts) - 1))
 
         # Add new element to the window
         self._insert_element(x)
@@ -186,14 +269,14 @@ class ADWIN(BaseDriftDetector):
             self._variance += (x - old_mean) * (x - new_mean)
 
         # Add element as a new bucket at level 0
-        if len(self._bucket_count) == 0:
-            self._bucket_count.append(0)
-            self._bucket_sum.append([])
-            self._bucket_variance.append([])
+        if len(self._counts) == 0:
+            self._counts.append(0)
+            self._sums.append([])
+            self._variances.append([])
 
-        self._bucket_count[0] += 1
-        self._bucket_sum[0].append(x)
-        self._bucket_variance[0].append(0.0)
+        self._counts[0] += 1
+        self._sums[0].append(x)
+        self._variances[0].append(0.0)
 
         # Compress buckets if needed
         self._compress_buckets()
@@ -201,25 +284,25 @@ class ADWIN(BaseDriftDetector):
     def _compress_buckets(self) -> None:
         """Compress buckets when a level exceeds max_buckets."""
         level = 0
-        while level < len(self._bucket_count):
-            if self._bucket_count[level] <= self.max_buckets:
+        while level < len(self._counts):
+            if self._counts[level] <= self.max_buckets:
                 break
 
             # Ensure next level exists
-            if level + 1 >= len(self._bucket_count):
-                self._bucket_count.append(0)
-                self._bucket_sum.append([])
-                self._bucket_variance.append([])
+            if level + 1 >= len(self._counts):
+                self._counts.append(0)
+                self._sums.append([])
+                self._variances.append([])
 
             # Merge two oldest buckets into one at next level
             n1 = 2**level
             n2 = 2**level
 
             # Get the two oldest buckets at this level
-            s1 = self._bucket_sum[level][0]
-            s2 = self._bucket_sum[level][1]
-            v1 = self._bucket_variance[level][0]
-            v2 = self._bucket_variance[level][1]
+            s1 = self._sums[level][0]
+            s2 = self._sums[level][1]
+            v1 = self._variances[level][0]
+            v2 = self._variances[level][1]
 
             # Compute merged bucket statistics
             merged_sum = s1 + s2
@@ -228,14 +311,14 @@ class ADWIN(BaseDriftDetector):
             merged_var = v1 + v2 + n1 * n2 * (mean1 - mean2) ** 2 / (n1 + n2)
 
             # Remove two oldest buckets from current level
-            del self._bucket_sum[level][:2]
-            del self._bucket_variance[level][:2]
-            self._bucket_count[level] -= 2
+            del self._sums[level][:2]
+            del self._variances[level][:2]
+            self._counts[level] -= 2
 
             # Add merged bucket to next level
-            self._bucket_sum[level + 1].append(merged_sum)
-            self._bucket_variance[level + 1].append(merged_var)
-            self._bucket_count[level + 1] += 1
+            self._sums[level + 1].append(merged_sum)
+            self._variances[level + 1].append(merged_var)
+            self._counts[level + 1] += 1
 
             level += 1
 
@@ -255,11 +338,11 @@ class ADWIN(BaseDriftDetector):
         log_term = math.log(2 / delta_prime)
 
         # Iterate through buckets from newest to oldest
-        for level in range(len(self._bucket_count)):
+        for level in range(len(self._counts)):
             bucket_size = 2**level
-            for i in range(self._bucket_count[level] - 1, -1, -1):
+            for i in range(self._counts[level] - 1, -1, -1):
                 n0 += bucket_size
-                sum0 += self._bucket_sum[level][i]
+                sum0 += self._sums[level][i]
 
                 n1 = self._width - n0
                 if n0 < self.min_window_length or n1 < self.min_window_length:
@@ -283,6 +366,10 @@ class ADWIN(BaseDriftDetector):
 
     def _remove_oldest(self, count: int) -> None:
         """Remove the oldest `count` elements from the window."""
+        if self._native is not None:
+            state = self._native.remove(min(max(count, 0), self._width))
+            self._width, self._total, self._variance = state
+            return
         original_total = self._total
         original_variance = self._variance
         original_width = self._width
@@ -291,14 +378,12 @@ class ADWIN(BaseDriftDetector):
         removed_count = 0
 
         # Remove from highest levels (oldest data) first
-        for level in range(len(self._bucket_count) - 1, -1, -1):
+        for level in range(len(self._counts) - 1, -1, -1):
             bucket_size = 2**level
-            while (
-                self._bucket_count[level] > 0 and removed_count + bucket_size <= count
-            ):
+            while self._counts[level] > 0 and removed_count + bucket_size <= count:
                 # Remove oldest bucket at this level
-                bucket_sum = self._bucket_sum[level][0]
-                bucket_variance = self._bucket_variance[level][0]
+                bucket_sum = self._sums[level][0]
+                bucket_variance = self._variances[level][0]
                 if removed_count > 0:
                     removed_mean = removed_sum / removed_count
                     bucket_mean = bucket_sum / bucket_size
@@ -312,9 +397,9 @@ class ADWIN(BaseDriftDetector):
                 removed_variance += bucket_variance
                 removed_count += bucket_size
 
-                del self._bucket_sum[level][0]
-                del self._bucket_variance[level][0]
-                self._bucket_count[level] -= 1
+                del self._sums[level][0]
+                del self._variances[level][0]
+                self._counts[level] -= 1
 
         self._total = original_total - removed_sum
         self._width = original_width - removed_count
@@ -335,7 +420,7 @@ class ADWIN(BaseDriftDetector):
         else:
             self._variance = 0.0
 
-        while self._bucket_count and self._bucket_count[-1] == 0:
-            self._bucket_count.pop()
-            self._bucket_sum.pop()
-            self._bucket_variance.pop()
+        while self._counts and self._counts[-1] == 0:
+            self._counts.pop()
+            self._sums.pop()
+            self._variances.pop()

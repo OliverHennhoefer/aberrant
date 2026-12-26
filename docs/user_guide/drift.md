@@ -18,6 +18,26 @@ what a drift signal means. Monitoring a model score can reveal a changed score
 distribution, but cannot by itself distinguish data drift, model degradation,
 upstream schema changes, or a genuine rise in anomalies.
 
+## Selecting the implementation
+
+All four drift detectors accept `backend="auto"` (the default), `"python"`
+or `"rust"`. With `aberrant[rust]` installed, `"auto"` uses Rust for ADWIN
+buckets and cuts, KSWIN sampling and exact probabilities, and the CUSUM
+and Page-Hinkley running statistics. `active_backend` reports the choice.
+With `"auto"` you can restore a checkpoint in either installation, including
+the position in KSWIN's seeded stream. A forced Rust backend requires the
+matching extension when loading a checkpoint too.
+
+```python
+from aberrant.drift import KSWIN
+
+detector = KSWIN(seed=42, backend="python")
+assert detector.active_backend == "python"
+```
+
+Run `python benchmarks/tooling.py --suites drift` with the extension
+installed to compare update rates and the full sequence of drift signals.
+
 ## Detector contracts
 
 | Detector | Change signal | State and test cadence | Direction |

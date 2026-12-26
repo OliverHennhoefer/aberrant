@@ -3,6 +3,10 @@
 from typing import Any, Self, final
 
 __all__ = [
+    "AdwinBuckets",
+    "ks_two_sample",
+    "cusum_step",
+    "page_step",
     "residual_score",
     "score_error",
     "quantile_score",
@@ -709,3 +713,36 @@ def holt_update(
     value: float | None,
     rates: tuple[float, float, float],
 ) -> tuple[float, float, float]: ...
+
+@final
+class AdwinBuckets:
+    def __new__(cls, limit: int, capacity: int | None) -> Self: ...
+    def buckets(self) -> list[list[tuple[float, float]]]: ...
+    def moments(self) -> tuple[int, float, float]: ...
+    def counts(self) -> list[int]: ...
+    def restore(
+        self, rows: list[list[tuple[float, float]]], state: tuple[int, float, float]
+    ) -> None: ...
+    def remove(self, count: int) -> tuple[int, float, float]: ...
+    def update(
+        self, x: float, check: bool, minimum: int, delta: float
+    ) -> tuple[tuple[int, float, float], bool]: ...
+
+def ks_two_sample(first: list[float], second: list[float]) -> tuple[float, float]: ...
+def cusum_step(
+    x: float,
+    reference: float,
+    deviation: float,
+    allowance: float,
+    upper: float,
+    lower: float,
+) -> tuple[float, float]: ...
+def page_step(
+    state: tuple[float, float, float, float, float],
+    x: float,
+    n: float,
+    alpha: float,
+    delta: float,
+    threshold: float,
+    mode: str,
+) -> tuple[tuple[float, float, float, float, float], bool]: ...
