@@ -4,7 +4,6 @@
 
 use crate::transform::event;
 use aberrant_core::features;
-use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyFloat, PyFrozenSet, PyInt, PyString, PyTuple};
 
@@ -86,12 +85,15 @@ fn calendar_features<'py>(
     time_key: &Bound<'py, PyString>,
     date: (i32, usize, u32, u32),
     seconds: f64,
-    cycles: Vec<String>,
+    cycles: Vec<Bound<'py, PyString>>,
 ) -> PyResult<Row<'py>> {
     let Ok(row) = x.cast_exact::<PyDict>() else {
         return Ok(None);
     };
-    let Ok(prefix) = time_key.extract::<String>() else {
+    if !row.contains(time_key)? {
+        return Ok(None);
+    }
+    let Ok(prefix) = time_key.to_str() else {
         return Ok(None);
     };
     let (year, month, day, weekday) = date;
@@ -101,7 +103,8 @@ fn calendar_features<'py>(
     let out = row.copy()?;
     out.del_item(time_key)?;
     for cycle in cycles {
-        let i = match cycle.as_str() {
+        let cycle = cycle.to_str()?;
+        let i = match cycle {
             "day" => 0,
             "week" => 1,
             "year" => 2,
@@ -226,14 +229,14 @@ fn imputer_fill<'py>(
     Ok(out)
 }
 
-// None and NaN mean missing. Nonstandard values take the original conversion
-// path, including arbitrary precision integer-valued floats.
-fn category<'py>(value: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyString>>> {
+// None and NaN are missing. Err(()) asks Python to coerce nonstandard
+// categories, including arbitrary precision integer-valued floats.
+fn category<'py>(value: &Bound<'py, PyAny>) -> Result<Option<Bound<'py, PyString>>, ()> {
     if value.is_none() {
         return Ok(None);
     }
     if value.is_exact_instance_of::<PyString>() || value.is_exact_instance_of::<PyInt>() {
-        return value.str().map(Some);
+        return value.str().map(Some).map_err(|_| ());
     }
     if let Ok(number) = value.cast_exact::<PyFloat>() {
         let v = number.value();
@@ -244,7 +247,7 @@ fn category<'py>(value: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyStri
             return Ok(Some(PyString::new(value.py(), &(v as i64).to_string())));
         }
     }
-    Err(PyValueError::new_err("use Python category coercion"))
+    Err(())
 }
 
 #[pyfunction]
@@ -321,14 +324,16 @@ fn frequencies<'py>(
     counts: &Bound<'py, PyDict>,
     totals: &Bound<'py, PyDict>,
 ) -> PyResult<Row<'py>> {
-    let Some(observed) = observed_categories(x, counts)? else {
+    let Ok(data) = x.cast_exact::<PyDict>() else {
         return Ok(None);
     };
     let out = PyDict::new(x.py());
-    let data = x.cast::<PyDict>()?;
     for (name, value) in data {
         if let Some(mapping) = counts.get_item(&name)? {
-            let Some(label) = observed.get_item(&name)? else {
+            let Ok(label) = category(&value) else {
+                return Ok(None);
+            };
+            let Some(label) = label else {
                 out.set_item(name, f64::NAN)?;
                 continue;
             };

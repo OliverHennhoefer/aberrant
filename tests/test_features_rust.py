@@ -115,6 +115,14 @@ def test_calendar_leap_centuries_and_subsecond_timestamps(zone):
         native.transform_one({"t": 1.0, "t_week_sin": 0.0})
 
 
+def test_calendar_falls_back_on_missing_keys_and_impossible_dates():
+    rs = pytest.importorskip("aberrant_rs")
+    assert rs.calendar_features({}, "t", (2000, 2, 29, 1), 0.0, ["year"]) is None
+    row = {"t": 1.0}
+    assert rs.calendar_features(row, "t", (1900, 2, 29, 3), 0.0, ["year"]) is None
+    assert row == {"t": 1.0}
+
+
 @pytest.mark.parametrize(("cls", "params"), _CATEGORICAL)
 def test_unknown_missing_evicted_and_large_categories(cls, params, monkeypatch):
     pytest.importorskip("aberrant_rs")

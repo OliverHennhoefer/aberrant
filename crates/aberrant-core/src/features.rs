@@ -18,16 +18,17 @@ pub fn imputed_mean(old: f64, value: f64, next_count: u64) -> f64 {
 /// Weekdays start at Monday zero. Gregorian day-of-year is zero based.
 #[must_use]
 pub fn phases(year: i32, month: usize, day: u32, weekday: u32, seconds: f64) -> Option<[f64; 3]> {
-    const START: [u32; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+    const START: [u32; 13] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334, 365];
     let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || weekday >= 7
-        || !(0.0..86400.0).contains(&seconds)
-    {
+    if !(1..=12).contains(&month) || weekday >= 7 || !(0.0..86400.0).contains(&seconds) {
         return None;
     }
-    let yday = START[month - 1] + day - 1 + u32::from(leap && month > 2);
+    let start = START[month - 1];
+    let days = START[month] - start + u32::from(leap && month == 2);
+    if !(1..=days).contains(&day) {
+        return None;
+    }
+    let yday = start + day - 1 + u32::from(leap && month > 2);
     let time = seconds / 86400.;
     Some([
         time,
@@ -52,6 +53,11 @@ mod tests {
         assert_eq!(phases_for(1900).to_bits(), (59.5_f64 / 365.).to_bits());
         assert_eq!(phases_for(2000).to_bits(), (60.5_f64 / 366.).to_bits());
         assert!(phases(1900, 13, 1, 0, 0.).is_none());
+        assert!(phases(1900, 2, 29, 0, 0.).is_none());
+        assert!(phases(2000, 2, 29, 0, 0.).is_some());
+        assert!(phases(2000, 2, 30, 0, 0.).is_none());
+        assert!(phases(2000, 4, 31, 0, 0.).is_none());
+        assert!(phases(2000, 12, 31, 0, 0.).is_some());
     }
     #[test]
     fn log_and_mean() {
