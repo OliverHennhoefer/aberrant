@@ -115,6 +115,9 @@ impl Calibration {
 /// Conformal order statistic with one extra place for an unseen score.
 #[must_use]
 pub fn conformal_quantile(window: &[f64], beta: f64) -> f64 {
+    if beta.is_nan() {
+        return f64::NAN;
+    }
     if beta <= 0. {
         return f64::NEG_INFINITY;
     }

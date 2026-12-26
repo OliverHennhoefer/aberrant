@@ -177,7 +177,10 @@ impl Peaks {
         let sorted = &self.state.ordered;
         let start = sorted.partition_point(|&x| x <= threshold);
         let n = sorted.len();
-        if n - start < self.min_excesses || alpha * n as f64 / (n - start) as f64 >= 1. {
+        if n - start < self.min_excesses
+            || !alpha.is_finite()
+            || alpha * n as f64 / (n - start) as f64 >= 1.
+        {
             return None;
         }
         Some((

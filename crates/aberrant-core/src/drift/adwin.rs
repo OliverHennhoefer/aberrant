@@ -119,7 +119,10 @@ impl Window {
     pub fn insert(&mut self, value: f64) -> Result<(), &'static str> {
         if let Some(max) = self.capacity {
             while self.width >= max {
-                self.remove(1_usize << (self.levels.len() - 1))?;
+                let Some(top) = self.levels.len().checked_sub(1) else {
+                    return Err("invalid ADWIN state");
+                };
+                self.remove(1_usize << top)?;
             }
         }
         self.width = self.width.checked_add(1).ok_or("ADWIN width overflow")?;
@@ -202,9 +205,10 @@ impl Window {
         let mut sum = 0.;
         let mut m2 = 0.;
         let mut removed = 0;
-        for (level, row) in self.levels.iter_mut().enumerate().rev() {
+        let mut pops = vec![0_usize; self.levels.len()];
+        for (level, row) in self.levels.iter().enumerate().rev() {
             let size = 1_usize << level;
-            while let Some(&bucket) = row.front() {
+            for &bucket in row {
                 if size > count - removed {
                     break;
                 }
@@ -216,19 +220,27 @@ impl Window {
                 sum += bucket.sum;
                 m2 += bucket.m2;
                 removed += size;
-                row.pop_front();
+                pops[level] += 1;
             }
         }
         let original = self.width;
-        self.width -= removed;
-        self.total -= sum;
-        if self.width > 0 && removed > 0 {
-            let diff = sum / removed as f64 - self.total / self.width as f64;
-            let between = (removed as f64) * (self.width as f64) * square(diff)? / original as f64;
-            self.variance = (self.variance - m2 - between).max(0.0);
+        let width = original - removed;
+        let total = self.total - sum;
+        let variance = if width > 0 && removed > 0 {
+            let diff = sum / removed as f64 - total / width as f64;
+            let between = (removed as f64) * (width as f64) * square(diff)? / original as f64;
+            (self.variance - m2 - between).max(0.0)
         } else {
-            self.variance = 0.;
+            0.
+        };
+        for (row, take) in self.levels.iter_mut().zip(pops) {
+            if take > 0 {
+                row.drain(..take);
+            }
         }
+        self.width = width;
+        self.total = total;
+        self.variance = variance;
         while self.levels.last().is_some_and(VecDeque::is_empty) {
             self.levels.pop();
         }
@@ -259,5 +271,23 @@ mod tests {
             }
         }
         panic!("no detected change");
+    }
+
+    #[test]
+    fn remove_overflow_preserves_window_state() {
+        let mut window = Window::new(4, Some(4)).unwrap();
+        window
+            .restore(
+                vec![vec![(1e200, 0.0), (-1e200, 0.0), (0.0, 0.0)]],
+                (3, 0.0, 0.0),
+            )
+            .unwrap();
+        let before_moments = window.moments();
+        let before_buckets = window.buckets();
+        assert!(window.remove(2).is_err());
+        assert_eq!(window.moments(), before_moments);
+        assert_eq!(window.buckets(), before_buckets);
+        // Removing a single bucket does not combine means across the huge jump.
+        assert!(window.insert(0.0).is_ok());
     }
 }
