@@ -1,5 +1,6 @@
 //! Arithmetic shared by residual detectors, forecasting and calibration.
 
+pub mod regression;
 pub mod seasonal;
 
 /// Absolute or scale-normalized error and the corresponding signed residual.

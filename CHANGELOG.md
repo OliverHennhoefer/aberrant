@@ -9,6 +9,9 @@ Semantic Versioning.
 
 ### Added
 
+- Optional Rust updates for `RLSRegressor`, `RandomFourierRegressor`,
+  `SGDRegressor`, `PassiveAggressiveRegressor` and `KNNRegressor`. The
+  component benchmarks now measure predict-then-learn regression streams.
 - Optional Rust feature selection, validation, imputation, signed logs,
   calendar cycles, one-hot encoding and category frequencies. All 20
   built-in transformers now support backend selection.

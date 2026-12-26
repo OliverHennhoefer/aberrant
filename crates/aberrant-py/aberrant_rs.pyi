@@ -3,6 +3,11 @@
 from typing import Any, Self, final
 
 __all__ = [
+    "regression_scale",
+    "rls_reduce",
+    "rls_finish",
+    "pa_step",
+    "sgd_step",
     "copy_features",
     "select_features",
     "rename_features",
@@ -850,3 +855,24 @@ def observed_categories(x: Any, names: Any) -> dict[str, str] | None: ...
 def frequencies(
     x: Any, counts: Any, totals: dict[str, int]
 ) -> dict[str, float] | None: ...
+def regression_scale(values: Any, center: Any, spread: Any, out: Any) -> None: ...
+def rls_reduce(matrix: Any, gain: Any, projected: Any, out: Any) -> None: ...
+def rls_finish(
+    matrix: Any, reduced: Any, gain: Any, forgetting: float, weights: Any
+) -> None: ...
+def pa_step(
+    weights: Any,
+    design: Any,
+    error: float,
+    norm_squared: float,
+    options: tuple[float, float],
+    out: Any,
+) -> None: ...
+def sgd_step(
+    weights: Any,
+    squares: Any,
+    design: Any,
+    error: float,
+    options: tuple[float, float, float],
+    out: tuple[Any, Any],
+) -> None: ...

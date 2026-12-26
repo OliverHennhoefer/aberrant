@@ -7,9 +7,10 @@ from typing import Any
 
 import numpy as np
 
+from aberrant._utils.backend import Backend, reduction_block
 from aberrant._utils.validation import coerce_finite_number, coerce_integer_count
 from aberrant.forecast._regression import ScaledRegressor, seeded_rng
-from aberrant.forecast.linear import rls_update
+from aberrant.forecast.linear import rls_update, with_intercept
 
 
 def _positive(value: object, label: str) -> float:
@@ -38,6 +39,7 @@ class RandomFourierRegressor(ScaledRegressor):
     the same.
 
     Args:
+        backend: Select Python, require Rust, or use Rust when installed (auto).
         n_components: Number of random features ``D``, at least 1.
         length_scale: Positive kernel length scale, in standard deviations of
             the covariates. Smaller values fit sharper bends.
@@ -86,15 +88,16 @@ class RandomFourierRegressor(ScaledRegressor):
         residual_alpha: float = 0.05,
         min_scale: float = 1e-6,
         seed: int | None = None,
+        backend: Backend = "auto",
     ) -> None:
         self.n_components = coerce_integer_count(n_components, label="n_components")
         self._scale = math.sqrt(2 / self.n_components)
         self.length_scale = _positive(length_scale, "length_scale")
         self.forgetting = _forgetting(forgetting)
         self.delta = _positive(delta, "delta")
-        self._init_scaling(warm_up, residual_alpha, min_scale)
+        self._init_scaling(warm_up, residual_alpha, min_scale, backend)
         self.seed = seed
-        seeded_rng(seed)
+        seeded_rng(seed, backend)
         self._reset_state()
 
     def _reset_model(self) -> None:
@@ -104,7 +107,7 @@ class RandomFourierRegressor(ScaledRegressor):
         self._covariance = np.zeros((0, 0))
 
     def _start(self, features: int) -> None:
-        rng = seeded_rng(self.seed)
+        rng = seeded_rng(self.seed, self.backend)
         self._frequencies = rng.normal(
             0.0, 1.0 / self.length_scale, size=(self.n_components, features)
         )
@@ -125,7 +128,7 @@ class RandomFourierRegressor(ScaledRegressor):
 
     def _learned(self, z: np.ndarray, target: float) -> dict[str, Any]:
         _, weights, covariance = rls_update(
-            self._weights, self._covariance, z, target, self.forgetting
+            self._weights, self._covariance, z, target, self.forgetting, rust=self._rust
         )
         return {"_weights": weights, "_covariance": covariance}
 
@@ -140,6 +143,7 @@ class PassiveAggressiveRegressor(ScaledRegressor):
     ``epsilon`` is in standard deviations of the target.
 
     Args:
+        backend: Select Python, require Rust, or use Rust when installed (auto).
         C: Positive aggressiveness; smaller values change the weights less
             per event and average out noise.
         epsilon: Error, in target standard deviations, that needs no update,
@@ -168,12 +172,13 @@ class PassiveAggressiveRegressor(ScaledRegressor):
         warm_up: int = 32,
         residual_alpha: float = 0.05,
         min_scale: float = 1e-6,
+        backend: Backend = "auto",
     ) -> None:
         self.C = _positive(C, "C")
         self.epsilon = coerce_finite_number(epsilon, label="epsilon")
         if self.epsilon < 0:
             raise ValueError("epsilon must be non-negative")
-        self._init_scaling(warm_up, residual_alpha, min_scale)
+        self._init_scaling(warm_up, residual_alpha, min_scale, backend)
         self._reset_state()
 
     def _reset_model(self) -> None:
@@ -186,8 +191,19 @@ class PassiveAggressiveRegressor(ScaledRegressor):
         return float(self._weights[:-1] @ z + self._weights[-1])
 
     def _learned(self, z: np.ndarray, target: float) -> dict[str, Any]:
-        design = np.append(z, 1.0)
+        design = with_intercept(z) if self._rust is not None else np.append(z, 1.0)
         error = target - float(self._weights @ design)
+        if self._rust is not None:
+            updated = np.empty_like(self._weights)
+            self._rust.pa_step(
+                self._weights,
+                design,
+                error,
+                float(design @ design),
+                (self.epsilon, self.C),
+                updated,
+            )
+            return {"_weights": updated}
         loss = max(0.0, abs(error) - self.epsilon)
         step = loss / (float(design @ design) + 1 / (2 * self.C))
         return {"_weights": self._weights + math.copysign(step, error) * design}
@@ -202,6 +218,7 @@ class SGDRegressor(ScaledRegressor):
     step by its own gradient history, so the step needs little tuning.
 
     Args:
+        backend: Select Python, require Rust, or use Rust when installed (auto).
         learning_rate: Positive base step of AdaGrad.
         huber: Positive error, in target standard deviations, beyond which
             the loss is linear.
@@ -232,13 +249,14 @@ class SGDRegressor(ScaledRegressor):
         warm_up: int = 32,
         residual_alpha: float = 0.05,
         min_scale: float = 1e-6,
+        backend: Backend = "auto",
     ) -> None:
         self.learning_rate = _positive(learning_rate, "learning_rate")
         self.huber = _positive(huber, "huber")
         self.l2 = coerce_finite_number(l2, label="l2")
         if self.l2 < 0:
             raise ValueError("l2 must be non-negative")
-        self._init_scaling(warm_up, residual_alpha, min_scale)
+        self._init_scaling(warm_up, residual_alpha, min_scale, backend)
         self._reset_state()
 
     def _reset_model(self) -> None:
@@ -253,8 +271,20 @@ class SGDRegressor(ScaledRegressor):
         return float(self._weights[:-1] @ z + self._weights[-1])
 
     def _learned(self, z: np.ndarray, target: float) -> dict[str, Any]:
-        design = np.append(z, 1.0)
+        design = with_intercept(z) if self._rust is not None else np.append(z, 1.0)
         error = float(self._weights @ design) - target
+        if self._rust is not None:
+            params = np.empty_like(self._weights)
+            accum = np.empty_like(self._squares)
+            self._rust.sgd_step(
+                self._weights,
+                self._squares,
+                design,
+                error,
+                (self.learning_rate, self.huber, self.l2),
+                (params, accum),
+            )
+            return {"_weights": params, "_squares": accum}
         slope = max(-self.huber, min(self.huber, error))
         gradient = slope * design
         gradient[:-1] += self.l2 * self._weights[:-1]
@@ -273,6 +303,7 @@ class KNNRegressor(ScaledRegressor):
     forecasting: the future of the most similar recent situations.
 
     Args:
+        backend: Select Python, require Rust, or use Rust when installed (auto).
         k: Number of neighbours, at least 1 and at most ``window_size``.
         window_size: Number of recent events searched, at least 1.
         weighted: Whether nearer neighbours count more.
@@ -296,6 +327,7 @@ class KNNRegressor(ScaledRegressor):
         warm_up: int = 32,
         residual_alpha: float = 0.05,
         min_scale: float = 1e-6,
+        backend: Backend = "auto",
     ) -> None:
         self.k = coerce_integer_count(k, label="k")
         self.window_size = coerce_integer_count(window_size, label="window_size")
@@ -304,30 +336,57 @@ class KNNRegressor(ScaledRegressor):
         if not isinstance(weighted, bool):
             raise ValueError("weighted must be a boolean")
         self.weighted = weighted
-        self._init_scaling(warm_up, residual_alpha, min_scale)
+        self._init_scaling(warm_up, residual_alpha, min_scale, backend)
         self._reset_state()
 
     def _reset_model(self) -> None:
+        self._neighbors: Any = None
         self._rows = np.zeros((0, 0))
         self._targets = np.zeros(0)
         self._size = 0
         self._next = 0
 
     def _start(self, features: int) -> None:
-        self._rows = np.empty((self.window_size, features))
-        self._targets = np.empty(self.window_size)
+        if self._rust is not None:
+            self._neighbors = self._rust.KnnWindow(self.window_size)
+        else:
+            self._rows = np.zeros((self.window_size, features))
+        self._targets = np.zeros(self.window_size)
         self._size = 0
         self._next = 0
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = super().__getstate__()
+        if state.pop("_neighbors") is not None:
+            assert self._center is not None
+            rows = np.zeros((self.window_size, len(self._center)))
+            self._neighbors.export_rows(rows[: self._size])
+            state["_rows"] = rows
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        super().__setstate__(state)
+        self._neighbors = None
+        if self._rust is not None and self._center is not None:
+            self._neighbors = self._rust.KnnWindow(self.window_size)
+            cursor = self._size if self._size < self.window_size else self._next
+            self._neighbors.import_rows(self._rows[: self._size], cursor)
+            self._rows = np.zeros((0, 0))
 
     def _predict(self, z: np.ndarray) -> float:
         size = self._size
         if not size:
             return 0.0
-        rows = self._rows[:size]
         targets = self._targets[:size]
-        diff = rows - z
-        np.square(diff, out=diff)
-        sq_distances = diff.sum(axis=1)
+        if self._neighbors is not None:
+            sq_distances = np.empty(size, dtype=np.float64)
+            self._neighbors.squared_distances(
+                z.tolist(), sq_distances, reduction_block()
+            )
+        else:
+            diff = self._rows[:size] - z
+            np.square(diff, out=diff)
+            sq_distances = diff.sum(axis=1)
         k = min(self.k, size)
         nearest = np.argpartition(sq_distances, k - 1)[:k]
         if not self.weighted:
@@ -336,14 +395,14 @@ class KNNRegressor(ScaledRegressor):
         return float(weights @ targets[nearest] / weights.sum())
 
     def _learned(self, z: np.ndarray, target: float) -> dict[str, Any]:
-        if not (np.isfinite(z).all() and math.isfinite(target)):
+        if not (self._finite_array(z) and math.isfinite(target)):
             raise OverflowError("Regression arithmetic exceeds the float range")
-        if self._size < self.window_size:
-            slot = self._size
+        slot = self._size if self._size < self.window_size else self._next
+        if self._neighbors is not None:
+            self._neighbors.learn(z.tolist())
+        else:
             self._rows[slot] = z
-            self._targets[slot] = target
-            return {"_size": slot + 1}
-        slot = self._next
-        self._rows[slot] = z
         self._targets[slot] = target
+        if self._size < self.window_size:
+            return {"_size": slot + 1}
         return {"_next": (slot + 1) % self.window_size}
