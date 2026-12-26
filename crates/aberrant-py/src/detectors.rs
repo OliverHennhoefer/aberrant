@@ -21,16 +21,43 @@ fn null_scores<'py>(xs: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PySequence>> 
 
 // Use Python's rich comparison for bounds. Scalars can be arbitrary-size
 // integers and unused entries of per-feature maps must never be coerced.
-fn bound<'py>(
-    limit: &Bound<'py, PyAny>,
-    key: &Bound<'py, PyAny>,
-) -> PyResult<Option<Bound<'py, PyAny>>> {
-    if limit.is_none() {
-        Ok(None)
-    } else if let Ok(mapping) = limit.cast::<PyDict>() {
-        mapping.get_item(key)
-    } else {
-        Ok(Some(limit.clone()))
+enum Limit<'a, 'py> {
+    None,
+    Scalar(&'a Bound<'py, PyAny>),
+    Mapping(&'a Bound<'py, PyDict>),
+}
+
+impl<'a, 'py> Limit<'a, 'py> {
+    fn from_py(limit: &'a Bound<'py, PyAny>) -> Self {
+        if limit.is_none() {
+            Self::None
+        } else if let Ok(mapping) = limit.cast::<PyDict>() {
+            Self::Mapping(mapping)
+        } else {
+            Self::Scalar(limit)
+        }
+    }
+
+    fn exceeded_by(&self, key: &Bound<'py, PyAny>, value: &Bound<'py, PyAny>) -> PyResult<bool> {
+        match self {
+            Self::None => Ok(false),
+            Self::Scalar(limit) => value.gt(*limit),
+            Self::Mapping(mapping) => match mapping.get_item(key)? {
+                Some(limit) => value.gt(limit),
+                None => Ok(false),
+            },
+        }
+    }
+
+    fn undercut_by(&self, key: &Bound<'py, PyAny>, value: &Bound<'py, PyAny>) -> PyResult<bool> {
+        match self {
+            Self::None => Ok(false),
+            Self::Scalar(limit) => value.lt(*limit),
+            Self::Mapping(mapping) => match mapping.get_item(key)? {
+                Some(limit) => value.lt(limit),
+                None => Ok(false),
+            },
+        }
     }
 }
 
@@ -40,16 +67,11 @@ fn threshold_score<'py>(
     ceiling: &Bound<'py, PyAny>,
     floor: &Bound<'py, PyAny>,
 ) -> PyResult<f64> {
+    let upper = Limit::from_py(ceiling);
+    let lower = Limit::from_py(floor);
     for (key, value) in values {
-        if let Some(upper) = bound(ceiling, &key)? {
-            if value.gt(upper)? {
-                return Ok(1.0);
-            }
-        }
-        if let Some(lower) = bound(floor, &key)? {
-            if value.lt(lower)? {
-                return Ok(1.0);
-            }
+        if upper.exceeded_by(&key, &value)? || lower.undercut_by(&key, &value)? {
+            return Ok(1.0);
         }
     }
     Ok(0.0)
