@@ -9,6 +9,8 @@ Semantic Versioning.
 
 ### Added
 
+- Optional Rust covariance, tangent filter and variance updates for
+  `KalmanForecaster` with both fixed and learned ratios.
 - Optional Rust forecast paths, readout updates and error tracking for
   `AutoRegressive` and `EchoStateForecaster`.
 - Rust histogram updates and Hoeffding split decisions for

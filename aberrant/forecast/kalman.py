@@ -7,11 +7,13 @@ from typing import NamedTuple
 
 import numpy as np
 
+from aberrant._utils.backend import Backend, reduction_block
 from aberrant._utils.validation import (
     coerce_event_number,
     coerce_finite_number,
     coerce_integer_count,
 )
+from aberrant.base._backend import BackendSupport
 from aberrant.base.forecast import Forecast
 from aberrant.base.readiness import Readiness
 from aberrant.forecast.base import BaseForecaster, check_spread_parameters
@@ -48,7 +50,7 @@ class _Filter(NamedTuple):
     tangent_covariance: np.ndarray
 
 
-class KalmanForecaster(BaseForecaster):
+class KalmanForecaster(BackendSupport, BaseForecaster):
     """Forecast a structural time series model with a Kalman filter.
 
     The series is a level, optionally a slope, and optionally a season,
@@ -91,6 +93,7 @@ class KalmanForecaster(BaseForecaster):
     the state is predicted without a correction, and the spreads widen.
 
     Args:
+        backend: Select Python, require Rust, or use Rust when installed (auto).
         horizon: Largest lead to forecast.
         level_ratio: Variance of the level's step over the noise variance,
             at least 0; 0 fits one constant level.
@@ -153,8 +156,10 @@ class KalmanForecaster(BaseForecaster):
         ratio_rate: float = 0.01,
         residual_alpha: float = 0.05,
         min_scale: float = 1e-6,
+        backend: Backend = "auto",
     ) -> None:
         super().__init__(horizon=horizon)
+        self._init_backend(backend)
         self.level_ratio = _ratio(level_ratio, "level_ratio")
         self.slope_ratio = (
             None if slope_ratio is None else _ratio(slope_ratio, "slope_ratio")
@@ -294,7 +299,11 @@ class KalmanForecaster(BaseForecaster):
         arrays = (*predicted[:3], *predicted[5:], means, scales)
         if not (
             math.isfinite(predicted.variance)
-            and all(np.isfinite(array).all() for array in arrays)
+            and (
+                self._rust.finite_arrays(arrays)
+                if self._rust is not None
+                else all(np.isfinite(array).all() for array in arrays)
+            )
         ):
             raise OverflowError("Forecast arithmetic exceeds the float range")
         self._state, self._diffuse, self._covariance = predicted[:3]
@@ -340,19 +349,53 @@ class KalmanForecaster(BaseForecaster):
             d_m = d_covariance @ z
             d_f = d_m @ z
             d_error = -(d_state @ z)
-            if variance > 0:
-                gradient = _gradient_from_derivatives(
-                    d_error, d_f, error, f_star, variance
+            if self._rust is not None:
+                if variance > 0:
+                    out = (np.empty_like(log_ratios), np.empty_like(squares))
+                    self._rust.kalman_ratios(
+                        (log_ratios, squares),
+                        (d_error, d_f),
+                        (error, f_star, variance),
+                        (
+                            self.ratio_rate,
+                            _GRADIENT_FADING,
+                            _LOG_RATIO_FLOOR,
+                            _LOG_RATIO_CEILING,
+                        ),
+                        out,
+                    )
+                    log_ratios, squares = out
+                tangents = (np.empty_like(d_state), np.empty_like(d_covariance))
+                self._rust.kalman_tangents(
+                    (d_state, d_covariance),
+                    (d_m, d_f, d_error),
+                    m_star,
+                    (error, f_star, f_star**2),
+                    tangents,
                 )
-                log_ratios, squares = self._stepped(log_ratios, squares, gradient)
-            tangents = _filtered_from_derivatives(
-                tangents, (d_m, d_f, d_error), error, m_star, f_star
-            )
+            else:
+                if variance > 0:
+                    gradient = _gradient_from_derivatives(
+                        d_error, d_f, error, f_star, variance
+                    )
+                    log_ratios, squares = self._stepped(log_ratios, squares, gradient)
+                tangents = _filtered_from_derivatives(
+                    tangents, (d_m, d_f, d_error), error, m_star, f_star
+                )
         errors = filtered.errors + 1
         weight = max(self.residual_alpha, 1 / errors)
+        if self._rust is not None:
+            corrected = (np.empty_like(state), np.empty_like(covariance))
+            self._rust.kalman_correct(
+                (state, covariance), m_star, error, f_star, corrected
+            )
+            state, covariance = corrected
+        else:
+            state = state + m_star * (error / f_star)
+            covariance = covariance - np.outer(m_star, m_star) / f_star
         return filtered._replace(
-            state=state + m_star * (error / f_star),
-            covariance=covariance - np.outer(m_star, m_star) / f_star,
+            state=state,
+            covariance=covariance,
             variance=(1 - weight) * variance + weight * (error * error / f_star),
             errors=errors,
             log_ratios=log_ratios,
@@ -372,7 +415,11 @@ class KalmanForecaster(BaseForecaster):
         noise = self._noise(filtered.log_ratios)
         covariance = transition @ filtered.covariance @ transition.T
         indices = self._state_indices
-        covariance[indices, indices] += noise
+        if self._rust is not None:
+            self._rust.kalman_predict(covariance, noise, None)
+        else:
+            covariance[indices, indices] += noise
+            covariance = (covariance + covariance.T) / 2
         tangent_state, tangent_covariance = (
             filtered.tangent_state,
             filtered.tangent_covariance,
@@ -380,15 +427,20 @@ class KalmanForecaster(BaseForecaster):
         if self.learn_ratios:
             tangent_state = tangent_state @ transition.T
             tangent_covariance = transition @ tangent_covariance @ transition.T
-            tangent_covariance[self._groups, indices, indices] += noise
-            tangent_covariance = (
-                tangent_covariance + tangent_covariance.transpose(0, 2, 1)
-            ) / 2
+            if self._rust is not None:
+                self._rust.kalman_predict(
+                    tangent_covariance, noise, self._groups.tolist()
+                )
+            else:
+                tangent_covariance[self._groups, indices, indices] += noise
+                tangent_covariance = (
+                    tangent_covariance + tangent_covariance.transpose(0, 2, 1)
+                ) / 2
         return (
             filtered._replace(
                 state=transition @ filtered.state,
                 diffuse=diffuse,
-                covariance=(covariance + covariance.T) / 2,
+                covariance=covariance,
                 tangent_state=tangent_state,
                 tangent_covariance=tangent_covariance,
             ),
@@ -426,6 +478,17 @@ class KalmanForecaster(BaseForecaster):
     ) -> tuple[np.ndarray, np.ndarray]:
         """Mean and predictive standard deviation of every lead."""
         leads = self._leads
+        if self._rust is not None:
+            scales = np.empty(self.horizon)
+            self._rust.kalman_scales(
+                leads @ covariance,
+                leads,
+                self._paths @ noise,
+                (variance, self.min_scale),
+                reduction_block(),
+                scales,
+            )
+            return leads @ state, scales
         spreads = ((leads @ covariance) * leads).sum(axis=1) + self._paths @ noise + 1
         return leads @ state, np.maximum(self.min_scale, np.sqrt(variance * spreads))
 
