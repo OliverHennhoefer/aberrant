@@ -3,6 +3,9 @@
 from typing import Any, Self, final
 
 __all__ = [
+    "RangeCurves",
+    "evaluation_event",
+    "ranking_metrics",
     "PeakWindow",
     "grimshaw_grid",
     "bayes_quantile",
@@ -1040,3 +1043,12 @@ class PeakWindow:
     def excesses(self, alpha: float) -> tuple[float, int, list[float]] | None: ...
 
 def grimshaw_grid(shifted: Any, logs: Any, block: int, out: Any) -> None: ...
+def evaluation_event(x: object) -> dict[str, float] | None: ...
+def ranking_metrics(
+    pairs: list[tuple[int, float]], block: int
+) -> tuple[float | None, float | None, float | None]: ...
+
+@final
+class RangeCurves:
+    def __new__(cls, labels: Any, scores: Any, grid: Any) -> Self: ...
+    def curve(self, margin: int, tpr: Any, fpr: Any, precision: Any) -> None: ...

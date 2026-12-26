@@ -1,0 +1,159 @@
+"""Event order, optional ranking metrics and range curves in both backends."""
+
+import math
+from collections import UserDict
+
+import numpy as np
+import pytest
+
+from aberrant._utils import backend
+from aberrant.evaluate import PrequentialEvaluator, vus
+from aberrant.model import NullModel, RandomModel
+from tests.backend_helpers import switch_backend
+
+
+@pytest.mark.parametrize("window", [None, 1, 7, 128])
+def test_prequential_trace_omits_warmup_and_missing_labels(window, monkeypatch):
+    pytest.importorskip("aberrant_rs")
+    pytest.importorskip("sklearn.metrics")
+
+    def make(impl):
+        return PrequentialEvaluator(
+            RandomModel(seed=44, backend="python"),
+            warm_up=3,
+            metrics=True,
+            metric_window_size=window,
+            measure_time=False,
+            backend=impl,
+        )
+
+    reference = make("python")
+    native = make("auto")
+    assert native.active_backend == "rust"
+    assert native.model.active_backend == "python"
+    for i in range(260):
+        if i in (0, 10, 35, 142):
+            native = switch_backend(native, monkeypatch)
+        x = {"a": float(i), "b": -0.0}
+        if i % 7 == 0:
+            x = UserDict(x)
+        if i % 11 == 0:
+            x["a"] = np.int32(i)
+        y = None if i % 5 == 1 else i % 2
+        assert reference.update(x, y) == native.update(x, y)
+        if i % 17 == 0:
+            assert reference.result() == native.result()
+    assert reference.result() == native.result()
+
+
+@pytest.mark.parametrize("n", [1, 2, 7, 8, 17, 125, 129, 257, 4101, 9409])
+@pytest.mark.parametrize("ties", [True, False])
+def test_average_precision_and_roc_match_sklearn_bit_for_bit(n, ties):
+    rs = pytest.importorskip("aberrant_rs")
+    metrics = pytest.importorskip("sklearn.metrics")
+    rng = np.random.default_rng(n)
+    for k in range(4):
+        labels = rng.integers(0, 2, n).tolist()
+        scores = rng.standard_normal(n)
+        if ties:
+            scores = np.round(scores, k - 1)
+        if k == 1:
+            scores[:] = 0.0
+            scores[::2] = -0.0
+        pairs = list(zip(labels, scores.tolist(), strict=True))
+        ap, auc, rate = rs.ranking_metrics(pairs, backend.reduction_block())
+        assert rate == sum(labels) / n
+        assert ap == (
+            float(metrics.average_precision_score(labels, scores))
+            if sum(labels)
+            else None
+        )
+        assert auc == (
+            float(metrics.roc_auc_score(labels, scores))
+            if 0 < sum(labels) < n
+            else None
+        )
+
+
+@pytest.mark.parametrize(
+    ("n", "margin", "thresholds"),
+    [
+        (2, 0, 2),
+        (4, 7, 25),
+        (29, 27, 17),
+        (80, 1, 300),
+        (119, 50, 5),
+        (1001, 45, 250),
+        (10012, 12, 1000),
+    ],
+)
+@pytest.mark.parametrize("ties", [True, False])
+def test_range_curves_overlap_and_series_boundaries(n, margin, thresholds, ties):
+    pytest.importorskip("aberrant_rs")
+    rng = np.random.default_rng(n)
+    labels = (rng.random(n) < 0.11).astype(float)
+    labels[0] = 1.0
+    labels[1] = 0.0
+    scores = rng.standard_normal(n)
+    if ties:
+        scores = np.round(scores, 1)
+    for direction in (1, -1):
+        params = {"window_size": margin, "thresholds": thresholds}
+        expected = vus(
+            labels[::direction], scores[::direction], backend="python", **params
+        )
+        assert (
+            vus(labels[::direction], scores[::direction], backend="rust", **params)
+            == expected
+        )
+
+
+def test_native_event_validation_and_callback_isolation():
+    pytest.importorskip("aberrant_rs")
+
+    def policy(event, score):
+        event.clear()
+        return score is not None
+
+    evaluator = PrequentialEvaluator(
+        NullModel(backend="python"),
+        backend="rust",
+        learn_filter=policy,
+        learn_policy_name="clear",
+        measure_time=False,
+    )
+    sample = {"x": 1.0}
+    assert evaluator.update(sample, 1).learned
+    assert sample == {"x": 1.0}
+    before = evaluator.result()
+    for x in ({}, {"": 1.0}, {3: 2.0}, {"x": math.inf}, {"x": object()}):
+        with pytest.raises(ValueError):
+            evaluator.update(x)
+        assert evaluator.result() == before
+
+
+def test_evaluation_backend_is_optional(monkeypatch):
+    monkeypatch.setattr(backend, "rust_module", lambda: None)
+    assert PrequentialEvaluator(NullModel()).active_backend == "python"
+    with pytest.raises(ImportError):
+        PrequentialEvaluator(NullModel(), backend="rust")
+    with pytest.raises(ImportError):
+        vus([0, 1], [0.0, 1.0], window_size=1, backend="rust")
+    with pytest.raises(ValueError, match="backend"):
+        vus([0, 1], [0.0, 1.0], window_size=1, backend="invalid")
+
+
+def test_evaluation_helpers_reject_invalid_shapes_and_thresholds():
+    rs = pytest.importorskip("aberrant_rs")
+    with pytest.raises(ValueError):
+        rs.ranking_metrics([(0, math.nan)], 0)
+    with pytest.raises(ValueError):
+        rs.ranking_metrics([(2, 1.0)], 0)
+    labels = np.array([0.0, 1.0, 0.0])
+    with pytest.raises(ValueError):
+        rs.RangeCurves(labels, labels, np.array([1.0, 0.0, 1.0]))
+    curves = rs.RangeCurves(labels, labels, np.array([1.0, 0.0]))
+    out = np.ones(4)
+    with pytest.raises(ValueError):
+        curves.curve(1, out, out, np.empty(2))
+    np.testing.assert_array_equal(out, np.ones(4))

@@ -7,12 +7,8 @@ from aberrant._utils.backend import Backend, resolve_backend
 from aberrant.base._parameters import Parameterized
 
 
-class BackendSupport(Parameterized):
-    """Select kernels once and reselect them when restoring portable state.
-
-    The extension itself is never part of a pickle. Components with native
-    storage also translate it to their Python representation in __getstate__.
-    """
+class BackendSelection:
+    """Choose one optional implementation per component or evaluator."""
 
     backend: Backend
     _rust: ModuleType | None
@@ -25,6 +21,14 @@ class BackendSupport(Parameterized):
     def active_backend(self) -> Literal["python", "rust"]:
         """The implementation selected for this component."""
         return "rust" if self._rust is not None else "python"
+
+
+class BackendSupport(BackendSelection, Parameterized):
+    """Select kernels once and reselect them when restoring portable state.
+
+    The extension itself is never part of a pickle. Components with native
+    storage also translate it to their Python representation in __getstate__.
+    """
 
     def __getstate__(self) -> dict[str, Any]:
         state = super().__getstate__()

@@ -264,3 +264,11 @@ def test_extreme_suite_exercises_both_window_sizes():
         for i in range(105):
             threshold = step(i)
         assert threshold < float("inf")
+
+
+def test_batch_metrics_use_a_whole_series_per_call():
+    cases = {c.name: c for c in tooling.cases("python", 40) if c.suite == "evaluation"}
+    measured = tooling._measure(cases["vus@512"], 40, 0.0)
+    assert measured["steps"] == 1
+    assert len(cases) == 6
+    assert tooling._measure(cases["prequential@2"], 40, 0.0)["steps"] == 40

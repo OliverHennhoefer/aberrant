@@ -5,8 +5,10 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Callable, Sequence
 from importlib import import_module
+from types import ModuleType
 from typing import cast
 
+from aberrant._utils.backend import reduction_block
 from aberrant.exceptions import MissingOptionalDependencyError
 
 _Metric = Callable[[Sequence[int], Sequence[float]], float]
@@ -33,9 +35,16 @@ class RankingMetrics:
         if self._ap is not None and label is not None:
             self.pairs.append((label, score))
 
-    def snapshot(self) -> tuple[float | None, float | None, float | None]:
+    def snapshot(
+        self, rust: ModuleType | None = None
+    ) -> tuple[float | None, float | None, float | None]:
         if not self.pairs:
             return None, None, None
+        if rust is not None:
+            result: tuple[float | None, float | None, float | None] = (
+                rust.ranking_metrics(list(self.pairs), reduction_block())
+            )
+            return result
         labels, scores = zip(*self.pairs, strict=True)
         positives = sum(labels)
         prevalence = positives / len(labels)
