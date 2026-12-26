@@ -7,12 +7,13 @@ coverage is isolated at test execution so other tests remain collectible.
 
 from __future__ import annotations
 
-import gc
+import json
 import math
 import pickle
+import subprocess
 import sys
-import tracemalloc
 from collections import deque
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -40,6 +41,7 @@ from aberrant.model.forest.mondrian import (
     MondrianTree,
     _average_path_length,
 )
+from benchmarks import retention
 
 
 def _nodes(root, children):
@@ -461,79 +463,22 @@ def test_knn_window_follows_bounded_fifo_after_thousands_of_evictions(backend):
                 assert model._index.ntotal == len(recent)
 
 
-_BOUNDED_MODELS = [
-    pytest.param(
-        lambda: ASDIsolationForest(n_trees=2, max_samples=16, window_size=16, seed=1),
-        id="asd",
-    ),
-    pytest.param(
-        lambda: HalfSpaceTrees(n_trees=2, height=4, window_size=16, seed=1),
-        id="halfspace",
-    ),
-    pytest.param(
-        lambda: MondrianIsolationForest(
-            n_trees=2, subspace_size=2, window_size=16, seed=1
-        ),
-        id="mondrian-bounded",
-    ),
-    pytest.param(
-        lambda: OnlineIsolationForest(
-            n_trees=2, max_leaf_samples=4, window_size=16, seed=1
-        ),
-        id="online",
-    ),
-    pytest.param(
-        lambda: RandomCutForest(n_trees=2, sample_size=16, seed=1),
-        id="random-cut",
-    ),
-    pytest.param(
-        lambda: RHF(n_trees=2, window_size=16, max_depth=4, seed=1),
-        id="random-histogram",
-    ),
-    pytest.param(
-        lambda: XStream(
-            k=4,
-            n_chains=2,
-            depth=3,
-            sketch_width=8,
-            n_hashes=2,
-            window_size=16,
-            warm_up=16,
-            max_feature_cache_size=16,
-            seed=1,
-        ),
-        id="xstream",
-    ),
-    pytest.param(
-        lambda: SDOStream(max_observers=8, n_neighbors=2, seed=1), id="sdostream"
-    ),
-    pytest.param(
-        lambda: CellNeighborhoodDetector(k=2, window_size=16, slide_size=1),
-        id="cell-neighborhood",
-    ),
-    pytest.param(lambda: LocalOutlierFactor(k=2, window_size=16), id="lof"),
-    pytest.param(lambda: KNN(k=2, window_size=16), id="knn"),
-]
-
-
-@pytest.mark.parametrize("factory", _BOUNDED_MODELS)
-def test_bounded_models_retained_python_allocations_plateau(factory):
-    model = factory()
-    tracemalloc.start()
-    try:
-        for i in range(1500):
-            model.learn_one({"x": float(i % 17), "y": float(i % 5)})
-        gc.collect()
-        initial = tracemalloc.get_traced_memory()[0]
-        for i in range(1500, 3000):
-            model.learn_one({"x": float(i % 17), "y": float(i % 5)})
-        gc.collect()
-        final = tracemalloc.get_traced_memory()[0]
-        # Leave room for bounded random tree topology and allocator bookkeeping.
-        # Structural tests above independently verify each retained container.
-        assert final - initial < 64 * 1024
-    finally:
-        tracemalloc.stop()
+@pytest.mark.parametrize("name", retention.CASES)
+def test_bounded_models_retained_python_allocations_plateau(name):
+    # tracemalloc includes the entire process. In an xdist worker, traffic
+    # unrelated to the model can exceed the 64 KiB budget during this test.
+    output = subprocess.check_output(
+        [sys.executable, "-m", "benchmarks.retention", "--case", name],
+        cwd=Path(__file__).resolve().parents[1],
+        text=True,
+    )
+    row = json.loads(output)
+    assert row["case"] == name
+    assert row["backend"] == retention.CASES[name]("auto").active_backend
+    assert row["growth"] == row["final"] - row["initial"]
+    # Leave room for bounded random tree topology and allocator bookkeeping.
+    # Structural tests above independently verify each retained container.
+    assert row["growth"] < 64 * 1024, row
 
 
 @pytest.mark.xfail(
