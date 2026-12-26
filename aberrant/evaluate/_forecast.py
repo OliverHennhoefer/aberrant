@@ -9,11 +9,15 @@ from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from itertools import chain
 from time import perf_counter_ns
+from typing import Any
 
 from aberrant import __version__
+from aberrant._utils.backend import Backend
 from aberrant._utils.validation import coerce_event_number
 from aberrant.base import ForecasterProtocol
 from aberrant.base.forecast import Forecast
+
+from ._backend import EvaluationBackend
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,7 +147,15 @@ def _value(value: object) -> float | None:
     return coerce_event_number(value, label="Forecast evaluation value")
 
 
-class ForecastEvaluator:
+def _row(
+    forecast: Forecast | None,
+) -> tuple[tuple[int, ...], tuple[float, ...], tuple[float, ...] | None] | None:
+    if forecast is None:
+        return None
+    return forecast.leads, forecast.mean, forecast.scale
+
+
+class ForecastEvaluator(EvaluationBackend):
     """Forecast each value before learning it, and score every lead.
 
     Each update asks the forecaster for a forecast, then learns the value.
@@ -159,6 +171,9 @@ class ForecastEvaluator:
         season_length: Lag of the naive forecast that scales ``mase``; 1
             compares with the last value.
         measure_time: Measure separate forecasting and learning durations.
+        backend: Select Python, require Rust, or automatically choose the
+            implementation for matching leads and accumulating errors.
+            The supplied forecaster retains its own backend.
 
     Pending forecasts take O(horizon) memory. Forecaster exceptions propagate
     without advancing the evaluator; the forecaster's state after a failed
@@ -172,6 +187,7 @@ class ForecastEvaluator:
         warm_up: int = 0,
         season_length: int = 1,
         measure_time: bool = True,
+        backend: Backend = "auto",
     ) -> None:
         if not isinstance(forecaster, ForecasterProtocol):
             raise TypeError("forecaster must satisfy ForecasterProtocol")
@@ -188,6 +204,7 @@ class ForecastEvaluator:
             raise ValueError("season_length must be a positive integer")
         if type(measure_time) is not bool:
             raise ValueError("measure_time must be a boolean")
+        self._init_backend(backend)
         self.forecaster = forecaster
         self._horizon = horizon
         self._warm_up = warm_up
@@ -197,6 +214,45 @@ class ForecastEvaluator:
         self._seasonal = _Seasonal(season_length)
         self._n_seen = self._n_observed = self._n_forecasts = 0
         self._forecast_ns = self._learn_ns = 0
+        self._start_ledger()
+
+    def _start_ledger(self) -> None:
+        self._ledger: Any = None
+        if self._rust is not None:
+            self._ledger = self._rust.ForecastLedger(
+                [(t.absolute, t.squared, t.signed, t.spread) for t in self._totals]
+            )
+            for _, forecast in self._pending:
+                self._ledger.restore(_row(forecast))
+
+    def _lead_totals(self) -> list[_LeadTotals]:
+        if self._ledger is None:
+            return self._totals
+        # The checkpoint holds the initial Python counts. Native sums start
+        # with the saved floats, so a restore never regroups additions.
+        return [
+            _LeadTotals(
+                initial.n + n,
+                absolute,
+                squared,
+                signed,
+                initial.n_spread + count,
+                spread,
+            )
+            for initial, (n, absolute, squared, signed, count, spread) in zip(
+                self._totals, self._ledger.totals(), strict=True
+            )
+        ]
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = super().__getstate__()
+        state.pop("_ledger", None)
+        state["_totals"] = self._lead_totals()
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        super().__setstate__(state)
+        self._start_ledger()
 
     def _scored(self, forecast: Forecast | None) -> Forecast | None:
         if forecast is None or self._n_seen < self._warm_up:
@@ -227,22 +283,29 @@ class ForecastEvaluator:
         started = perf_counter_ns() if self._measure_time else 0
         forecast = self._scored(self.forecaster.forecast_one())
         forecast_ns = perf_counter_ns() - started if self._measure_time else None
-        errors = self._errors(y, forecast)
+        if self._ledger is not None:
+            pending = self._ledger.prepare(y, _row(forecast))
+        else:
+            errors = self._errors(y, forecast)
         seasonal = self._seasonal.added(y)
         started = perf_counter_ns() if self._measure_time else 0
         self.forecaster.learn_one(y)
         learn_ns = perf_counter_ns() - started if self._measure_time else None
         self._pending.append((self._n_seen, forecast))
-        for totals, error in zip(self._totals, errors, strict=True):
-            if error is not None:
-                totals.add(*error)
+        if self._ledger is not None:
+            trace: tuple[float | None, ...] = self._ledger.publish(pending)
+        else:
+            for totals, error in zip(self._totals, errors, strict=True):
+                if error is not None:
+                    totals.add(*error)
+            trace = tuple(None if error is None else error[0] for error in errors)
         self._seasonal.n, self._seasonal.total = seasonal
         self._seasonal.recent.append(y)
         record = ForecastRecord(
             index=self._n_seen,
             value=y,
             forecast=forecast,
-            errors=tuple(None if error is None else error[0] for error in errors),
+            errors=trace,
             forecast_time_ns=forecast_ns,
             learn_time_ns=learn_ns,
         )
@@ -276,7 +339,7 @@ class ForecastEvaluator:
             season_length=self._seasonal.season_length,
             leads=tuple(
                 totals.scores(lead, naive)
-                for lead, totals in enumerate(self._totals, start=1)
+                for lead, totals in enumerate(self._lead_totals(), start=1)
             ),
             forecast_time_ns=self._forecast_ns if self._measure_time else None,
             learn_time_ns=self._learn_ns if self._measure_time else None,

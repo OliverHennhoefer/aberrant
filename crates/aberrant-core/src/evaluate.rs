@@ -1,5 +1,7 @@
 //! Evaluation of finite binary ranking samples and range-aware metrics.
 
+pub mod forecast;
+
 use crate::distance::array_sum;
 use std::cmp::Ordering;
 

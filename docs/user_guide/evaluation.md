@@ -251,6 +251,15 @@ evaluation leakage.
 
 ## Forecasters
 
+`ForecastEvaluator` accepts the same backend choices. The Rust evaluator
+matches pending forecasts with observations and stages signed errors.
+It commits totals only after learning succeeds. Missing observations,
+missing spreads and sparse leads keep their Python semantics. Forecasts
+retain their original immutable tuples, and checkpoints can switch between
+backends. The `forecast_evaluation` suite in `benchmarks/tooling.py` covers
+one, 24 and 96 leads. The `wrapper` variant holds the seasonal forecaster
+on Python. The `all` variant selects the backend for both components.
+
 `ForecastEvaluator` runs the same loop for a forecaster: each update asks
 for a forecast, then learns the value. A forecast issued before value *t*
 targets it at lead 1 and the values after it up to the horizon, so every
