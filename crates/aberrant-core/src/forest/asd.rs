@@ -68,6 +68,20 @@ struct Node {
     correction: f64,
 }
 
+impl Node {
+    fn push_leaf(nodes: &mut Vec<Self>, depth: usize, correction: f64) -> u32 {
+        let id = nodes.len() as u32;
+        nodes.push(Self {
+            feature: LEAF,
+            left: id,
+            right: id,
+            value: (depth as f64) + correction,
+            correction,
+        });
+        id
+    }
+}
+
 /// Serializable state of an [`ASDIsolationForest`] shared with Python.
 #[derive(Debug, Clone)]
 pub struct ForestState {
@@ -315,16 +329,7 @@ impl ASDIsolationForest {
     ) -> u32 {
         let count = indices.len();
         if count <= 1 || depth >= max_height {
-            let correction = average_path_length(count as u64);
-            let id = nodes.len() as u32;
-            nodes.push(Node {
-                feature: LEAF,
-                left: id,
-                right: id,
-                value: (depth as f64) + correction,
-                correction,
-            });
-            return id;
+            return Node::push_leaf(nodes, depth, average_path_length(count as u64));
         }
 
         variable_features.clear();
@@ -350,16 +355,7 @@ impl ASDIsolationForest {
         }
 
         if variable_features.is_empty() {
-            let correction = average_path_length(count as u64);
-            let id = nodes.len() as u32;
-            nodes.push(Node {
-                feature: LEAF,
-                left: id,
-                right: id,
-                value: (depth as f64) + correction,
-                correction,
-            });
-            return id;
+            return Node::push_leaf(nodes, depth, average_path_length(count as u64));
         }
 
         let pick = rng.below(variable_features.len() as u64) as usize;
@@ -576,13 +572,7 @@ impl ASDIsolationForest {
                     if val < 0.0 {
                         return Err(invalid("negative leaf correction"));
                     }
-                    nodes.push(Node {
-                        feature: LEAF,
-                        left: id as u32,
-                        right: id as u32,
-                        value: (depth as f64) + val,
-                        correction: val,
-                    });
+                    Node::push_leaf(&mut nodes, depth, val);
                 } else if feat >= 0 && (feat as usize) < dim {
                     nodes.push(Node {
                         feature: feat as u32,
