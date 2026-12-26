@@ -1,16 +1,13 @@
 //! Bindings for the reproducible random stream and its array fills.
 
 use crate::buffers::writable;
+use crate::value_error;
 use aberrant_core::rng as core;
 use pyo3::buffer::{Element, PyBuffer};
 use pyo3::exceptions::{PyMemoryError, PyValueError};
 use pyo3::prelude::*;
 
 const TWO_64: i128 = 1 << 64;
-
-fn value_error(error: core::RngError) -> PyErr {
-    PyValueError::new_err(error.to_string())
-}
 
 // Resolve any caller-specific override before asking Python for entropy.
 pub(super) fn resolve_seed(py: Python<'_>, seed: Option<u64>) -> PyResult<u64> {
