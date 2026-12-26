@@ -7,7 +7,9 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import Literal
 
+from aberrant._utils.backend import Backend
 from aberrant._utils.validation import coerce_event_number, coerce_finite_number
+from aberrant.base._backend import BackendSupport
 from aberrant.base.readiness import Readiness
 from aberrant.base.transformer import BaseTransformer
 from aberrant.exceptions import ValidationError
@@ -16,7 +18,7 @@ Strategy = Literal["last", "mean", "constant"]
 _STRATEGIES = ("last", "mean", "constant")
 
 
-class Imputer(BaseTransformer):
+class Imputer(BackendSupport, BaseTransformer):
     """Fill in a missing value: an absent feature, ``None`` or NaN.
 
     Every other component rejects missing values, so an imputer goes first
@@ -32,6 +34,7 @@ class Imputer(BaseTransformer):
     ``{feature}_missing`` (1.0 or 0.0) for each feature when ``indicate``.
 
     Args:
+        backend: Select Python, require Rust, or use Rust when installed (auto).
         strategy: ``"last"``, ``"mean"`` or ``"constant"``.
         value: Fill for ``"constant"``, and for a feature not yet observed.
         indicate: Add a missing indicator per feature, so a detector can
@@ -47,6 +50,7 @@ class Imputer(BaseTransformer):
         value: float = 0.0,
         indicate: bool = False,
         features: Sequence[str] | None = None,
+        backend: Backend = "auto",
     ) -> None:
         if strategy not in _STRATEGIES:
             raise ValueError(f"strategy must be one of {', '.join(_STRATEGIES)}")
@@ -64,6 +68,7 @@ class Imputer(BaseTransformer):
         self.strategy = strategy
         self.value = coerce_finite_number(value, label="value")
         self.indicate = indicate
+        self._init_backend(backend)
         self.features = None if names is None else list(names)
         self._names = names
         self._name_set: frozenset[str] | None = (
@@ -95,6 +100,12 @@ class Imputer(BaseTransformer):
     ) -> tuple[tuple[str, ...], dict[str, float]]:
         names = self._names if self._names is not None else tuple(x)
         name_set = self._name_set if self._name_set is not None else frozenset(names)
+        if self._rust is not None and (not self.indicate or self._clashes_checked):
+            native: dict[str, float] | None = self._rust.observed_values(
+                x, names, name_set
+            )
+            if native is not None:
+                return names, native
         extra = [key for key in x if key not in name_set]
         if extra:
             raise ValidationError(f"Unexpected features: {sorted(extra)}")
@@ -131,6 +142,10 @@ class Imputer(BaseTransformer):
                     (name, f"{name}_missing") for name in names
                 )
                 self._clashes_checked = True
+        if self._rust is not None and self._rust.imputer_learn(
+            observed, self._count, self._mean, self._last
+        ):
+            return
         for name, number in observed.items():
             count = self._count.get(name, 0) + 1
             mean = self._mean.get(name, 0.0)
@@ -141,6 +156,18 @@ class Imputer(BaseTransformer):
     def transform_one(self, x: dict[str, float]) -> dict[str, float]:
         """The event with every missing value filled in, in schema order."""
         names, observed = self._split(x)
+        if self._rust is not None and (
+            not self.indicate or self._indicator_pairs is not None
+        ):
+            replacements = None
+            if self.strategy == "last":
+                replacements = self._last
+            elif self.strategy == "mean":
+                replacements = self._mean
+            filled: dict[str, float] = self._rust.imputer_fill(
+                names, observed, replacements, self.value, self._indicator_pairs
+            )
+            return filled
         result = {name: observed.get(name, self._fill(name)) for name in names}
         if self.indicate:
             pairs = (

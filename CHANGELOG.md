@@ -9,6 +9,9 @@ Semantic Versioning.
 
 ### Added
 
+- Optional Rust feature selection, validation, imputation, signed logs,
+  calendar cycles, one-hot encoding and category frequencies. All 20
+  built-in transformers now support backend selection.
 - Optional Rust transitions for `Lags`, `Difference`, `ExponentialSmoother`,
   `Deseasonalize`, `Despike` and all 17 `RollingStatistic` features.
 - Optional Rust scaling, schema checks, random projections and incremental

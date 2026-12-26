@@ -9,6 +9,7 @@ mod blake2b;
 pub mod deep;
 pub mod distance;
 pub mod drift;
+pub mod features;
 pub mod forecast;
 pub mod forest;
 pub mod graph;

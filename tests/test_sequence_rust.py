@@ -17,6 +17,7 @@ from aberrant.transform import (
     RollingStatistic,
 )
 from aberrant.transform._sequence import _STATISTIC
+from tests.backend_helpers import switch_backend
 
 _CASES = [
     (Lags, {"lags": [1, 4, 9]}),
@@ -30,19 +31,6 @@ _CASES = [
         for s in _STATISTIC
     ),
 ]
-
-
-def _switch(model, monkeypatch):
-    state = pickle.dumps(model)
-    if model.active_backend == "rust":
-        with monkeypatch.context() as patch:
-            patch.setattr(backend, "rust_module", lambda: None)
-            result = pickle.loads(state)
-            assert result.active_backend == "python"
-            return result
-    result = pickle.loads(state)
-    assert result.active_backend == "rust"
-    return result
 
 
 @pytest.mark.parametrize(("cls", "params"), _CASES)
@@ -79,7 +67,7 @@ def test_multivariate_rollback_and_portable_histories(
     values[18:60, 0] = 2.5
     for i, (a, b, c) in enumerate(values.tolist()):
         if i in (0, 5, 111, 118):
-            native = _switch(native, monkeypatch)
+            native = switch_backend(native, monkeypatch)
         event = {"b": b, "a": a}
         if i % 3:
             event["extra"] = c

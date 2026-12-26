@@ -10,7 +10,9 @@ from datetime import UTC, datetime, tzinfo
 from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from aberrant._utils.backend import Backend
 from aberrant._utils.validation import coerce_event_number, coerce_feature_values
+from aberrant.base._backend import BackendSupport
 from aberrant.base.transformer import BaseTransformer
 from aberrant.exceptions import ValidationError
 
@@ -18,7 +20,7 @@ Cycle = Literal["day", "week", "year"]
 _CYCLES = ("day", "week", "year")
 
 
-class _Stateless(BaseTransformer):
+class _Stateless(BackendSupport, BaseTransformer):
     @contextmanager
     def learning_transaction(self, x: dict[str, float]) -> Iterator[None]:
         """A stateless transformer needs no restoration."""
@@ -38,10 +40,13 @@ class SignedLog(_Stateless):
     maps 0 to 0.
 
     Args:
+        backend: Select Python, require Rust, or use Rust when installed (auto).
         apply_to: Features to transform; ``None`` uses every feature.
     """
 
-    def __init__(self, *, apply_to: Sequence[str] | None = None) -> None:
+    def __init__(
+        self, *, apply_to: Sequence[str] | None = None, backend: Backend = "auto"
+    ) -> None:
         if isinstance(apply_to, str | bytes):
             raise ValueError("apply_to must be a sequence of names, not a string")
         names = None if apply_to is None else list(apply_to)
@@ -51,11 +56,18 @@ class SignedLog(_Stateless):
             or len(names) != len(set(names))
         ):
             raise ValueError("apply_to must be distinct, non-empty feature names")
+        self._init_backend(backend)
         self.apply_to = names
         self._apply_to_set = None if names is None else frozenset(names)
 
     def transform_one(self, x: dict[str, float]) -> dict[str, float]:
         """The event with each selected value on the signed log scale."""
+        if self._rust is not None:
+            native: dict[str, float] | None = self._rust.signed_features(
+                x, self._apply_to_set
+            )
+            if native is not None:
+                return native
         values = coerce_feature_values(x)
         if self._apply_to_set is None:
             return {
@@ -90,6 +102,7 @@ class CalendarFeatures(_Stateless):
     that never repeats. Other features pass through unchanged.
 
     Args:
+        backend: Select Python, require Rust, or use Rust when installed (auto).
         time_key: The timestamp feature, as for the models that take one.
         cycles: The cycles to add, each at most once.
         timezone: An IANA time zone name, such as ``"Europe/Berlin"``, or a
@@ -103,6 +116,7 @@ class CalendarFeatures(_Stateless):
         time_key: str = "t",
         cycles: Sequence[Cycle] = ("day", "week"),
         timezone: str | tzinfo = "UTC",
+        backend: Backend = "auto",
     ) -> None:
         if not isinstance(time_key, str) or not time_key:
             raise ValueError("time_key must be a non-empty feature name")
@@ -118,6 +132,7 @@ class CalendarFeatures(_Stateless):
         self.cycles = list(cycles)
         self.timezone = timezone
         self._zone = _zone(timezone)
+        self._init_backend(backend)
 
     def transform_one(self, x: dict[str, float]) -> dict[str, float]:
         """The other features, then the timestamp's cycle positions."""
@@ -132,6 +147,19 @@ class CalendarFeatures(_Stateless):
             raise ValidationError(
                 f"Feature '{self.time_key}' is not a representable time"
             ) from error
+        if self._rust is not None:
+            native: dict[str, float] | None = self._rust.calendar_features(
+                x,
+                self.time_key,
+                (moment.year, moment.month, moment.day, moment.weekday()),
+                moment.hour * 3600
+                + moment.minute * 60
+                + moment.second
+                + moment.microsecond / 1_000_000,
+                self.cycles,
+            )
+            if native is not None:
+                return native
         result = {name: value for name, value in x.items() if name != self.time_key}
         for cycle in self.cycles:
             angle = 2 * math.pi * _phase(moment, cycle)

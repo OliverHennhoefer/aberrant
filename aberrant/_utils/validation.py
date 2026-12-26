@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from types import ModuleType
 from typing import cast
 
 import numpy as np
@@ -175,6 +176,17 @@ class FeatureSchema:
         return PreparedFeatures(
             self._names, np.array(values, dtype=np.float64), self._revision
         )
+
+    def native_preview(
+        self, sample: Mapping[str, object], rust: ModuleType
+    ) -> PreparedFeatures | None:
+        """Fill a committed schema directly or return None for full validation."""
+        if self._names is None:
+            return None
+        values = np.empty(len(self._names), dtype=np.float64)
+        if rust.projection_values(sample, self._names, values):
+            return PreparedFeatures(self._names, values, self._revision)
+        return None
 
     def preview_values(self, features: Mapping[str, object]) -> list[float]:
         """Validate features like ``preview`` and return their values as a list.

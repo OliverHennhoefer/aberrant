@@ -272,6 +272,59 @@ def _sequences(backend: str, values: list[float]) -> Iterator[Case]:
         )
 
 
+def _feature_step(component: Any, values: list[float], kind: str) -> Step:
+    rows = []
+    for i, v in enumerate(values):
+        row = {f"f{j}": v + j / 4 for j in range(16)}
+        if kind == "missing":
+            row.pop(f"f{i % 16}")
+            row[f"f{(i + 7) % 16}"] = float("nan")
+        if kind == "calendar":
+            row["t"] = 1_650_000_000.0 + 153.25 * i
+        if kind == "categorical":
+            row.update({f"c{j}": str((i + j) % 11) for j in range(8)})
+        rows.append(row)
+
+    def step(i: int) -> Any:
+        x = rows[i]
+        result = component.transform_one(x)
+        component.learn_one(x)
+        return result
+
+    return step
+
+
+def _features(backend: str, values: list[float]) -> Iterator[Case]:
+    names = [f"f{i}" for i in range(16)]
+    categories = {f"c{i}": list(range(8)) for i in range(8)}
+    for cls, options, kind in (
+        (transform.Passthrough, {}, "finite"),
+        (transform.Select, {"features": names[::2]}, "finite"),
+        (transform.Rename, {"mapping": {k: "new_" + k for k in names[::2]}}, "finite"),
+        (transform.FeatureSchemaGuard, {"features": names}, "finite"),
+        (transform.SignedLog, {}, "finite"),
+        (transform.CalendarFeatures, {"cycles": ["day", "week", "year"]}, "calendar"),
+        (
+            transform.Imputer,
+            {"strategy": "mean", "features": names, "indicate": True},
+            "missing",
+        ),
+        (transform.OneHotEncoder, {"categories": categories}, "categorical"),
+        (
+            transform.FrequencyEncoder,
+            {"features": list(categories), "window_size": 256},
+            "categorical",
+        ),
+    ):
+        yield Case(
+            "features",
+            cls.__name__,
+            lambda cls=cls, options=options, kind=kind: _feature_step(
+                _component(cls, backend, **options), values, kind
+            ),
+        )
+
+
 def cases(backend: str, events: int) -> Iterator[Case]:
     rng = np.random.default_rng(42)
     values = (
@@ -284,6 +337,7 @@ def cases(backend: str, events: int) -> Iterator[Case]:
     yield from _drift(backend, values)
     yield from _transforms(backend, values)
     yield from _sequences(backend, values)
+    yield from _features(backend, values)
 
 
 def _trace(results: list[Any]) -> str:

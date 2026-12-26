@@ -7,7 +7,9 @@ from collections import Counter, deque
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 
+from aberrant._utils.backend import Backend
 from aberrant._utils.validation import coerce_integer_count
+from aberrant.base._backend import BackendSupport
 from aberrant.base.readiness import Readiness
 from aberrant.base.transformer import BaseTransformer
 from aberrant.exceptions import ValidationError
@@ -43,7 +45,7 @@ def _feature_names(features: object, label: str) -> tuple[str, ...]:
     return names
 
 
-class OneHotEncoder(BaseTransformer):
+class OneHotEncoder(BackendSupport, BaseTransformer):
     """Replace a categorical feature by one indicator per declared category.
 
     Each feature in ``categories`` becomes ``{feature}_{category}`` for its
@@ -55,10 +57,16 @@ class OneHotEncoder(BaseTransformer):
     NaN for an ``Imputer`` to fill. Other features pass through unchanged.
 
     Args:
+        backend: Select Python, require Rust, or use Rust when installed (auto).
         categories: Each categorical feature's categories, in output order.
     """
 
-    def __init__(self, *, categories: Mapping[str, Sequence[str | int]]) -> None:
+    def __init__(
+        self,
+        *,
+        categories: Mapping[str, Sequence[str | int]],
+        backend: Backend = "auto",
+    ) -> None:
         if not isinstance(categories, Mapping) or not categories:
             raise ValueError("categories must map feature names to categories")
         declared: dict[str, tuple[str, ...]] = {}
@@ -83,6 +91,7 @@ class OneHotEncoder(BaseTransformer):
             declared[name] = texts
         self.categories = {name: list(values) for name, values in categories.items()}
         self._declared = declared
+        self._init_backend(backend)
         self._zero_templates: dict[str, dict[str, float]] = {}
         self._nan_templates: dict[str, dict[str, float]] = {}
         self._key_maps: dict[str, dict[str, str]] = {}
@@ -107,6 +116,16 @@ class OneHotEncoder(BaseTransformer):
 
     def transform_one(self, x: dict[str, float]) -> dict[str, float]:
         """The event with each categorical feature replaced by indicators."""
+        if self._rust is not None:
+            native: dict[str, float] | None = self._rust.one_hot(
+                x,
+                self._key_maps,
+                self._other_keys,
+                self._zero_templates,
+                self._nan_templates,
+            )
+            if native is not None:
+                return native
         result: dict[str, float] = {}
         for name, value in x.items():
             if name in self._declared:
@@ -137,7 +156,7 @@ class OneHotEncoder(BaseTransformer):
         result[key] = 1.0
 
 
-class FrequencyEncoder(BaseTransformer):
+class FrequencyEncoder(BackendSupport, BaseTransformer):
     """Replace a categorical feature by how often its category was learned.
 
     Each feature in ``features`` becomes the share of its learned values,
@@ -150,13 +169,18 @@ class FrequencyEncoder(BaseTransformer):
     to fill. Other features pass through unchanged.
 
     Args:
+        backend: Select Python, require Rust, or use Rust when installed (auto).
         features: The categorical features.
         window_size: Learned values each feature's shares count, or ``None``
             for all of them.
     """
 
     def __init__(
-        self, *, features: Sequence[str], window_size: int | None = None
+        self,
+        *,
+        features: Sequence[str],
+        window_size: int | None = None,
+        backend: Backend = "auto",
     ) -> None:
         self.features = list(_feature_names(features, "features"))
         self.window_size = (
@@ -167,6 +191,7 @@ class FrequencyEncoder(BaseTransformer):
         self._counts: dict[str, Counter[str]] = {
             name: Counter() for name in self.features
         }
+        self._init_backend(backend)
         self._totals = dict.fromkeys(self.features, 0)
         self._recent: dict[str, deque[str]] = {name: deque() for name in self.features}
 
@@ -196,6 +221,12 @@ class FrequencyEncoder(BaseTransformer):
 
     def transform_one(self, x: dict[str, float]) -> dict[str, float]:
         """The event with each categorical feature replaced by its share."""
+        if self._rust is not None:
+            native: dict[str, float] | None = self._rust.frequencies(
+                x, self._counts, self._totals
+            )
+            if native is not None:
+                return native
         observed = self._observed(x)
         result: dict[str, float] = {}
         for name, value in x.items():
@@ -208,6 +239,12 @@ class FrequencyEncoder(BaseTransformer):
         return result
 
     def _observed(self, x: Mapping[str, object]) -> dict[str, str]:
+        if self._rust is not None:
+            native: dict[str, str] | None = self._rust.observed_categories(
+                x, self._counts
+            )
+            if native is not None:
+                return native
         observed = {}
         for name in self.features:
             category = _category(x.get(name), name)
