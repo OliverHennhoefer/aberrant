@@ -2121,6 +2121,15 @@ mod aberrant_rs {
         PyValueError::new_err(error.to_string())
     }
 
+    fn projection(row: &[f64], values: &[f64]) -> Result<f64, mstream::MStreamError> {
+        Python::attach(|py| {
+            py.import("numpy")?
+                .call_method1("einsum", ("i,i->", row, values))?
+                .extract::<f64>()
+        })
+        .map_err(|_| mstream::MStreamError::InvalidState("cannot resolve MStream projection"))
+    }
+
     /// Rust port of `aberrant.model.sketch.MStream`.
     #[pyclass(module = "aberrant_rs", name = "MStream")]
     struct MStream {
@@ -2150,26 +2159,30 @@ mod aberrant_rs {
                     .call_method1("randbits", (64,))?
                     .extract()?,
             };
-            let inner = mstream::MStream::new(n_hashes, sketch_width, alpha, stream_seed)
+            let mut inner = mstream::MStream::new(n_hashes, sketch_width, alpha, stream_seed)
                 .map_err(mstream_error)?;
+            inner.resolve_cancellation_with(projection);
             Ok(Self { inner, seed })
         }
 
         /// Update sketches with one validated sample and rollover flag.
-        #[pyo3(signature = (values, rollover, numeric_indices = None, categorical_indices = None))]
+        #[pyo3(signature = (values, rollover, numeric_indices = None, categorical_indices = None, planes = None))]
         fn learn_values(
             &mut self,
+            py: Python<'_>,
             values: Vec<f64>,
             rollover: bool,
             numeric_indices: Option<Vec<usize>>,
             categorical_indices: Option<Vec<usize>>,
+            planes: Option<PyBuffer<f64>>,
         ) -> PyResult<()> {
             self.inner
-                .learn(
+                .learn_with_planes(
                     &values,
                     rollover,
                     numeric_indices.as_deref(),
                     categorical_indices.as_deref(),
+                    planes.map(|p| p.to_vec(py)).transpose()?,
                 )
                 .map_err(mstream_error)
         }

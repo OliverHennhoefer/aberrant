@@ -448,6 +448,7 @@ class MStream:
         rollover: bool,
         numeric_indices: list[int] | None = None,
         categorical_indices: list[int] | None = None,
+        planes: Any = None,
     ) -> None: ...
     def score_values(
         self,
