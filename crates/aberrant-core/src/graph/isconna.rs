@@ -120,30 +120,34 @@ impl Cell {
         ]
     }
 
-    fn encode(&self, out: &mut Vec<u8>) {
-        out.push(self.busy & CURRENT);
-        out.push((self.busy & PREVIOUS) >> 1);
-        out.extend(self.width_time.to_le_bytes());
-        out.extend(self.gap_time.to_le_bytes());
-        for v in self.counts() {
-            out.extend(v.to_le_bytes());
+    fn encode(self) -> [u8; CELL_BYTES] {
+        let mut bytes = [0; CELL_BYTES];
+        bytes[0] = self.busy & CURRENT;
+        bytes[1] = (self.busy & PREVIOUS) >> 1;
+        let times = [self.width_time, self.gap_time].map(i64::to_le_bytes);
+        let counts = self.counts().map(f64::to_le_bytes);
+        for (dst, word) in bytes[2..]
+            .chunks_exact_mut(8)
+            .zip(times.into_iter().chain(counts))
+        {
+            dst.copy_from_slice(&word);
         }
+        bytes
     }
 
-    fn decode(bytes: &[u8]) -> Result<Self, &'static str> {
-        let mut words = bytes[2..].chunks_exact(8);
-        let mut word = || words.next().unwrap().try_into().unwrap();
+    fn decode(bytes: &[u8; CELL_BYTES]) -> Result<Self, &'static str> {
+        let word = |n: usize| std::array::from_fn(|i| bytes[2 + 8 * n + i]);
         let cell = Self {
             updated: 0,
             busy: bytes[0] | (bytes[1] << 1),
-            width_time: i64::from_le_bytes(word()),
-            gap_time: i64::from_le_bytes(word()),
-            frequency_current: f64::from_le_bytes(word()),
-            frequency_accumulated: f64::from_le_bytes(word()),
-            width_current: f64::from_le_bytes(word()),
-            width_accumulated: f64::from_le_bytes(word()),
-            gap_current: f64::from_le_bytes(word()),
-            gap_accumulated: f64::from_le_bytes(word()),
+            width_time: i64::from_le_bytes(word(0)),
+            gap_time: i64::from_le_bytes(word(1)),
+            frequency_current: f64::from_le_bytes(word(2)),
+            frequency_accumulated: f64::from_le_bytes(word(3)),
+            width_current: f64::from_le_bytes(word(4)),
+            width_accumulated: f64::from_le_bytes(word(5)),
+            gap_current: f64::from_le_bytes(word(6)),
+            gap_accumulated: f64::from_le_bytes(word(7)),
         };
         if bytes[0] > 1
             || bytes[1] > 1
@@ -279,30 +283,34 @@ impl Isconna {
         }
     }
 
+    /// Materialize pending rollovers one cell at a time in checkpoint order.
+    pub fn encoded_cells(&self) -> impl ExactSizeIterator<Item = [u8; CELL_BYTES]> + '_ {
+        self.cells.iter().copied().map(|mut cell| {
+            cell.advance_to(self.bucket, self.decay);
+            cell.encode()
+        })
+    }
+
     /// Packed, little-endian cells in group, row and column order.
     #[must_use]
     pub fn export(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(CELL_BYTES * self.cells.len());
-        // Checkpoints always contain materialized cells, like Python.
-        for mut cell in self.cells.iter().copied() {
-            cell.advance_to(self.bucket, self.decay);
-            cell.encode(&mut bytes);
-        }
-        bytes
+        self.encoded_cells().flatten().collect()
     }
 
     /// Restore a complete set of cells.
     ///
     /// # Errors
     /// Rejects inconsistent dimensions, flags, times and counters.
-    pub fn import(&mut self, bytes: &[u8]) -> Result<(), &'static str> {
+    pub fn import(&mut self, mut bytes: &[u8]) -> Result<(), &'static str> {
         if bytes.len() != self.cells.len() * CELL_BYTES {
             return Err("Invalid ISCONNA state: inconsistent sketch dimensions");
         }
-        self.cells = bytes
-            .chunks_exact(CELL_BYTES)
-            .map(Cell::decode)
-            .collect::<Result<_, _>>()?;
+        let mut cells = super::reserve(self.cells.len())?;
+        while let Some((cell, rest)) = bytes.split_first_chunk() {
+            cells.push(Cell::decode(cell)?);
+            bytes = rest;
+        }
+        self.cells = cells;
         self.bucket = 0;
         Ok(())
     }
@@ -333,10 +341,7 @@ mod tests {
                 eager[index].observe(decay);
                 model.learn(src, 0, true);
                 if i % 53 == 0 {
-                    let mut expected = Vec::new();
-                    for cell in &eager {
-                        cell.encode(&mut expected);
-                    }
+                    let expected: Vec<_> = eager.iter().copied().flat_map(Cell::encode).collect();
                     assert_eq!(model.export(), expected);
                 }
             }
@@ -358,5 +363,9 @@ mod tests {
         model.import(&saved).unwrap();
         assert_eq!(saved, model.export());
         assert!(model.import(&saved[1..]).is_err());
+        let mut invalid = saved.clone();
+        invalid[0] = 2;
+        assert!(model.import(&invalid).is_err());
+        assert_eq!(saved, model.export());
     }
 }
