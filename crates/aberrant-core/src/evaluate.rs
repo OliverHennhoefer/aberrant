@@ -2,7 +2,7 @@
 
 pub mod forecast;
 
-use crate::distance::array_sum;
+use crate::reduction::array_sum;
 use std::cmp::Ordering;
 
 /// Average precision, area under the ROC curve and label prevalence.

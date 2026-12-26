@@ -1,7 +1,7 @@
 //! Window centering for covariance, correlation and Mahalanobis distance.
 //! The caller computes the final Gram matrix with the same BLAS as `NumPy`.
 
-use crate::distance::array_sum;
+use crate::reduction::array_sum;
 
 /// Two row-major paired windows, centered before and after the candidate.
 /// The longer preview includes the oldest event even when the window is full.

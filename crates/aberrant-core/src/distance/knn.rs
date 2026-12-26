@@ -1,6 +1,6 @@
 //! Dense reference window for the float64 nearest-neighbor detector.
 
-use super::array_sum;
+use super::squared_distance;
 
 /// A row-major circular buffer, in the same physical order used for
 /// partitioning in the Python detector. Grow only as events arrive.
@@ -58,23 +58,10 @@ impl Knn {
         if self.width == 0 || query.len() != self.width {
             return Err("incompatible feature count");
         }
-        let mut scratch = vec![0.0; self.width];
         Ok(self
             .rows
             .chunks_exact(self.width)
-            .map(|row| {
-                if self.width < 8 {
-                    return row
-                        .iter()
-                        .zip(query)
-                        .map(|(&v, &q)| (v - q) * (v - q))
-                        .sum();
-                }
-                for ((slot, &v), &q) in scratch.iter_mut().zip(row).zip(query) {
-                    *slot = (v - q) * (v - q);
-                }
-                array_sum(&scratch, block)
-            })
+            .map(|row| squared_distance(row, query, block))
             .collect())
     }
 

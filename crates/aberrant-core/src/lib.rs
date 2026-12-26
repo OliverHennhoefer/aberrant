@@ -14,6 +14,7 @@ pub mod features;
 pub mod forecast;
 pub mod forest;
 pub mod graph;
+mod reduction;
 pub mod rng;
 pub mod sequence;
 pub mod sketch;

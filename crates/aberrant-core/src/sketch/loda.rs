@@ -5,7 +5,7 @@
 //! histograms, optional multiplicative count decay, and additive per-feature
 //! attribution matching Python.
 
-use crate::distance::sum_like_numpy;
+use crate::reduction::map_sum;
 use crate::rng::Rng;
 use std::fmt;
 
@@ -429,11 +429,8 @@ impl Loda {
     ///
     /// Returns [`LodaError`] if `values` is empty, non-finite, or mismatched in width.
     pub fn score(&self, values: &[f64]) -> Result<f64, LodaError> {
-        let mut terms = self.bin_probabilities(values)?;
-        for p in &mut terms {
-            *p = -p.ln();
-        }
-        Ok(sum_like_numpy(&terms) / (self.n_projections as f64))
+        let probabilities = self.bin_probabilities(values)?;
+        Ok(map_sum(&probabilities, 0, |p| -p.ln()) / self.n_projections as f64)
     }
 
     /// Per-projection bin probabilities, empty before fitting. The host can
@@ -479,16 +476,14 @@ impl Loda {
         let pseudo = self.pseudocount;
         let pseudo_bins = pseudo * (nb as f64);
         let mut shares = vec![0.0f64; dim];
-        let mut entropy_terms = vec![0.0f64; nb];
 
         for (p, row) in self.sparse_rows.iter().enumerate() {
             let denom = self.bin_totals[p] + pseudo_bins;
             let counts = &self.bin_counts[p * nb..(p + 1) * nb];
-            for (b, &c) in counts.iter().enumerate() {
+            let entropy = map_sum(counts, 0, |c| {
                 let m = (c + pseudo) / denom;
-                entropy_terms[b] = -m * m.ln();
-            }
-            let entropy = sum_like_numpy(&entropy_terms);
+                -m * m.ln()
+            });
 
             let mut proj = 0.0f64;
             for &(feat, weight) in &row.entries {

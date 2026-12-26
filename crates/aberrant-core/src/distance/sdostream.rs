@@ -4,7 +4,8 @@
 //! PCG64-DXSM `Rng`, direct Euclidean squaring, `NumPy`-compatible reduction
 //! order, and deterministic tie-breaking so Python and Rust agree bit-for-bit.
 
-use crate::distance::sum_like_numpy;
+use super::{manhattan_distance, squared_distance};
+use crate::reduction::{array_sum, map_sum, zip_sum};
 use crate::rng::Rng;
 use std::fmt;
 
@@ -302,62 +303,22 @@ impl SDOStream {
         }
     }
 
-    fn distance_to(&self, obs: &[f64], query: &[f64], scratch: &mut [f64]) -> f64 {
-        let dim = query.len();
+    fn distance_to(&self, obs: &[f64], query: &[f64]) -> f64 {
         match self.distance {
-            SdoMetric::Euclidean => {
-                if dim < 8 {
-                    let mut total = 0.0f64;
-                    for i in 0..dim {
-                        let d = obs[i] - query[i];
-                        total += d * d;
-                    }
-                    total.sqrt()
-                } else {
-                    for i in 0..dim {
-                        let d = obs[i] - query[i];
-                        scratch[i] = d * d;
-                    }
-                    sum_like_numpy(scratch).sqrt()
-                }
-            }
-            SdoMetric::Manhattan => {
-                if dim < 8 {
-                    let mut total = 0.0f64;
-                    for i in 0..dim {
-                        total += (obs[i] - query[i]).abs();
-                    }
-                    total
-                } else {
-                    for i in 0..dim {
-                        scratch[i] = (obs[i] - query[i]).abs();
-                    }
-                    sum_like_numpy(scratch)
-                }
-            }
+            SdoMetric::Euclidean => squared_distance(obs, query, 0).sqrt(),
+            SdoMetric::Manhattan => manhattan_distance(obs, query),
             SdoMetric::Chebyshev => {
-                let mut best = 0.0f64;
-                for i in 0..dim {
-                    let a = (obs[i] - query[i]).abs();
-                    if a > best || a.is_nan() {
-                        best = a;
+                let mut best = 0.0;
+                for (x, y) in obs.iter().zip(query) {
+                    let d = (x - y).abs();
+                    if d > best || d.is_nan() {
+                        best = d;
                     }
                 }
                 best
             }
             SdoMetric::Minkowski(p) => {
-                if dim < 8 {
-                    let mut total = 0.0f64;
-                    for i in 0..dim {
-                        total += (obs[i] - query[i]).abs().powf(p);
-                    }
-                    total.powf(1.0 / p)
-                } else {
-                    for i in 0..dim {
-                        scratch[i] = (obs[i] - query[i]).abs().powf(p);
-                    }
-                    sum_like_numpy(scratch).powf(1.0 / p)
-                }
+                zip_sum(obs, query, 0, |x, y| (x - y).abs().powf(p)).powf(1.0 / p)
             }
         }
     }
@@ -457,11 +418,10 @@ impl SDOStream {
 
         let n = self.n_observers;
         let current_index = self.sample_index as i64;
-        let mut scratch = if dim >= 8 { vec![0.0; dim] } else { Vec::new() };
         let mut distances = Vec::with_capacity(n);
         for i in 0..n {
             let obs = &self.observers[i * dim..(i + 1) * dim];
-            distances.push(self.distance_to(obs, values, &mut scratch));
+            distances.push(self.distance_to(obs, values));
         }
 
         let nn_count = self.n_neighbors.min(n);
@@ -476,9 +436,8 @@ impl SDOStream {
         let decayed: Vec<f64> = (0..n)
             .map(|i| self.observations[i] * self.decay_factor(current_time - self.time_touched[i]))
             .collect();
-        let obs_sum = sum_like_numpy(&decayed);
-        let nn_obs: Vec<f64> = nn_idx.iter().map(|&idx| self.observations[idx]).collect();
-        let nn_obs_sum = sum_like_numpy(&nn_obs);
+        let obs_sum = array_sum(&decayed, 0);
+        let nn_obs_sum = map_sum(&nn_idx, 0, |idx| self.observations[idx]);
 
         let lhs = self.rng.random() * obs_sum * ((current_index - self.last_added_index) as f64);
         let rhs = self.sampling_prefactor * nn_obs_sum * (current_time - self.last_added_time);
@@ -517,11 +476,10 @@ impl SDOStream {
             return Ok(0.0);
         }
 
-        let mut scratch = if dim >= 8 { vec![0.0; dim] } else { Vec::new() };
         let mut distances = Vec::with_capacity(active_idx.len());
         for &idx in &active_idx {
             let obs = &self.observers[idx * dim..(idx + 1) * dim];
-            distances.push(self.distance_to(obs, values, &mut scratch));
+            distances.push(self.distance_to(obs, values));
         }
 
         let k = self.n_neighbors;

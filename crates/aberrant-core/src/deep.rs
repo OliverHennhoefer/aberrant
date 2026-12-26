@@ -1,7 +1,7 @@
 //! Feature grouping, scaled reconstruction errors and staged `KitNET` updates.
 //! The caller keeps all weights and the BLAS products in reference order.
 
-use crate::distance::array_sum;
+use crate::reduction::{array_sum, map_sum};
 
 /// Finite arithmetic failed for this quantity. The caller must discard the
 /// proposed step, including any earlier subnetwork updates.
@@ -109,7 +109,6 @@ impl Moments {
         }
         let mut remaining: Vec<usize> = (0..n).collect();
         let mut groups = Vec::new();
-        let mut affinity = Vec::new();
         while !remaining.is_empty() {
             let mut group = Vec::new();
             while group.len() < limit && !remaining.is_empty() {
@@ -119,9 +118,7 @@ impl Moments {
                     let value = if group.is_empty() {
                         strengths[i]
                     } else {
-                        affinity.clear();
-                        affinity.extend(group.iter().map(|&j| self.cross[i * n + j]));
-                        array_sum(&affinity, block) / group.len() as f64
+                        map_sum(&group, block, |j| self.cross[i * n + j]) / group.len() as f64
                     };
                     if value > high {
                         best = pos;
