@@ -455,7 +455,8 @@ impl HalfSpaceTrees {
             return Err(invalid("samples_in_window must be < window_size"));
         }
         if !state.initialized {
-            if !state.features.is_empty()
+            if state.dim.is_some()
+                || !state.features.is_empty()
                 || !state.thresholds.is_empty()
                 || !state.l_mass.is_empty()
                 || !state.r_mass.is_empty()
@@ -466,7 +467,7 @@ impl HalfSpaceTrees {
             {
                 return Err(invalid("uninitialized HST cannot contain tree data"));
             }
-            self.dim = state.dim;
+            self.dim = None;
             self.rng.set_state(state.rng.0, state.rng.1);
             self.initialized = false;
             self.samples_in_window = 0;
@@ -486,7 +487,13 @@ impl HalfSpaceTrees {
         if d == 0 {
             return Err(invalid("dim must be positive"));
         }
-        let expected_ws = self.n_trees * d;
+        if state.reference_window_size != 0 && state.reference_window_size != self.window_size {
+            return Err(invalid("reference_window_size must be 0 or window_size"));
+        }
+        let expected_ws = self
+            .n_trees
+            .checked_mul(d)
+            .ok_or(invalid("workspace size overflows"))?;
         let expected_internal = self.n_trees * self.internal_per_tree;
         let expected_nodes = self.n_trees * self.nodes_per_tree;
         if state.workspaces_lower.len() != expected_ws
@@ -501,12 +508,26 @@ impl HalfSpaceTrees {
         {
             return Err(invalid("array lengths do not match HST parameters"));
         }
+        if state
+            .workspaces_lower
+            .iter()
+            .zip(&state.workspaces_upper)
+            .any(|(lo, hi)| lo > hi)
+        {
+            return Err(invalid("workspace lower bound exceeds upper bound"));
+        }
+        let max_mass = self.window_size as u64;
+        if state.l_mass.iter().any(|&m| m > max_mass) || state.r_mass.iter().any(|&m| m > max_mass)
+        {
+            return Err(invalid("node mass exceeds window_size"));
+        }
         let mut features = Vec::with_capacity(expected_internal);
         for &f in &state.features {
-            if f < 0 || (f as usize) >= d {
-                return Err(invalid("split feature out of range"));
-            }
-            features.push(f as u32);
+            let idx = u32::try_from(f)
+                .ok()
+                .filter(|&idx| usize::try_from(idx).is_ok_and(|u| u < d))
+                .ok_or(invalid("split feature out of range"))?;
+            features.push(idx);
         }
 
         self.dim = Some(d);
@@ -592,5 +613,61 @@ mod tests {
         let mut bad2 = hst.export();
         bad2.l_mass.pop();
         assert!(hst.import(&bad2).is_err());
+    }
+
+    #[test]
+    fn hardened_import_rejects_invalid_state() {
+        let mut hst = HalfSpaceTrees::new(2, 3, 4, 1).unwrap();
+        let mut uninit_with_dim = hst.export();
+        uninit_with_dim.dim = Some(2);
+        assert!(matches!(
+            hst.import(&uninit_with_dim),
+            Err(HstError::InvalidState(_))
+        ));
+
+        hst.learn(&[0.2, 0.8]).unwrap();
+        let good = hst.export();
+
+        let mut bad_ref = good.clone();
+        bad_ref.reference_window_size = 2;
+        assert!(matches!(
+            hst.import(&bad_ref),
+            Err(HstError::InvalidState(_))
+        ));
+
+        let mut bad_ws = good.clone();
+        bad_ws.workspaces_lower[0] = bad_ws.workspaces_upper[0] + 1.0;
+        assert!(matches!(
+            hst.import(&bad_ws),
+            Err(HstError::InvalidState(_))
+        ));
+
+        let mut bad_learning_mass = good.clone();
+        bad_learning_mass.l_mass[0] = 5;
+        assert!(matches!(
+            hst.import(&bad_learning_mass),
+            Err(HstError::InvalidState(_))
+        ));
+
+        let mut bad_reference_mass = good.clone();
+        bad_reference_mass.r_mass[0] = 5;
+        assert!(matches!(
+            hst.import(&bad_reference_mass),
+            Err(HstError::InvalidState(_))
+        ));
+
+        let mut bad_feat = good.clone();
+        bad_feat.features[0] = i64::from(u32::MAX) + 1;
+        assert!(matches!(
+            hst.import(&bad_feat),
+            Err(HstError::InvalidState(_))
+        ));
+
+        let mut overflow_ws = good;
+        overflow_ws.dim = Some(usize::MAX);
+        assert!(matches!(
+            hst.import(&overflow_ws),
+            Err(HstError::InvalidState(_))
+        ));
     }
 }

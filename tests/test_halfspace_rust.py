@@ -139,3 +139,31 @@ def test_import_state_rejects_corrupted_state(target_backend: str) -> None:
     bad_feat["features"] = arr.tobytes()
     with pytest.raises(ValueError):
         model._import_state(bad_feat)
+
+
+def test_rust_import_state_rejects_hardened_invariants() -> None:
+    model = HalfSpaceTrees(n_trees=2, height=3, window_size=4, seed=7, backend="rust")
+    uninit = dict(model._export_state())
+    uninit["dim"] = 2
+    with pytest.raises(ValueError):
+        model._import_state(uninit)
+
+    for event in _events(seed=8, n_events=5, n_features=2):
+        model.learn_one(event)
+    good = model._export_state()
+
+    bad_ref = dict(good, reference_window_size=2)
+    ws_lo = np.frombuffer(good["workspaces_lower"], dtype="<f8").copy()
+    ws_hi = np.frombuffer(good["workspaces_upper"], dtype="<f8")
+    ws_lo[0] = ws_hi[0] + 1.0
+    bad_ws = dict(good, workspaces_lower=ws_lo.tobytes())
+    l_mass = np.frombuffer(good["l_mass"], dtype="<u8").copy()
+    l_mass[0] = 5
+    bad_lmass = dict(good, l_mass=l_mass.tobytes())
+    r_mass = np.frombuffer(good["r_mass"], dtype="<u8").copy()
+    r_mass[0] = 5
+    bad_rmass = dict(good, r_mass=r_mass.tobytes())
+
+    for broken in (bad_ref, bad_ws, bad_lmass, bad_rmass):
+        with pytest.raises(ValueError):
+            model._import_state(broken)
