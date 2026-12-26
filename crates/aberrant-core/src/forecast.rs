@@ -1,5 +1,6 @@
 //! Arithmetic shared by residual detectors, forecasting and calibration.
 
+pub mod recursive;
 pub mod regression;
 pub mod seasonal;
 pub mod trees;

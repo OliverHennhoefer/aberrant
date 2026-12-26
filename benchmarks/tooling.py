@@ -388,6 +388,24 @@ def _trees(backend: str, values: list[float]) -> Iterator[Case]:
             )
 
 
+def _recursive(backend: str, values: list[float]) -> Iterator[Case]:
+    for cls, options in (
+        (forecast.AutoRegressive, {"order": 4, "difference": 1}),
+        (
+            forecast.EchoStateForecaster,
+            {"seed": 42, "n_reservoir": 32, "leak_rate": 0.7},
+        ),
+    ):
+        for horizon in (1, 24):
+            yield Case(
+                "recursive",
+                f"{cls.__name__}@{horizon}",
+                lambda cls=cls, options=options, horizon=horizon: _forecast_step(
+                    _component(cls, backend, horizon=horizon, **options), values
+                ),
+            )
+
+
 def cases(backend: str, events: int) -> Iterator[Case]:
     rng = np.random.default_rng(42)
     values = (
@@ -403,6 +421,7 @@ def cases(backend: str, events: int) -> Iterator[Case]:
     yield from _features(backend, values)
     yield from _regressors(backend, values)
     yield from _trees(backend, values)
+    yield from _recursive(backend, values)
 
 
 def _trace(results: list[Any]) -> str:

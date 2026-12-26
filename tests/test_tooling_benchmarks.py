@@ -205,3 +205,13 @@ def test_regression_tree_cases_cover_each_leaf_mode():
         for cls in ("HoeffdingTreeRegressor", "AdaptiveRandomForestRegressor")
         for mode in ("mean", "linear", "adaptive")
     }
+
+
+def test_recursive_cases_compare_every_forecast_lead():
+    cases = [c for c in tooling.cases("python", 105) if c.suite == "recursive"]
+    assert len(cases) == 4
+    for case in cases:
+        step = case.build()
+        for i in range(105):
+            issued = step(i)
+        assert len(issued.mean) == int(case.name.split("@")[1])

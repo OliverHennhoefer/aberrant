@@ -6,11 +6,13 @@ from collections import deque
 
 import numpy as np
 
+from aberrant._utils.backend import Backend
 from aberrant._utils.validation import (
     coerce_event_number,
     coerce_finite_number,
     coerce_integer_count,
 )
+from aberrant.base._backend import BackendSupport
 from aberrant.base.forecast import Forecast
 from aberrant.base.readiness import Readiness
 from aberrant.forecast._arithmetic import LeadErrors, finite, fsum
@@ -35,7 +37,7 @@ def _differencing(
     )
 
 
-class AutoRegressive(BaseForecaster):
+class AutoRegressive(BackendSupport, BaseForecaster):
     """Forecast with a seasonal autoregression whose weights adapt online.
 
     The series is differenced ``difference`` times and seasonally
@@ -56,6 +58,7 @@ class AutoRegressive(BaseForecaster):
     that smoothing methods leave in their errors.
 
     Args:
+        backend: Select Python, require Rust, or use Rust when installed (auto).
         horizon: Largest lead to forecast.
         order: Number of non-seasonal lags ``p``, at least 0.
         season_length: Observations per cycle ``m``; 1 for none.
@@ -126,8 +129,10 @@ class AutoRegressive(BaseForecaster):
         delta: float = 1000.0,
         residual_alpha: float = 0.05,
         min_scale: float = 1e-6,
+        backend: Backend = "auto",
     ) -> None:
         super().__init__(horizon=horizon)
+        self._init_backend(backend)
         self.order = coerce_integer_count(order, label="order", minimum=0)
         self.season_length = coerce_integer_count(season_length, label="season_length")
         self.seasonal_order = coerce_integer_count(
@@ -192,7 +197,11 @@ class AutoRegressive(BaseForecaster):
         self._stale = 0
         self._last = 0.0
         self._errors = LeadErrors(
-            self.horizon, self.residual_alpha, self.min_scale, seeded=False
+            self.horizon,
+            self.residual_alpha,
+            self.min_scale,
+            seeded=False,
+            backend=self.backend,
         )
 
     @property
@@ -235,6 +244,7 @@ class AutoRegressive(BaseForecaster):
                     self._design(self._differenced),
                     differenced,
                     self.forgetting,
+                    rust=self._rust,
                 )
                 updates += 1
         mae = (
@@ -270,6 +280,15 @@ class AutoRegressive(BaseForecaster):
         differencing: tuple[tuple[int, float], ...],
     ) -> tuple[float, ...]:
         """Recursive forecasts of leads ``1..horizon`` from the new state."""
+        if self._rust is not None:
+            path = self._rust.ForecastPath(self._lags, differencing, values, lagged)
+            design = np.empty_like(weights)
+            outputs = []
+            with np.errstate(over="ignore", invalid="ignore"):
+                for _ in range(self.horizon):
+                    path.design(design)
+                    outputs.append(path.advance(float(weights @ design)))
+            return tuple(outputs)
         means = []
         for _ in range(self.horizon):
             with np.errstate(over="ignore", invalid="ignore"):
