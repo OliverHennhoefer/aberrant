@@ -28,7 +28,8 @@ from typing import Any
 
 import numpy as np
 
-from aberrant import calibration, drift, forecast, transform
+from aberrant import calibration, drift, evaluate, forecast, transform
+from aberrant.model import NullModel, RandomModel
 from aberrant.model.distance import LocalOutlierFactor
 from aberrant.model.sketch import LODA
 
@@ -47,6 +48,7 @@ class Case:
     suite: str
     name: str
     build: Callable[[], Step]
+    max_steps: int | None = None  # Batch metrics consume a full sample per call.
 
 
 def _options(component: Callable[..., Any], backend: str) -> dict[str, Any]:
@@ -528,6 +530,66 @@ def _extreme(backend: str, values: list[float]) -> Iterator[Case]:
             )
 
 
+def _prequential_step(backend: str, values: list[float], width: int) -> Step:
+    evaluator = _component(
+        evaluate.PrequentialEvaluator,
+        backend,
+        NullModel(backend="python"),
+        measure_time=False,
+    )
+    rows = [{f"x{j}": v + j for j in range(width)} for v in values]
+
+    def step(i: int) -> Any:
+        return evaluator.update(rows[i], i % 2)
+
+    return step
+
+
+def _ranking_step(backend: str, size: int) -> Step:
+    evaluator = _component(
+        evaluate.PrequentialEvaluator,
+        backend,
+        RandomModel(seed=42, backend="python"),
+        measure_time=False,
+        metrics=True,
+        metric_window_size=size,
+    )
+    for i in range(size):
+        evaluator.update({"x": float(i)}, int(i % 17 < 3))
+    return lambda i: evaluator.result()
+
+
+def _range_step(backend: str, size: int, margin: int) -> Step:
+    rng = np.random.default_rng(42)
+    labels = (np.arange(size) % 72 < 5).astype(float)
+    scores = np.round(rng.standard_normal(size) + labels, 1)
+    options = _options(evaluate.vus, backend)
+    return lambda i: evaluate.vus(labels, scores, window_size=margin, **options)
+
+
+def _evaluation(backend: str, values: list[float]) -> Iterator[Case]:
+    for width in (2, 32):
+        yield Case(
+            "evaluation",
+            f"prequential@{width}",
+            lambda width=width: _prequential_step(backend, values, width),
+        )
+    for size in (128, 4096):
+        yield Case(
+            "evaluation",
+            f"ranking@{size}",
+            lambda size=size: _ranking_step(backend, size),
+            max_steps=16,
+        )
+    for size, margin in ((512, 24), (4096, 100)):
+        yield Case(
+            "evaluation",
+            f"vus@{size}",
+            lambda size=size, margin=margin: _range_step(backend, size, margin),
+            max_steps=1,
+        )
+
+
 def cases(backend: str, events: int) -> Iterator[Case]:
     rng = np.random.default_rng(42)
     values = (
@@ -548,6 +610,7 @@ def cases(backend: str, events: int) -> Iterator[Case]:
     yield from _nested(backend, values)
     yield from _calibrators(backend, values)
     yield from _extreme(backend, values)
+    yield from _evaluation(backend, values)
 
 
 def _trace(results: list[Any]) -> str:
@@ -561,6 +624,8 @@ def _trace(results: list[Any]) -> str:
 def _measure(
     case: Case, events: int, min_seconds: float, *, include_scores: bool = False
 ) -> dict[str, Any]:
+    if case.max_steps is not None:
+        events = min(events, case.max_steps)
     samples = []
     first = None
     duration = 0
@@ -586,6 +651,7 @@ def _measure(
     row = {
         "case": case.name,
         "suite": case.suite,
+        "steps": events,
         "events_per_second": statistics.median(rates),
         "p99_us": float(np.percentile(np.concatenate(samples), 99) / 1000),
         "trace": first,

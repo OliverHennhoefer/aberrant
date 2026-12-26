@@ -9,6 +9,9 @@ Semantic Versioning.
 
 ### Added
 
+- Optional Rust prequential event validation, average precision, ROC AUC
+  and range-aware VUS curve construction. Evaluation and model backends
+  can be selected independently.
 - Native moving means, peak windows, refit selection and Grimshaw grid
   reductions for SPOT and DSPOT tail calibration.
 - Rust Student-t mixture quantiles, changepoint posteriors, age weights

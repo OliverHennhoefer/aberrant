@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from aberrant._utils.backend import Backend, resolve_backend
 from aberrant._utils.validation import coerce_integer_count
 
 
@@ -24,6 +25,7 @@ def vus(
     *,
     window_size: int,
     thresholds: int = 250,
+    backend: Backend = "auto",
 ) -> VolumeUnderSurface:
     """Volume under the range-based ROC and PR surfaces (Paparrizos et al. 2022).
 
@@ -45,6 +47,8 @@ def vus(
             period of the series is the usual choice.
         thresholds: Number of thresholds, at evenly spaced ranks of the
             sorted scores.
+        backend: Select Python, require Rust, or automatically use native
+            range widening, tied thresholds and curve construction.
 
     Raises:
         ValueError: The series are empty, of different lengths, not binary
@@ -54,34 +58,48 @@ def vus(
     window_size = coerce_integer_count(window_size, label="window_size", minimum=0)
     thresholds = coerce_integer_count(thresholds, label="thresholds", minimum=2)
     n = len(score)
-    positives = float(label.sum())
-    ranges = _ranges(label)
+    rust = resolve_backend(backend)
 
     sorted_score = np.sort(score)
     order_desc = sorted_score[::-1]
     grid = order_desc[np.linspace(0, n - 1, thresholds).astype(int)]
-    predicted = n - np.searchsorted(sorted_score, grid, side="left")
+    if rust is not None:
+        curves = rust.RangeCurves(label, score, grid)
+        tpr = np.empty(thresholds + 2)
+        fpr = np.empty_like(tpr)
+        precision = np.empty(thresholds + 1)
+    else:
+        positives = float(label.sum())
+        ranges = _ranges(label)
+        predicted = n - np.searchsorted(sorted_score, grid, side="left")
 
-    near = _merged(ranges, window_size, n)
-    region = np.concatenate([np.arange(a, b + 1) for a, b in near])
-    order = region[np.argsort(-score[region], kind="stable")]
-    reached = np.searchsorted(-score[order], -grid, side="right")
-    anomalous = label[order] > 0
-    found = np.concatenate([[0], np.cumsum(anomalous)])
+        near = _merged(ranges, window_size, n)
+        region = np.concatenate([np.arange(a, b + 1) for a, b in near])
+        order = region[np.argsort(-score[region], kind="stable")]
+        reached = np.searchsorted(-score[order], -grid, side="right")
+        anomalous = label[order] > 0
+        found = np.concatenate([[0], np.cumsum(anomalous)])
 
     rocs, prs = [], []
     for margin in range(window_size + 1):
-        soft = _extended(label, ranges, margin)
-        segments = _merged(ranges, margin, n)
-        credit = np.concatenate([[0], np.cumsum(np.where(anomalous, 1, soft[order]))])
-        peaks = np.array([score[a : b + 1].max() for a, b in segments])
+        if rust is not None:
+            curves.curve(margin, tpr, fpr, precision)
+        else:
+            soft = _extended(label, ranges, margin)
+            segments = _merged(ranges, margin, n)
+            credit = np.concatenate(
+                [[0], np.cumsum(np.where(anomalous, 1, soft[order]))]
+            )
+            peaks = np.array([score[a : b + 1].max() for a, b in segments])
 
-        tp = credit[reached]
-        positive_mass = (positives + (found[-1] + tp - found[reached])) / 2
-        existence = (peaks[:, None] >= grid).sum(0) / len(segments)
-        tpr = np.concatenate([[0], np.minimum(tp / positive_mass, 1) * existence, [1]])
-        fpr = np.concatenate([[0], (predicted - tp) / (n - positive_mass), [1]])
-        precision = np.concatenate([[1], tp / predicted])
+            tp = credit[reached]
+            positive_mass = (positives + (found[-1] + tp - found[reached])) / 2
+            existence = (peaks[:, None] >= grid).sum(0) / len(segments)
+            tpr = np.concatenate(
+                [[0], np.minimum(tp / positive_mass, 1) * existence, [1]]
+            )
+            fpr = np.concatenate([[0], (predicted - tp) / (n - positive_mass), [1]])
+            precision = np.concatenate([[1], tp / predicted])
 
         rocs.append(np.dot(np.diff(fpr), (tpr[1:] + tpr[:-1]) / 2))
         prs.append(np.dot(np.diff(tpr[:-1]), precision[1:]))

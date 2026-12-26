@@ -10,11 +10,13 @@ from typing import Literal, cast
 import numpy as np
 
 from aberrant import __version__
+from aberrant._utils.backend import Backend
 from aberrant._utils.validation import coerce_event_number, coerce_finite_number
 from aberrant.base import ModelProtocol
 from aberrant.base.protocols import FeatureMap
 from aberrant.catalog import DetectorConfig
 
+from ._backend import EvaluationBackend
 from ._metrics import RankingMetrics
 from ._records import EvaluationRecord, EvaluationResult
 
@@ -42,7 +44,7 @@ def _binary_label(value: object) -> int | None:
     return 1 if value == 1 else 0
 
 
-class PrequentialEvaluator:
+class PrequentialEvaluator(EvaluationBackend):
     """Evaluate anomaly events against prior state, then optionally learn them.
 
     Args:
@@ -64,6 +66,9 @@ class PrequentialEvaluator:
             None explicitly opts into O(n) retention for exact full-stream AP
             and ROC AUC. The window counts labeled scored events, not arrivals.
         measure_time: Measure separate scoring and learning call durations.
+        backend: Select Python, require Rust, or automatically choose the
+            available implementation of event handling and ranking metrics.
+            The model keeps its own backend.
 
     Calls to update, iter_evaluate and evaluate continue the same model and
     evaluator state. Create a new evaluator for each independent comparison.
@@ -82,6 +87,7 @@ class PrequentialEvaluator:
         metrics: bool = False,
         metric_window_size: int | None = 1000,
         measure_time: bool = True,
+        backend: Backend = "auto",
     ) -> None:
         _nonnegative_int(warm_up, "warm_up")
         if metric_window_size is not None:
@@ -109,6 +115,7 @@ class PrequentialEvaluator:
         elif not isinstance(model, ModelProtocol):
             raise TypeError("model must satisfy ModelProtocol or be a DetectorConfig")
 
+        self._init_backend(backend)
         self._ranking = RankingMetrics(enabled=metrics, window_size=metric_window_size)
         self._metrics_enabled = metrics
         self.model: ModelProtocol = (
@@ -133,12 +140,16 @@ class PrequentialEvaluator:
         caller's sample. Concurrent calls on one evaluator are unsupported.
         """
         y = _binary_label(label)
-        if not x or any(not isinstance(key, str) or not key for key in x):
-            raise ValueError("Events require non-empty string feature names")
-        event = {
-            key: coerce_event_number(value, label=f"Feature '{key}'")
-            for key, value in x.items()
-        }
+        event: dict[str, float] | None = None
+        if self._rust is not None:
+            event = self._rust.evaluation_event(x)
+        if event is None:
+            if not x or any(not isinstance(key, str) or not key for key in x):
+                raise ValueError("Events require non-empty string feature names")
+            event = {
+                key: coerce_event_number(value, label=f"Feature '{key}'")
+                for key, value in x.items()
+            }
         exclusion: Literal["warm_up", "not_ready"] | None = None
         if self._n_learned < self._warm_up:
             exclusion = "warm_up"
@@ -203,7 +214,7 @@ class PrequentialEvaluator:
 
     def result(self) -> EvaluationResult:
         """Compute a detached snapshot; this never scores or learns a model."""
-        ap, auc, metric_prevalence = self._ranking.snapshot()
+        ap, auc, metric_prevalence = self._ranking.snapshot(self._rust)
         prevalence = self._n_positive / self._n_labeled if self._n_labeled else None
         return EvaluationResult(
             n_seen=self._n_seen,
