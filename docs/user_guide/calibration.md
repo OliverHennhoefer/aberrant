@@ -14,6 +14,31 @@ for t, score in enumerate(scores):
     calibrator.update(t, score)
 ```
 
+## Selecting a backend
+
+`ScoreCalibrator` and `ScoreHistory` accept `backend="auto"` (the default),
+`"python"` and `"rust"`. Install `aberrant[rust]` to use native score
+windows, conformal ranks and rolling ranges. Native histories keep both
+arrival and score order, including ties. DtACI and AgACI can compute
+expert thresholds together. NexCP uses native age-weighted quantiles and
+SAOCP updates the live experts together. Each method still receives
+feedback before the score enters the history.
+
+If you pass non-float values directly to `ScoreHistory.push`, the history
+switches to Python storage so even large integer ranges stay exact.
+
+```python
+from aberrant.calibration import ScoreCalibrator
+
+threshold = ScoreCalibrator("aci", alpha=0.1, backend="python")
+assert threshold.active_backend == "python"
+```
+
+An explicit choice is preserved by `clone` and `reset`. An `"auto"`
+checkpoint reselects its implementation when loaded. Compare the full
+threshold sequences for all methods with three-step feedback delays using
+`python benchmarks/tooling.py --suites calibration`.
+
 ## Delayed feedback
 
 `predict(key)` issues a threshold for one prediction and `update(key, score)`
