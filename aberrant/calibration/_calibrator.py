@@ -6,6 +6,7 @@ import math
 from collections.abc import Hashable
 from typing import Any, Self
 
+from aberrant._utils.backend import Backend
 from aberrant._utils.validation import coerce_event_number, coerce_finite_number
 from aberrant.base._parameters import checked_state, versioned_state
 from aberrant.base.descriptors import invalid
@@ -27,6 +28,8 @@ class ScoreCalibrator:
         alpha: Target miscoverage, so ``1 - alpha`` of scores should fall at
             or below the threshold.
         window_size: Number of recent scores in the calibration window.
+        backend: Select Python, require Rust, or automatically choose the
+            implementation available for the shared score history.
         **params: Method parameters; omitted ones take their defaults.
 
     Raises:
@@ -53,6 +56,7 @@ class ScoreCalibrator:
         *,
         alpha: float,
         window_size: int = _DEFAULT_WINDOW,
+        backend: Backend = "auto",
         **params: object,
     ) -> None:
         spec = CALIBRATORS.get(method)
@@ -69,7 +73,7 @@ class ScoreCalibrator:
         self.method_id = method
         self.alpha = alpha
         self.params = spec.resolve(params)
-        self.history = ScoreHistory(window_size)
+        self.history = ScoreHistory(window_size, backend=backend)
         self.method: OnlineCalibrator = spec.factory(self.history, alpha, self.params)
 
     def __getstate__(self) -> dict[str, Any]:
@@ -79,6 +83,16 @@ class ScoreCalibrator:
     def __setstate__(self, state: dict[str, Any]) -> None:
         """Restore state saved by this aberrant version."""
         self.__dict__.update(checked_state(self, state))
+
+    @property
+    def backend(self) -> Backend:
+        """The requested implementation of the calibration window."""
+        return self.history.backend
+
+    @property
+    def active_backend(self) -> str:
+        """The selected implementation of the calibration window."""
+        return self.history.active_backend
 
     @property
     def spec(self) -> CalibratorSpec:
@@ -112,6 +126,7 @@ class ScoreCalibrator:
             "method": self.method_id,
             "alpha": self.alpha,
             "window_size": self.history.window_size,
+            **({"backend": self.backend} if self.backend != "auto" else {}),
             **self.params,
         }
 
@@ -126,7 +141,11 @@ class ScoreCalibrator:
 
     def __repr__(self) -> str:
         """Show the method, ``alpha`` and every parameter not at its default."""
-        defaults = {"window_size": _DEFAULT_WINDOW, **self.spec.defaults()}
+        defaults = {
+            "window_size": _DEFAULT_WINDOW,
+            "backend": "auto",
+            **self.spec.defaults(),
+        }
         shown = "".join(
             f", {name}={value!r}"
             for name, value in self.get_params().items()

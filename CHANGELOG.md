@@ -9,6 +9,9 @@ Semantic Versioning.
 
 ### Added
 
+- Optional Rust score histories for every `ScoreCalibrator` method, plus
+  native conformal ranks, adaptive expert thresholds and age-weighted
+  quantiles for NexCP. Checkpoints retain delayed feedback and tied ranks.
 - Optional Rust lag vectors, inverse differences and per-lead ensemble
   updates for `LagForecaster` and `EnsembleForecaster`. The forecaster
   comparison script can now pin a backend for every nested model.

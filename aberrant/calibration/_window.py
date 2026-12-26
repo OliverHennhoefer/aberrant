@@ -6,7 +6,9 @@ import bisect
 import math
 from collections import deque
 from itertools import islice
+from typing import Any, Literal
 
+from aberrant._utils.backend import Backend, resolve_backend
 from aberrant._utils.validation import coerce_integer_count
 
 # The longest lookback a method asks of the history, beyond its window.
@@ -28,9 +30,13 @@ class ScoreHistory:
         window_size: Number of recent scores in the calibration window.
         lookback: Number of recent scores that :meth:`recent`,
             :meth:`recent_range` and :meth:`spread` can reach.
+        backend: Use Python, require Rust, or automatically select the
+            available implementation of the bounded history.
     """
 
-    def __init__(self, window_size: int, lookback: int = LOOKBACK) -> None:
+    def __init__(
+        self, window_size: int, lookback: int = LOOKBACK, *, backend: Backend = "auto"
+    ) -> None:
         self.window_size = coerce_integer_count(window_size, label="window_size")
         self.lookback = max(
             self.window_size, coerce_integer_count(lookback, label="lookback")
@@ -40,6 +46,44 @@ class ScoreHistory:
         self._sorted: list[float] = []
         self._count = 0
         self._max_abs = 0.0
+        self.backend = backend
+        module = resolve_backend(backend)
+        self._native: Any = (
+            None
+            if module is None
+            else module.CalibrationWindow(self.window_size, self.lookback)
+        )
+
+    @property
+    def active_backend(self) -> Literal["python", "rust"]:
+        """The implementation holding this history."""
+        return "rust" if self._native is not None else "python"
+
+    def __getstate__(self) -> dict[str, Any]:
+        """Preserve both orderings, including signed zero among equal scores."""
+        state = vars(self).copy()
+        native = state.pop("_native")
+        if native is not None:
+            state["_recent"] = deque(
+                native.recent(self.lookback + 1), maxlen=self.lookback + 1
+            )
+            state["_sorted"] = native.ordered
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        vars(self).update(state)
+        self.backend = state.get("backend", "auto")
+        module = resolve_backend(self.backend)
+        self._native = None
+        if (
+            module is not None
+            and all(_fits_float(x) for x in self._recent)
+            and all(_fits_float(x) for x in self._sorted)
+        ):
+            self._native = module.CalibrationWindow(self.window_size, self.lookback)
+            self._native.restore(list(self._recent), self._sorted)
+            self._recent = deque(maxlen=self.lookback + 1)
+            self._sorted = []
 
     @property
     def count(self) -> int:
@@ -49,6 +93,9 @@ class ScoreHistory:
     @property
     def window_sorted(self) -> list[float]:
         """The calibration window in ascending order. Do not mutate."""
+        if self._native is not None:
+            scores: list[float] = self._native.ordered
+            return scores
         return self._sorted
 
     @property
@@ -58,6 +105,16 @@ class ScoreHistory:
 
     def push(self, score: float) -> None:
         """Add a score, dropping the oldest one from the window when full."""
+        if self._native is not None:
+            if _fits_float(score):
+                self._max_abs = self._native.push(score, self._max_abs)
+                self._count += 1
+                return
+            # Direct ScoreHistory callers can provide other numeric types.
+            # Keep their comparisons and return values in their original type.
+            self._recent.extend(self._native.recent(self.lookback + 1))
+            self._sorted = self._native.ordered
+            self._native = None
         self._recent.append(score)
         self._count += 1
         bisect.insort_left(self._sorted, score)
@@ -71,6 +128,9 @@ class ScoreHistory:
             raise ValueError(
                 f"The history keeps the last {self.lookback} scores; {n} were asked for"
             )
+        if self._native is not None and n >= 0:
+            tail: list[float] = self._native.recent(n)
+            return tail
         out = list(islice(reversed(self._recent), n))
         out.reverse()
         return out
@@ -81,6 +141,8 @@ class ScoreHistory:
             raise ValueError(
                 f"The history keeps the last {self.lookback} scores; {n} were asked for"
             )
+        if self._native is not None and n >= 0:
+            return float(self._native.range(n, False))
         if n == self.window_size:
             if not self._sorted:
                 return 0.0
@@ -93,6 +155,8 @@ class ScoreHistory:
             raise ValueError(
                 f"The history keeps the last {self.lookback} scores; {n} were asked for"
             )
+        if self._native is not None and n >= 0:
+            return float(self._native.range(n, True))
         if n == self.window_size:
             if not self._sorted:
                 return 0.0
@@ -127,7 +191,19 @@ class ScoreHistory:
 
         ``+inf`` when that rank exceeds the window, ``-inf`` when ``beta <= 0``.
         """
-        return conformal_quantile(self._sorted, beta)
+        if self._native is not None and beta <= 1.0:
+            return float(self._native.quantile(beta))
+        return conformal_quantile(self.window_sorted, beta)
+
+    def _beta(self, score: float) -> float:
+        if self._native is not None:
+            return float(self._native.beta(score))
+        return 1 - bisect.bisect_left(self._sorted, score) / (len(self._sorted) + 1)
+
+
+def _fits_float(value: float) -> bool:
+    """An integer spread can exceed exact binary64 even when its endpoints fit."""
+    return type(value) is float and math.isfinite(value)
 
 
 def conformal_quantile(sorted_scores: list[float], beta: float) -> float:

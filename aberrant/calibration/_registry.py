@@ -228,7 +228,7 @@ CALIBRATORS: Mapping[str, CalibratorSpec] = MappingProxyType({
             "Weighted split conformal with geometric weights rho^age, robust to drift.",
             "conformal", "long_run",
             (_discount("rho", "Decay", 0.99, "Weight of a score one step older."),),
-            lambda h, a, p: NexCP(a, p["rho"], 500),
+            lambda h, a, p: NexCP(a, p["rho"], 500, backend=h.backend),
         ),
         CalibratorSpec(
             "eci", "ECI", "Wu, Hu, Bao, Xia & Zou, ICLR 2025",

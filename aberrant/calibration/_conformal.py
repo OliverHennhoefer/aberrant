@@ -6,7 +6,9 @@ import bisect
 import math
 from collections import deque
 from collections.abc import Hashable, Sequence
+from typing import Any
 
+from aberrant._utils.backend import Backend, resolve_backend
 from aberrant.calibration._window import ScoreHistory, pinball
 
 DEFAULT_GAMMAS = (0.001, 0.002, 0.004, 0.008, 0.016, 0.032, 0.064, 0.128)
@@ -85,7 +87,11 @@ class DtACI:
 
     def predict(self, key: Hashable) -> float:
         h = self.history
-        self.pending[key] = [h.cap(h.conformal_quantile(1 - a)) for a in self.alphas]
+        self.pending[key] = (
+            h._native.thresholds(self.alphas, h.max_abs_score, False)
+            if h._native is not None
+            else [h.cap(h.conformal_quantile(1 - a)) for a in self.alphas]
+        )
         a = sum(w * x for w, x in zip(self.weights, self.alphas, strict=True))
         return h.cap(h.conformal_quantile(1 - a))
 
@@ -94,9 +100,7 @@ class DtACI:
         if qs is None:
             return
         # beta_t = sup{beta : score <= Q_{1-beta}} on the current window.
-        ordered = self.history.window_sorted
-        below = bisect.bisect_left(ordered, score)
-        beta = 1 - below / (len(ordered) + 1)
+        beta = self.history._beta(score)
         k = len(self.alphas)
         total = 0.0
         for i in range(k):
@@ -135,7 +139,12 @@ class AgACI:
         return cap if q > 0 else -cap
 
     def predict(self, key: Hashable) -> float:
-        qs = [self._expert(a) for a in self.alphas]
+        native = self.history._native
+        qs = (
+            native.thresholds(self.alphas, self.history.max_abs_score, True)
+            if native is not None
+            else [self._expert(a) for a in self.alphas]
+        )
         self.pending[key] = qs
         top = max(self.log_weights)
         num = den = 0.0
@@ -244,13 +253,17 @@ class NexCP:
     The test point carries unit mass at ``+inf``.
     """
 
-    def __init__(self, alpha: float, rho: float, max_len: int) -> None:
+    def __init__(
+        self, alpha: float, rho: float, max_len: int, *, backend: Backend = "python"
+    ) -> None:
         self.alpha = alpha
         self.rho = rho
-        self.scores = SortedScores(max_len)
         self._powers = [rho**age for age in range(max_len)]
+        self.scores = SortedScores(max_len, backend=backend, weights=self._powers)
 
     def predict(self, key: Hashable) -> float:
+        if self.scores._native is not None:
+            return float(self.scores._native.quantile(self.alpha))
         items = self.scores.items
         if not items:
             return math.inf
@@ -394,7 +407,17 @@ class SAOCP:
         self.experts: list[_Expert] = []
         self.t = 1
 
+    # Reuse the aggregate from the previous native update until expiry.
+    _next: float | None = None
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = vars(self).copy()
+        state.pop("_next", None)
+        return state
+
     def _meta(self) -> float:
+        if self._next is not None:
+            return self._next
         if not self.experts:
             initial = initial_threshold(self.history, self.alpha)
             return 0.0 if initial is None else initial
@@ -417,14 +440,29 @@ class SAOCP:
         spread = self.history.spread(self.scale_window) or abs(score) or 1.0
         tau = 1 - self.alpha
         start = self._meta()
+        self._next = None
         self.experts = [e for e in self.experts if e.age <= e.lifetime]
-        u, t = 0, self.t
-        while t % 2 == 0:
-            t //= 2
-            u += 1
-        self.experts.append(_Expert(self.t, self.g * 2**u, start))
-        meta_loss = pinball(score, self._meta(), tau)
+        # The lowest set bit is 2 raised to the number of trailing zeros.
+        lifetime = self.g * (self.t & -self.t)
+        self.experts.append(_Expert(self.t, lifetime, start))
         norm = math.sqrt(3) * spread * max(self.alpha, tau)
+        native = self.history._native
+        # The scalar path preserves Python's division error when 1-alpha
+        # rounds to 1, and its integer ages beyond exact binary64 counts.
+        if native is not None and tau < 1 and self.t <= 2**53:
+            self._next, updated = native.learn_experts(
+                [(e.prior, e.age, e.q, e.g2, e.z, e.wz) for e in self.experts],
+                score,
+                spread,
+                tau,
+                norm,
+            )
+            for e, row in zip(self.experts, updated, strict=True):
+                e.q, e.g2, e.z, e.wz = row
+                e.age += 1
+            self.t += 1
+            return
+        meta_loss = pinball(score, self._meta(), tau)
         for e in self.experts:
             w = e.weight()
             gm = min(
@@ -446,17 +484,56 @@ class SAOCP:
 class SortedScores:
     """Scores in ascending order with their arrival index, the newest ``max_len``."""
 
-    def __init__(self, max_len: int) -> None:
+    def __init__(
+        self,
+        max_len: int,
+        *,
+        backend: Backend = "python",
+        weights: list[float] | None = None,
+    ) -> None:
+        self.backend = backend
+        self._weights = [] if weights is None else weights
+        module = resolve_backend(backend)
+        self._native: Any = (
+            None if module is None else module.WeightedWindow(max_len, self._weights)
+        )
         self.max_len = max_len
         self.items: list[tuple[float, int]] = []
         self._recent: deque[float] = deque()
         self.n = 0
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = vars(self).copy()
+        native = state.pop("_native")
+        if native is not None:
+            state["_recent"] = deque(native.recent())
+            state["items"] = [
+                (score, self.newest - age) for score, age in native.items()
+            ]
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        vars(self).update(state)
+        self.backend = state.get("backend", "python")
+        self._weights = state.get("_weights", [])
+        module = resolve_backend(self.backend)
+        self._native = None
+        if module is not None:
+            self._native = module.WeightedWindow(self.max_len, self._weights)
+            for score in self._recent:
+                self._native.push(score)
+            self._recent = deque()
+            self.items = []
 
     @property
     def newest(self) -> int:
         return self.n - 1
 
     def push(self, score: float) -> None:
+        if self._native is not None:
+            self._native.push(score)
+            self.n += 1
+            return
         items = self.items
         pos = bisect.bisect_left(items, (score, -1))
         items.insert(pos, (score, self.n))

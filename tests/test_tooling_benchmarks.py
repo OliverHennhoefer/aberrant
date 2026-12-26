@@ -236,3 +236,16 @@ def test_nested_cases_isolate_child_costs():
         for i in range(105):
             issued = step(i)
         assert len(issued.mean) == int(case.name.split("@")[1].split("-")[0])
+
+
+def test_all_calibration_methods_have_a_delayed_benchmark():
+    cases = {
+        c.name: c for c in tooling.cases("python", 105) if c.suite == "calibration"
+    }
+    for method in tooling.calibration.CALIBRATORS:
+        step = cases[f"calibration@{method}"].build()
+        assert all(step(i) == float("inf") for i in range(4))
+        for i in range(4, 105):
+            step(i)
+    for window in (100, 1024):
+        assert len(cases[f"history@{window}"].build()(0)) == 3

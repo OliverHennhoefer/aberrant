@@ -170,6 +170,7 @@ jobs:
         run: |
           uv run --locked --extra rust python -m pytest \
             tests/test_*_rust.py \
+            tests/calibration/ \
             tests/transformers/ \
             tests/drift/ \
             tests/test_stream_longevity_core.py \

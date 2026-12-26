@@ -4,6 +4,7 @@
 //! that tests can run both side by side; they are not a public API yet.
 
 mod buffers;
+mod calibration;
 mod covariance;
 mod deep;
 mod detectors;
@@ -71,6 +72,7 @@ mod aberrant_rs {
         crate::recursive::register(module)?;
         crate::kalman::register(module)?;
         crate::forecast_ensemble::register(module)?;
+        crate::calibration::register(module)?;
         crate::graph::register(module)
     }
 
