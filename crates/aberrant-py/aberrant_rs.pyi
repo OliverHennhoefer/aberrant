@@ -3,6 +3,8 @@
 from typing import Any, Self, final
 
 __all__ = [
+    "pipeline_forward",
+    "merge_branches",
     "SampleRows",
     "synthetic_walk",
     "ForecastLedger",
@@ -1081,3 +1083,14 @@ class SampleRows:
     def __new__(cls, names: list[str], rows: list[list[Any]]) -> Self: ...
     def __iter__(self) -> Self: ...
     def __next__(self) -> dict[str, Any]: ...
+
+def pipeline_forward(
+    stages: tuple[Any, ...],
+    x: Any,
+    learn: bool,
+    transactional: tuple[bool, ...],
+    stack: Any,
+) -> dict[str, float] | None: ...
+def merge_branches(
+    available: dict[str, dict[str, float]], inputs: tuple[str, ...]
+) -> dict[str, float] | None: ...

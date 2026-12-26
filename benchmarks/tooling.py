@@ -28,8 +28,17 @@ from typing import Any
 
 import numpy as np
 
-from aberrant import calibration, datasets, drift, evaluate, forecast, transform
-from aberrant.model import NullModel, RandomModel
+from aberrant import (
+    calibration,
+    compose,
+    datasets,
+    drift,
+    evaluate,
+    forecast,
+    transform,
+)
+from aberrant.base import Pipeline
+from aberrant.model import NullModel, RandomModel, ThresholdModel
 from aberrant.model.distance import LocalOutlierFactor
 from aberrant.model.sketch import LODA
 
@@ -49,6 +58,7 @@ class Case:
     name: str
     build: Callable[[], Step]
     max_steps: int | None = None  # Batch metrics consume a full sample per call.
+    score_with_state: bool = False
 
 
 def _options(component: Callable[..., Any], backend: str) -> dict[str, Any]:
@@ -658,6 +668,54 @@ def _datasets(backend: str, values: list[float]) -> Iterator[Case]:
         )
 
 
+def _pipeline_step(
+    backend: str, child: str, values: list[float], width: int, branched: bool
+) -> Step:
+    names = [f"x{i}" for i in range(width)]
+    events = [{name: v + (j % 4) / 10 for j, name in enumerate(names)} for v in values]
+    terminal = ThresholdModel(backend=child, ceiling=1.5)
+    scaler = transform.StandardScaler(backend=child)
+    if branched:
+        nodes = [
+            compose.GraphNode(
+                "left", transform.Select(backend=child, features=names[::2])
+            ),
+            compose.GraphNode(
+                "right", transform.Select(backend=child, features=names[1::2])
+            ),
+            compose.GraphNode("scaled", scaler, "left"),
+            compose.MergeNode("full", ("scaled", "right")),
+        ]
+        model = _component(compose.GraphPipeline, backend, nodes, terminal, "full")
+    else:
+        prefix = _component(
+            Pipeline, backend, transform.SignedLog(backend=child), scaler
+        )
+        model = _component(Pipeline, backend, prefix, terminal)
+
+    def step(i: int) -> Any:
+        x = events[i]
+        score = model.score_one(x)
+        model.learn_one(x)
+        return score, model.readiness, getattr(model, "last_learning_outcome", None)
+
+    return step
+
+
+def _pipelines(backend: str, values: list[float]) -> Iterator[Case]:
+    for width in (2, 32):
+        for kind in ("linear", "graph"):
+            for label, child in (("wrapper", "python"), ("all", backend)):
+                yield Case(
+                    "pipelines",
+                    f"{kind}@{width}-{label}",
+                    lambda width=width, kind=kind, child=child: _pipeline_step(
+                        backend, child, values, width, kind == "graph"
+                    ),
+                    score_with_state=True,
+                )
+
+
 def cases(backend: str, events: int) -> Iterator[Case]:
     rng = np.random.default_rng(42)
     values = (
@@ -681,6 +739,7 @@ def cases(backend: str, events: int) -> Iterator[Case]:
     yield from _evaluation(backend, values)
     yield from _forecast_evaluation(backend, values)
     yield from _datasets(backend, values)
+    yield from _pipelines(backend, values)
 
 
 def _trace(results: list[Any]) -> str:
@@ -729,6 +788,9 @@ def _measure(
     }
     if include_scores and case.suite == "parity":
         row["scores"] = results
+    elif include_scores and case.score_with_state:
+        row["scores"] = [step[0] for step in results]
+        row["state_trace"] = _trace([step[1:] for step in results])
     return row
 
 
@@ -780,7 +842,8 @@ def _summary(rows: dict[str, Any], args: argparse.Namespace) -> list[dict[str, A
             raise ValueError("benchmark workers selected different cases")
         exact = len({r["trace"] for runs in pair for r in runs}) == 1
         repeatable = all(len({r["trace"] for r in runs}) == 1 for runs in pair)
-        equal = repeatable and pair[1][0].get("close_scores", exact)
+        same_state = pair[0][0].get("state_trace") == pair[1][0].get("state_trace")
+        equal = repeatable and same_state and pair[1][0].get("close_scores", exact)
         timing = detectors._timing(*pair, args)
         rates = [
             statistics.median(r["events_per_second"] for r in runs) for runs in pair
