@@ -23,8 +23,8 @@ from aberrant import __version__
 Backend = Literal["auto", "python", "rust"]
 BACKENDS: tuple[Backend, ...] = ("auto", "python", "rust")
 
-# ScoreEnsemble learns a history of member scores. Keep that calculation
-# local to the call, including through pipelines and nested ensembles.
+# A score can become an ensemble history entry, a learning decision or a
+# retained ranking value. Propagate that requirement through nested models.
 SCORE_IS_STATE = ContextVar("score_is_state", default=False)
 
 
