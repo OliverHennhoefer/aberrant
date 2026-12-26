@@ -9,6 +9,14 @@ Semantic Versioning.
 
 ### Added
 
+- Optional Rust backends for `KNN`, `RandomModel`, `ThresholdModel` and
+  `NullModel.score_many`. With `backend="auto"`, checkpoints can move
+  between installations with and without the matching extension.
+  `KNN` still accepts `"numpy"` and `"faiss"`.
+- Paired Python and Rust runs in `benchmarks/detectors.py` via
+  `--compare-backends`. `benchmarks/kernels.py` measures batch scoring
+  and random draws, checking outputs and stream positions.
+
 - Optional Rust backend via `pip install "aberrant[rust]"`, which installs
   the companion `aberrant-rs` package pinned to `aberrant`'s exact version
   (`aberrant` itself stays pure Python).

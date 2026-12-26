@@ -118,7 +118,10 @@ implementation.
 | `CellNeighborhoodDetector` | `[0, 1]` from radius-neighbor scarcity | At least `warm_up * slide_size` events and `k + 1` retained points | At most `window_size` points plus cell indexes |
 | `SDOStream` | Non-negative median distance to nearest active observers | `warm_up`, defaulting to at least `n_neighbors` | Exactly up to `max_observers` observers with exponentially faded activity |
 
-`KNN` computes exact float64 distances with NumPy. `backend="faiss"` searches
+`KNN` computes float64 distances in Rust or NumPy. Both paths use the
+same NumPy partition and mean so equal-distance neighbors and rounding
+behave alike. `backend="numpy"` remains an alias for `"python"`.
+`backend="faiss"` searches
 an exact float32 FAISS index instead, which is faster for wide or long windows
 and needs `aberrant[faiss]`.
 
@@ -129,7 +132,7 @@ paper's window-level outlier set; see the
 observer and exponential-fading structure described in the
 [SDOstream paper](https://www.esann.org/sites/default/files/proceedings/2020/ES2020-143.pdf).
 
-`CellNeighborhoodDetector`, `LocalOutlierFactor`, and `SDOStream` accept
+All four distance detectors accept
 `backend="auto"` (default), `"python"`, or `"rust"`. With `aberrant[rust]`
 installed, `"auto"` delegates to `aberrant-rs` and reproduces the Python model;
 without it, `"auto"` uses Python and `"rust"` raises `ImportError`. Pickles
@@ -503,6 +506,12 @@ configuration the members are nested under `models`:
 | `ThresholdModel` | Stateless binary output: `1.0` when any configured ceiling or floor is violated, otherwise `0.0`. Scalar bounds apply to every supplied feature; mapping bounds ignore unconfigured feature names. |
 | `NullModel` | Stateless baseline that always returns `0.0`. |
 | `RandomModel` | Uniform `[0, 1)` baseline. Each `score_one` consumes one draw from its model-local generator; `learn_one` is a no-op. |
+
+All three accept `backend="auto"`, `"python"` and `"rust"`. The Rust
+implementation of `RandomModel` draws from the same PCG64-DXSM stream
+as the NumPy reference. `ThresholdModel` validates every feature before
+testing its bounds. For `NullModel`, Rust speeds up `score_many` and a
+single event still returns the literal `0.0`.
 
 Models return scores only. To turn a score into an alarm, use a
 `ScoreCalibrator` from [`aberrant.calibration`](calibration.md).

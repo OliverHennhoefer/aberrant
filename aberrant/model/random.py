@@ -1,5 +1,6 @@
 """Random model for baseline anomaly detection."""
 
+from aberrant._utils.backend import Backend
 from aberrant._utils.rng import Rng
 from aberrant.base.model import BaseModel
 
@@ -14,6 +15,8 @@ class RandomModel(BaseModel):
 
     Args:
         seed: Random seed for reproducibility.
+        backend: Use NumPy, require Rust or select automatically. Both
+            streams use the same seed, draw order and portable state.
 
     Examples:
         ```python
@@ -26,11 +29,21 @@ class RandomModel(BaseModel):
         ```
     """
 
-    def __init__(self, *, seed: int = 1) -> None:
+    def __init__(self, *, seed: int = 1, backend: Backend = "auto") -> None:
         """Initialize the random model with a specified seed."""
         super().__init__()
         self.seed = seed
-        self.rng = Rng(seed)
+        self.rng = Rng(seed, backend=backend)
+
+    @property
+    def backend(self) -> Backend:
+        """The requested RNG implementation."""
+        return self.rng.backend
+
+    @property
+    def active_backend(self) -> str:
+        """The implementation consuming the draws."""
+        return self.rng.active_backend
 
     def learn_one(self, x: dict[str, float]) -> None:
         """
@@ -53,4 +66,4 @@ class RandomModel(BaseModel):
         Returns:
             Random float between 0.0 and 1.0.
         """
-        return float(self.rng.uniform(0.0, 1.0))
+        return self.rng.random()

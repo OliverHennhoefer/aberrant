@@ -91,11 +91,12 @@ import operator
 import secrets
 from collections.abc import Sequence
 from functools import lru_cache
-from typing import Any, SupportsIndex, overload
+from typing import Any, Literal, SupportsIndex, overload
 
 import numpy as np
 from numpy.random.bit_generator import ISeedSequence
 
+from aberrant._utils.backend import Backend, resolve_backend
 from aberrant._utils.validation import coerce_integer_count
 
 __all__ = ["Rng", "mix64", "stream_state"]
@@ -185,30 +186,54 @@ class Rng:
         seed: Non-negative integer below ``2**64``, or ``None`` for a seed
             from the operating system.
         path: Further key words, as appended by :meth:`child`.
+        backend: Generator implementation. The default keeps the NumPy
+            reference stream independent of the optional extension.
     """
 
-    __slots__ = ("_bits", "_generator", "key")
+    __slots__ = ("_bits", "_generator", "_native", "backend", "key")
 
-    def __init__(self, seed: int | None = None, *, path: Sequence[int] = ()) -> None:
+    def __init__(
+        self,
+        seed: int | None = None,
+        *,
+        path: Sequence[int] = (),
+        backend: Backend = "python",
+    ) -> None:
+        module = resolve_backend(backend)
         root = secrets.randbits(64) if seed is None else _word(seed, "seed")
         key = (root, *(_word(word, "stream path word") for word in path))
         self.key: tuple[int, ...] = key
+        self.backend = backend
+        self._native = None if module is None else module.Rng(root, path=list(key[1:]))
+        if self._native is not None:
+            return
         self._bits = np.random.PCG64DXSM(_NO_SEED)  # type: ignore[arg-type]
         self.state = stream_state(key)
         self._generator = np.random.Generator(self._bits)
 
     def child(self, *path: int) -> Rng:
         """Return the independent stream whose key extends this one's."""
-        return Rng(self.key[0], path=(*self.key[1:], *path))
+        return Rng(self.key[0], path=(*self.key[1:], *path), backend=self.backend)
+
+    @property
+    def active_backend(self) -> Literal["python", "rust"]:
+        """The implementation advancing this stream."""
+        return "python" if self._native is None else "rust"
 
     @property
     def state(self) -> tuple[int, int]:
         """The 128-bit generator state and increment."""
+        if self._native is not None:
+            s, inc = self._native.state
+            return s, inc
         state = self._bits.state["state"]
         return int(state["state"]), int(state["inc"])
 
     @state.setter
     def state(self, value: tuple[int, int]) -> None:
+        if self._native is not None:
+            self._native.state = value
+            return
         self._bits.state = {
             "bit_generator": "PCG64DXSM",
             "state": {"state": value[0], "inc": value[1]},
@@ -218,16 +243,21 @@ class Rng:
 
     def advance(self, delta: int) -> None:
         """Move the stream as if ``delta`` outputs were drawn; negative rewinds."""
-        self._bits.advance(delta)
+        if self._native is not None:
+            # Steps are modulo the full period. PyO3 takes a signed i128.
+            half = 1 << 127
+            self._native.advance((operator.index(delta) + half) % (2 * half) - half)
+        else:
+            self._bits.advance(delta)
 
     def __reduce__(self) -> tuple[Any, ...]:
-        return (_restore, (self.key, self.state))
+        return (_restore, (self.key, self.state, self.backend))
 
     def __copy__(self) -> Rng:
-        return _restore(self.key, self.state)
+        return _restore(self.key, self.state, self.backend)
 
     def __deepcopy__(self, memo: dict[int, Any]) -> Rng:
-        return _restore(self.key, self.state)
+        return _restore(self.key, self.state, self.backend)
 
     def __repr__(self) -> str:
         return f"Rng(key={self.key})"
@@ -240,6 +270,12 @@ class Rng:
     def raw(self, size: int | tuple[int, ...]) -> np.ndarray: ...
     def raw(self, size: int | tuple[int, ...] | None = None) -> int | np.ndarray:
         """Return generator outputs as unsigned 64-bit integers."""
+        if self._native is not None:
+            if size is None:
+                return int(self._native.raw())
+            output = np.empty(size, dtype=np.uint64)
+            self._native.fill_raw(output if output.ndim else output.reshape(1))
+            return output
         if size is None:
             return int(self._bits.random_raw())
         shape = _shape(size)
@@ -252,6 +288,12 @@ class Rng:
     def random(self, size: int | tuple[int, ...] | None = None) -> float | np.ndarray:
         """Return doubles in ``[0, 1)``, ``(next() >> 11) * 2**-53`` each."""
         # NumPy computes exactly this for PCG64DXSM; the tests pin it.
+        if self._native is not None:
+            if size is None:
+                return float(self._native.random())
+            output = np.empty(size, dtype=np.float64)
+            self._native.fill_random(output if output.ndim else output.reshape(1))
+            return output
         return self._generator.random(size)
 
     def uniform(
@@ -261,14 +303,21 @@ class Rng:
         size: int | tuple[int, ...] | None = None,
     ) -> Any:
         """Interpolate between the bounds, even if their difference overflows."""
+        if (
+            self._native is not None
+            and size is None
+            and type(low) is float
+            and type(high) is float
+        ):
+            return float(self._native.uniform(low, high))
         if size is None and np.ndim(low) == 0 and np.ndim(high) == 0:
             lo, hi = float(low), float(high)
             width = hi - lo
-            u = self._generator.random()
+            u = self.random()
             if math.isinf(width):
                 return lo * (1.0 - u) + hi * u
             return lo + width * u
-        draws = self._generator.random(_shape(size, low, high))
+        draws = self.random(_shape(size, low, high))
         lows, highs = np.asarray(low, dtype=float), np.asarray(high, dtype=float)
         with np.errstate(over="ignore"):
             widths = highs - lows
@@ -285,6 +334,8 @@ class Rng:
 
     def _bounded(self, span: int) -> int:
         """Return one integer in ``[0, span)`` for ``1 <= span <= 2**64``."""
+        if self._native is not None:
+            return int(self._native.integers(span))
         if span == _TWO_64:
             return int(self._bits.random_raw())
         threshold = (_TWO_64 - span) % span
@@ -299,7 +350,7 @@ class Rng:
         thresholds = (np.uint64(0) - spans) % spans
         start = 0
         while start < spans.size:
-            raw = self._bits.random_raw(spans.size - start)
+            raw = self.raw(spans.size - start)
             high, low = _product(raw, spans[start:])
             rejected = np.flatnonzero(low < thresholds[start:])
             if rejected.size == 0:
@@ -308,7 +359,7 @@ class Rng:
             first = int(rejected[0])
             out[start : start + first] = high[:first]
             # Return the outputs after the rejected one to the stream.
-            self._bits.advance(-(raw.size - first - 1))
+            self.advance(-(raw.size - first - 1))
             start += first
         return out
 
@@ -334,8 +385,11 @@ class Rng:
             return kind.type(lo + self._bounded(span))
         shape = _shape(size)
         count = math.prod(shape)
-        if span == _TWO_64:
-            offsets = self._bits.random_raw(count)
+        if self._native is not None:
+            offsets = np.empty(count, dtype=np.uint64)
+            self._native.fill_bounded(offsets, span)
+        elif span == _TWO_64:
+            offsets = self.raw(count)
         else:
             offsets = self._bounded_many(np.full(count, span, dtype=np.uint64))
         values = offsets + np.uint64(lo & _MASK64)
@@ -348,6 +402,8 @@ class Rng:
     def _partial_shuffle(self, n: int, size: int) -> np.ndarray:
         if size == 0:
             return np.empty(0, dtype=np.int64)
+        if self._native is not None:
+            return np.asarray(self._native.sample(n, size), dtype=np.int64)
         spans = np.arange(n, n - size, -1, dtype=np.uint64)
         targets = (
             self._bounded_many(spans) + np.arange(size, dtype=np.uint64)
@@ -376,7 +432,7 @@ class Rng:
         if not 0.0 < cdf[-1] < math.inf:
             raise ValueError("probabilities must not all be zero or sum to infinity")
         cdf /= cdf[-1]
-        index = np.searchsorted(cdf, self._generator.random(size), side="right")
+        index = np.searchsorted(cdf, self.random(size), side="right")
         return int(index) if size is None else index
 
     def choice(
@@ -418,7 +474,7 @@ class Rng:
     def standard_normal(self, size: int | tuple[int, ...] | None = None) -> Any:
         """Return Box-Muller normals, two uniforms each."""
         shape = _shape(1 if size is None else size)
-        draws = self._generator.random(2 * math.prod(shape))
+        draws = self.random(2 * math.prod(shape))
         values = np.sqrt(-2.0 * np.log(1.0 - draws[0::2])) * np.cos(
             _TWO_PI * draws[1::2]
         )
@@ -440,8 +496,8 @@ class Rng:
     def standard_exponential(self, size: int | tuple[int, ...] | None = None) -> Any:
         """Return ``-log(1 - random())``."""
         if size is None:
-            return float(-np.log(1.0 - self._generator.random()))
-        return -np.log(1.0 - self._generator.random(size))
+            return float(-np.log(1.0 - self.random()))
+        return -np.log(1.0 - self.random(size))
 
     def poisson(self, lam: float, size: int | tuple[int, ...] | None = None) -> Any:
         """Return Poisson counts by table inversion."""
@@ -451,12 +507,14 @@ class Rng:
         parts = max(1, math.ceil(lam / _POISSON_PART))
         table = _poisson_table(lam / parts)
         shape = _shape(1 if size is None else size)
-        draws = self._generator.random((math.prod(shape), parts))
+        draws = self.random((math.prod(shape), parts))
         counts = np.searchsorted(table, draws, side="right").sum(axis=1)
         return int(counts[0]) if size is None else counts.reshape(shape)
 
 
-def _restore(key: tuple[int, ...], state: tuple[int, int]) -> Rng:
-    rng = Rng(key[0], path=key[1:])
+def _restore(
+    key: tuple[int, ...], state: tuple[int, int], backend: Backend = "python"
+) -> Rng:
+    rng = Rng(key[0], path=key[1:], backend=backend)
     rng.state = state
     return rng

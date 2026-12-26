@@ -1,8 +1,19 @@
 //! Distance-based streaming anomaly detectors.
 
+pub mod knn;
 pub mod lof;
 pub mod nets;
 pub mod sdostream;
+
+/// Match a contiguous `NumPy` reduction, including releases which call
+/// the pairwise loop separately for each iterator buffer.
+pub(crate) fn array_sum(values: &[f64], block: usize) -> f64 {
+    if block == 0 || block >= values.len() {
+        sum_like_numpy(values)
+    } else {
+        values.chunks(block).map(sum_like_numpy).sum()
+    }
+}
 
 /// Sum a slice of floats in the exact pairwise order `NumPy` uses for a
 /// contiguous 1D reduction (`< 8` sequential, `<= 128` 8-way interleaved,

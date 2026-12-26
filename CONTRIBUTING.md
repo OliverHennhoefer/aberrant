@@ -58,6 +58,21 @@ series data by default. Add `--suites graph` for the four graph detectors
 on discrete edge streams, or `--suites tabular,series,graph` for all three
 suites. To measure a Rust port, include `--extra rust` in `uv run`.
 
+Use `--compare-backends` for a paired comparison from the same checkout.
+It requires the extension and pins the two workers to `python` and `rust`.
+The benchmark checks the selected implementation before timing. Use
+`--backend python` or `--backend rust` for a single measurement. With
+`--against REF` set `--base-backend python` to measure the earlier Python
+implementation even when the extension is installed. Both workers share
+the installed extension, so this cannot compare two builds of the Rust code.
+
+```bash
+uv run --locked --extra rust python benchmarks/detectors.py \
+    --cases knn,null,random,threshold --compare-backends --pareto \
+    --require-same-scores --json .benchmarks/detectors.json
+uv run --locked --extra rust python benchmarks/kernels.py
+```
+
 The benchmark reports events per second, per-event latency, pickled state
 size, traced memory, the event at which the detector becomes ready, ROC-AUC,
 PR-AUC and a fingerprint of its exact scores. Python's `tracemalloc` misses
