@@ -179,6 +179,29 @@ def test_import_state_rejects_corrupted_state(target_backend: str) -> None:
         model._import_state(bad_uninit)
 
 
+@pytest.mark.parametrize("k", [1, 3, 10])
+@pytest.mark.parametrize("distance", ["manhattan", "euclidean"])
+def test_tied_neighbors_match_exactly_when_reused_as_state(k, distance):
+    # Cover both truncated and complete lists and rebuild them after wraparound.
+    def make(backend):
+        return LocalOutlierFactor(
+            k=k, window_size=11, distance=distance, backend=backend
+        )
+
+    python, rust = make("python"), make("rust")
+    token = backend_mod.SCORE_IS_STATE.set(True)
+    try:
+        for i, x in enumerate(_events(42, 100, 2, kind="ties")):
+            if i % 17 == 0:
+                rust = pickle.loads(pickle.dumps(rust))
+            assert rust.score_one(x) == python.score_one(x)
+            python.learn_one(x)
+            rust.learn_one(x)
+            assert rust._export_state() == python._export_state()
+    finally:
+        backend_mod.SCORE_IS_STATE.reset(token)
+
+
 def test_tied_distances_preserve_window_across_eviction():
     # Sorting just the ties, sorting the whole window and using arrival
     # order can give different sums for these non-uniform neighborhoods.

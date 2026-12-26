@@ -117,6 +117,9 @@ Semantic Versioning.
 - Keep the scores that enter `ScoreEnsemble` histories exact across
   backends, including tied LOF neighborhoods and logarithms in LODA and
   RSHash. Standalone scores can still differ by rounding.
+- With `k=1`, `LocalOutlierFactor` now finds the nearest remaining point
+  after both cached neighbors leave the window. Previously the next score
+  could change after a checkpoint round trip.
 - `AnoEdgeL`, `ISCONNA` and `MIDAS` convert NumPy scalar decay factors to
   Python floats so score previews use the same precision as the sketch
   updates on both backends.

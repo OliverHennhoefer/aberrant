@@ -279,6 +279,15 @@ class TestLocalOutlierFactorExactness(unittest.TestCase):
                 scores = score_sequences.score_then_learn(model, events)
                 self.assertEqual(scores, _reference_scores(events, **params))
 
+    def test_eviction_of_both_cached_neighbors_rebuilds_an_empty_list(self):
+        # The point at zero loses 1 and 2. Its nearest neighbor is now 10,
+        # even though the last point added was 30.
+        events = [{"x": float(v)} for v in (1, 2, 0, 10, 20, 30, 0)]
+        expected = _reference_scores(events, k=1, window_size=4)
+        for backend in ("python", "auto"):
+            model = LocalOutlierFactor(k=1, window_size=4, backend=backend)
+            self.assertEqual(score_sequences.score_then_learn(model, events), expected)
+
     def test_neighbor_lists_hold_the_nearest_window_points(self):
         model = LocalOutlierFactor(k=3, window_size=25, backend="python")
         for step, event in enumerate(_tied_stream(8, 400, 2, 5)):
