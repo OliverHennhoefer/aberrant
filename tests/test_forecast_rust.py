@@ -105,6 +105,20 @@ def test_forecast_scores_and_inverted_intervals(mode):
                 )
 
 
+@pytest.mark.parametrize("mode", ["absolute", "scaled"])
+def test_forecast_interval_keeps_signed_zero(mode):
+    pytest.importorskip("aberrant_rs")
+    issued = Forecast(0, (1,), (-0.0,), (1.0,))
+    for implementation in ("python", "rust"):
+        for threshold, expected in (
+            (-0.0, (0.0, -0.0)),
+            (0.0, (-0.0, 0.0)),
+            (-1.0, (-0.0, 0.0)),
+        ):
+            bounds = interval(issued, 1, threshold, mode, backend=implementation)
+            assert tuple(map(float.hex, bounds)) == tuple(map(float.hex, expected))
+
+
 def test_forecasting_without_extension(monkeypatch):
     monkeypatch.setattr(backend, "rust_module", lambda: None)
     naive = SeasonalNaive()
