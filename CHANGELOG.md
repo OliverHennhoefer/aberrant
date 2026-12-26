@@ -9,6 +9,9 @@ Semantic Versioning.
 
 ### Added
 
+- Rust histogram updates and Hoeffding split decisions for
+  `HoeffdingTreeRegressor` and `AdaptiveRandomForestRegressor`, including
+  seeded online bagging and drift detection.
 - Optional Rust updates for `RLSRegressor`, `RandomFourierRegressor`,
   `SGDRegressor`, `PassiveAggressiveRegressor` and `KNNRegressor`. The
   component benchmarks now measure predict-then-learn regression streams.

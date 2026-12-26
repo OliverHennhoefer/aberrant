@@ -194,3 +194,14 @@ def test_regression_cases_predict_before_learning():
             issued = step(i)
         assert issued.origin == 129
         assert issued.leads == (0,)
+
+
+def test_regression_tree_cases_cover_each_leaf_mode():
+    labels = {
+        case.name for case in tooling.cases("python", 105) if case.suite == "trees"
+    }
+    assert labels == {
+        f"{cls}@{mode}"
+        for cls in ("HoeffdingTreeRegressor", "AdaptiveRandomForestRegressor")
+        for mode in ("mean", "linear", "adaptive")
+    }

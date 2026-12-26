@@ -3,6 +3,8 @@
 from typing import Any, Self, final
 
 __all__ = [
+    "regression_histogram",
+    "regression_split",
     "regression_scale",
     "rls_reduce",
     "rls_finish",
@@ -876,3 +878,13 @@ def sgd_step(
     options: tuple[float, float, float],
     out: tuple[Any, Any],
 ) -> None: ...
+def regression_histogram(
+    state: tuple[Any, Any],
+    grid: tuple[Any, Any, Any],
+    weight: float,
+    target: float,
+    out: tuple[Any, Any],
+) -> None: ...
+def regression_split(
+    stats: Any, totals: Any, total: float, minimum: float, epsilon: float, tau: float
+) -> tuple[int, int, list[float], list[float]] | None: ...
