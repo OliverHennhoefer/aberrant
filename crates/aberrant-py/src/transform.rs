@@ -14,7 +14,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyFloat, PyString, PyTuple};
 
-fn event<'py>(x: &Bound<'py, PyAny>) -> Option<Bound<'py, PyDict>> {
+pub(super) fn event<'py>(x: &Bound<'py, PyAny>) -> Option<Bound<'py, PyDict>> {
     let data = x.cast_exact::<PyDict>().ok()?;
     for (name, value) in data {
         if !name.is_exact_instance_of::<PyString>()

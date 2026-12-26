@@ -31,6 +31,18 @@ All built-in transformers reject non-numeric or non-finite values before updatin
 persistent state. The encoders take text or integer categories for their
 features and pass every other feature on unchanged.
 
+## Choosing a backend for input features
+
+All built-in feature transformers accept `backend="python"`, `"rust"` or
+`"auto"` (the default). Input validation, feature order, missing values and
+name collision rules stay the same. For the calendar transformer, Python
+localizes the timestamp before Rust computes daily, weekly and annual
+phase. Imputation preserves the order of the running mean updates.
+Unusual mapping implementations and values that need Python coercion
+follow their original validation path. To compare rates and outputs on
+dense, categorical and sparse inputs, install `aberrant[rust]` and run
+`python benchmarks/tooling.py --suites features`.
+
 ## Categorical features
 
 Detectors take numbers, so a categorical field goes through an encoder first.

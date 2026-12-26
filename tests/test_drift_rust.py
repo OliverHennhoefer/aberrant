@@ -11,19 +11,7 @@ from aberrant._utils import backend
 from aberrant.drift import ADWIN, CUSUM, KSWIN, PageHinkley
 from aberrant.drift.kswin import _ks_two_sample
 from aberrant.exceptions import ValidationError
-
-
-def _switch(detector, monkeypatch):
-    state = pickle.dumps(detector)
-    if detector.active_backend == "rust":
-        with monkeypatch.context() as patch:
-            patch.setattr(backend, "rust_module", lambda: None)
-            restored = pickle.loads(state)
-            assert restored.active_backend == "python"
-            return restored
-    restored = pickle.loads(state)
-    assert restored.active_backend == "rust"
-    return restored
+from tests.backend_helpers import switch_backend
 
 
 @pytest.mark.parametrize("cls", [ADWIN, CUSUM, KSWIN, PageHinkley])
@@ -53,7 +41,7 @@ def test_adwin_exact_histogram_expiry_and_detections(limit, capacity, monkeypatc
     changes = 0
     for i, noise in enumerate(np.random.default_rng(42).standard_normal(1251).tolist()):
         if i in (0, 5, 76, 80, 805, 897):
-            native = _switch(native, monkeypatch)
+            native = switch_backend(native, monkeypatch)
         x = noise / 16 + (i // 150) % 3
         assert reference.update(x) == native.update(x)
         changes += int(native.drift_detected)
@@ -96,7 +84,7 @@ def test_direction_onset_and_restarts(cls, params, mode, monkeypatch):
     values[600:720] -= 4
     for i, x in enumerate(values.tolist()):
         if i in (4, 7, 130, 135):
-            native = _switch(native, monkeypatch)
+            native = switch_backend(native, monkeypatch)
         assert reference.update(x) == native.update(x)
         assert reference.drift_detected == native.drift_detected
         assert reference.n_detections == native.n_detections
@@ -124,7 +112,7 @@ def test_kswin_exact_ties_p_values_and_subsampling(width, sample, monkeypatch):
     values = np.random.default_rng(1).integers(5, size=1351).tolist()
     for i, observation in enumerate(values):
         if i in (1, 19, 559, 656):
-            native = _switch(native, monkeypatch)
+            native = switch_backend(native, monkeypatch)
         x = observation + 10 * (i // 443 % 2)
         assert native.update(x) == reference.update(x)
         assert native.n_detections == reference.n_detections

@@ -167,3 +167,14 @@ def test_all_rolling_statistics_have_benchmarks():
 
     names = {c.name for c in tooling.cases("python", 101) if c.suite == "sequence"}
     assert {f"RollingStatistic@{s}" for s in _STATISTIC} <= names
+
+
+def test_all_builtin_transformers_have_component_benchmarks():
+    from aberrant import transform  # noqa: PLC0415
+
+    names = {
+        c.name.partition("@")[0]
+        for c in tooling.cases("python", 101)
+        if c.suite in {"features", "sequence", "transform"}
+    }
+    assert set(transform.__all__) == names

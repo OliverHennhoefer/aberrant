@@ -3,6 +3,17 @@
 from typing import Any, Self, final
 
 __all__ = [
+    "copy_features",
+    "select_features",
+    "rename_features",
+    "signed_features",
+    "calendar_features",
+    "observed_values",
+    "imputer_learn",
+    "imputer_fill",
+    "one_hot",
+    "observed_categories",
+    "frequencies",
     "SequenceKernel",
     "minmax_learn",
     "minmax_transform",
@@ -800,3 +811,42 @@ class SequenceKernel:
         initial: tuple[Any, ...],
         selected: frozenset[str] | None,
     ) -> tuple[dict[str, float], dict[str, tuple[Any, ...]]] | None: ...
+
+def copy_features(x: Any) -> dict[str, float] | None: ...
+def select_features(
+    x: Any, names: tuple[str, ...], exact: bool
+) -> dict[str, float] | None: ...
+def rename_features(x: Any, mapping: dict[str, str]) -> dict[str, float] | None: ...
+def signed_features(
+    x: Any, selected: frozenset[str] | None
+) -> dict[str, float] | None: ...
+def calendar_features(
+    x: Any,
+    time_key: str,
+    date: tuple[int, int, int, int],
+    seconds: float,
+    cycles: list[str],
+) -> dict[str, float] | None: ...
+def observed_values(
+    x: Any, names: tuple[str, ...], known: frozenset[str]
+) -> dict[str, float] | None: ...
+def imputer_learn(
+    observed: dict[str, float],
+    counts: dict[str, int],
+    means: dict[str, float],
+    last: dict[str, float],
+) -> bool: ...
+def imputer_fill(
+    names: tuple[str, ...],
+    observed: dict[str, float],
+    replacements: dict[str, float] | None,
+    default: float,
+    indicators: tuple[tuple[str, str], ...] | None,
+) -> dict[str, float]: ...
+def one_hot(
+    x: Any, maps: Any, other: Any, zeros: Any, missing: Any
+) -> dict[str, float] | None: ...
+def observed_categories(x: Any, names: Any) -> dict[str, str] | None: ...
+def frequencies(
+    x: Any, counts: Any, totals: dict[str, int]
+) -> dict[str, float] | None: ...

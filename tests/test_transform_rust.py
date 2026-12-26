@@ -16,20 +16,7 @@ from aberrant.transform import (
     RollingRobustScaler,
     StandardScaler,
 )
-
-
-def _switch(model, monkeypatch):
-    state = pickle.dumps(model)
-    if model.active_backend == "rust":
-        with monkeypatch.context() as patch:
-            patch.setattr(backend, "rust_module", lambda: None)
-            result = pickle.loads(state)
-            assert result.active_backend == "python"
-            return result
-    result = pickle.loads(state)
-    assert result.active_backend == "rust"
-    return result
-
+from tests.backend_helpers import switch_backend
 
 _SCALERS = [
     (StandardScaler, {}),
@@ -55,7 +42,7 @@ def test_scaler_values_transaction_and_replay(cls, params, monkeypatch):
     events = np.random.default_rng(42).standard_normal((370, 7)).tolist()
     for i, raw in enumerate(events):
         if i in (0, 7, 82, 141):
-            native = _switch(native, monkeypatch)
+            native = switch_backend(native, monkeypatch)
         event = {str(j): v for j, v in enumerate(raw) if i == 0 or (i + j) % 3}
         if i % 7 == 1:
             event = UserDict(event)
@@ -119,7 +106,7 @@ def test_projection_schema_and_components(cls, params, width, monkeypatch):
     stream = np.random.default_rng(123).standard_normal((219, width))
     for i, values in enumerate(stream):
         if i in (3, 7, 80, 134):
-            native = _switch(native, monkeypatch)
+            native = switch_backend(native, monkeypatch)
         event = {
             str(j): v for j, v in enumerate(values if i % 5 == 1 else values.tolist())
         }
