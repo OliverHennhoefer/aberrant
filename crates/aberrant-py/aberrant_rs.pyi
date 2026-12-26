@@ -3,6 +3,13 @@
 from typing import Any, Self, final
 
 __all__ = [
+    "minmax_learn",
+    "minmax_transform",
+    "standard_learn",
+    "standard_transform",
+    "projection_values",
+    "projection_result",
+    "pca_matrix",
     "AdwinBuckets",
     "ks_two_sample",
     "cusum_step",
@@ -577,6 +584,9 @@ class ScoreWindow:
     def copy(self) -> ScoreWindow: ...
     def add(self, value: float) -> None: ...
     def extend(self, values: list[float]) -> None: ...
+    def robust_preview(
+        self, x: float, fallback: float
+    ) -> tuple[ScoreWindow, tuple[float, float]] | None: ...
     def rank(self, score: float) -> float: ...
     def zscore(self, score: float) -> float | None: ...
     def mad_score(self, x: float, floor: float) -> float: ...
@@ -746,3 +756,30 @@ def page_step(
     threshold: float,
     mode: str,
 ) -> tuple[tuple[float, float, float, float, float], bool]: ...
+def minmax_learn(x: Any, mins: dict[str, float], maxes: dict[str, float]) -> bool: ...
+def minmax_transform(
+    x: Any,
+    mins: dict[str, float],
+    maxes: dict[str, float],
+    range: tuple[float, float],
+    clip: bool,
+) -> dict[str, float] | None: ...
+def standard_learn(
+    x: Any,
+    counts: dict[str, int],
+    means: dict[str, float],
+    m2: dict[str, float],
+    with_std: bool,
+) -> bool: ...
+def standard_transform(
+    x: Any,
+    counts: dict[str, int],
+    means: dict[str, float],
+    m2: dict[str, float],
+    with_std: bool,
+) -> dict[str, float] | None: ...
+def projection_values(x: Any, names: tuple[str, ...], out: Any) -> bool: ...
+def projection_result(data: Any) -> dict[str, float]: ...
+def pca_matrix(
+    values: Any, projected: Any, decay: float, residual: float | None, out: Any
+) -> None: ...

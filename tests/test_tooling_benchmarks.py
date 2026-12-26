@@ -150,3 +150,13 @@ def test_drift_benchmarks_replay_shifts():
         signals = [step(i) for i in range(1050)]
         assert all(isinstance(s, bool) for s in signals)
         assert any(signals)
+
+
+def test_transform_benchmarks_use_stable_seeds_and_cover_initialisation():
+    jobs = {c.name: c for c in tooling.cases("python", 101) if c.suite == "transform"}
+    assert "RandomProjection@init" in jobs
+    for case in jobs.values():
+        assert (
+            tooling._measure(case, 101, 0)["trace"]
+            == tooling._measure(case, 101, 0)["trace"]
+        )

@@ -9,6 +9,9 @@ Semantic Versioning.
 
 ### Added
 
+- Optional Rust scaling, schema checks, random projections and incremental
+  PCA updates. Adding `backend` changes the catalog fingerprints of
+  configurations that include these transformers.
 - Optional Rust drift detection for `ADWIN`, `CUSUM`, `KSWIN` and
   `PageHinkley`, with portable checkpoints and the same seeded KS samples.
 - Optional Rust residual and quantile scores, intervals and seasonal
