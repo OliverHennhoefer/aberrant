@@ -103,6 +103,8 @@ Semantic Versioning.
 
 ### Changed
 
+- Reduce Rust checkpoint size for Mondrian, Online Isolation Forest,
+  Random Cut Forest and RHF by sharing field names across trees.
 - Keep learning filters and labeled rankings in `PrequentialEvaluator`
   consistent across backends when detector scores are tied.
 - Single normal draws now use the scalar Box–Muller reference on both
