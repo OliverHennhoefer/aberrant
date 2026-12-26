@@ -145,12 +145,13 @@ class Autoencoder(BackendSupport, BaseModel):
         return float(loss.item())
 
     def _finite(self, tensor: torch.Tensor) -> bool:
-        """Check dense CPU tensors through a read-only view, keeping device checks on device."""
+        """Check small dense CPU tensors in Rust and larger or device tensors in PyTorch."""
         if (
             self._rust is not None
             and tensor.device.type == "cpu"
             and tensor.layout == torch.strided
             and tensor.dtype in (torch.float32, torch.float64)
+            and tensor.numel() <= 1024
             and not tensor.is_neg()
             and not tensor.is_conj()
         ):

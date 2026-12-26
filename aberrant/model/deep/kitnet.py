@@ -6,7 +6,7 @@ import math
 from copy import deepcopy
 from dataclasses import dataclass
 from types import ModuleType
-from typing import Protocol
+from typing import Any, Protocol
 
 import numpy as np
 
@@ -20,6 +20,14 @@ from aberrant.base.readiness import Readiness
 _PHASE_FEATURE_MAP = "feature_map_warm_up"
 _PHASE_DETECTOR = "detector_warm_up"
 _PHASE_READY = "ready"
+
+
+def _rebind_rng(rng: Rng, backend: Backend) -> Rng:
+    if not isinstance(rng, Rng) or rng.backend == backend:
+        return rng
+    rebound = Rng(rng.key[0], path=rng.key[1:], backend=backend)
+    rebound.state = rng.state
+    return rebound
 
 
 def _finite_array(values: np.ndarray, label: str) -> np.ndarray:
@@ -276,6 +284,15 @@ class OnlineAutoencoderEnsemble(BackendSupport, BaseModel):
         self._feature_groups: list[np.ndarray] = []
         self._ensemble: list[_NumpyAutoencoder] = []
         self._output_ae: _NumpyAutoencoder | None = None
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        super().__setstate__(state)
+        self.rng = _rebind_rng(self.rng, self.backend)
+        for ae in self._ensemble:
+            if isinstance(ae.rng, Rng):
+                ae.rng = _rebind_rng(ae.rng, self.backend)
+        if self._output_ae is not None and isinstance(self._output_ae.rng, Rng):
+            self._output_ae.rng = _rebind_rng(self._output_ae.rng, self.backend)
 
     @property
     def phase(self) -> str:

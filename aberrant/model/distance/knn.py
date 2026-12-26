@@ -63,7 +63,8 @@ class KNN(BaseModel):
             raise ValueError("window_size must be at least k")
         if not isinstance(backend, str) or backend not in (*BACKENDS, "numpy", "faiss"):
             raise ValueError(
-                "backend must be 'numpy' or 'faiss', 'auto', 'python' or 'rust'"
+                "backend must be 'numpy' or 'faiss', 'auto', 'python' or 'rust', "
+                f"got {backend!r}"
             )
         self.k = k
         self.window_size = window_size

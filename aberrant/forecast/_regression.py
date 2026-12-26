@@ -142,10 +142,13 @@ class ScaledRegressor(BackendSupport, BaseRegressor, abc.ABC):
                 update = self._checked(self._learned(features, self._standard(target)))
             weight = self.residual_alpha
             mae = error if self._mae is None else blend(self._mae, error, weight)
-            self.__dict__.update(update)
+            self._commit_learned(update)
             self._mae = mae
         self._schema.commit(prepared)
         self.n_samples_seen += 1
+
+    def _commit_learned(self, update: dict[str, Any]) -> None:
+        self.__dict__.update(update)
 
     def _standard(self, target: float) -> float:
         center, spread = self._target
@@ -177,7 +180,7 @@ class ScaledRegressor(BackendSupport, BaseRegressor, abc.ABC):
                     update = self._learned(
                         self._featurize(self._scaled(row)), self._standard(value)
                     )
-                    self.__dict__.update(self._checked(update))
+                    self._commit_learned(self._checked(update))
         except BaseException:
             self.__dict__.clear()
             self.__dict__.update(saved)

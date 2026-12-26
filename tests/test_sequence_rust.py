@@ -157,9 +157,23 @@ def test_configuration_beyond_native_integer_limits(cls, params):
     pytest.importorskip("aberrant_rs")
     native = cls(backend="rust", **params)
     reference = cls(backend="python", **params)
+    assert native.active_backend == "python"
     for x in (2.0, 3.0, 5.0, 8.0):
         event = {"x": x}
         native.learn_one(event)
         reference.learn_one(event)
         assert native.transform_one(event) == reference.transform_one(event)
         assert native._states == reference._states
+
+
+def test_sequence_subclass_overrides_are_respected():
+    pytest.importorskip("aberrant_rs")
+
+    class CustomLags(Lags):
+        def _names(self, feature: str) -> tuple[str, ...]:
+            return tuple(f"{feature}_custom_{lag}" for lag in self.lags)
+
+    custom = CustomLags(lags=[1], backend="auto")
+    assert custom.active_backend == "python"
+    custom.learn_one({"x": 2.0})
+    assert custom.transform_one({"x": 5.0}) == {"x": 5.0, "x_custom_1": 2.0}

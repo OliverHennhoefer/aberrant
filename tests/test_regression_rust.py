@@ -15,6 +15,7 @@ from aberrant.forecast import (
     RLSRegressor,
     SGDRegressor,
 )
+from aberrant.forecast import _regression as reg_mod
 from aberrant.forecast.linear import rls_update
 from tests.backend_helpers import switch_backend
 
@@ -119,3 +120,20 @@ def test_rls_overflow_during_symmetrization_rejects_the_update():
         with pytest.raises(OverflowError, match="Regression arithmetic"):
             rls_update(np.zeros(1), covariance, np.zeros(1), 0.0, 1.0, rust=module)
         assert covariance[0, 0] == 1.0e308
+
+
+def test_knn_regressor_does_not_mutate_before_commit(monkeypatch):
+    pytest.importorskip("aberrant_rs")
+
+    model = KNNRegressor(k=2, window_size=4, warm_up=3, backend="rust")
+    for i in range(4):
+        model.learn_one({"x": float(i)}, float(i))
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("injected blend failure")
+
+    monkeypatch.setattr(reg_mod, "blend", boom)
+    with pytest.raises(RuntimeError, match="injected blend failure"):
+        model.learn_one({"x": 10.0}, 10.0)
+    assert model._size == 4
+    assert model.predict_one({"x": 1.0}) is not None

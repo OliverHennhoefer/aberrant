@@ -398,11 +398,18 @@ class KNNRegressor(ScaledRegressor):
         if not (self._finite_array(z) and math.isfinite(target)):
             raise OverflowError("Regression arithmetic exceeds the float range")
         slot = self._size if self._size < self.window_size else self._next
+        update: dict[str, Any] = {"_pending": (slot, z.copy(), target)}
+        if self._size < self.window_size:
+            update["_size"] = slot + 1
+        else:
+            update["_next"] = (slot + 1) % self.window_size
+        return update
+
+    def _commit_learned(self, update: dict[str, Any]) -> None:
+        slot, z, target = update.pop("_pending")
         if self._neighbors is not None:
             self._neighbors.learn(z.tolist())
         else:
             self._rows[slot] = z
         self._targets[slot] = target
-        if self._size < self.window_size:
-            return {"_size": slot + 1}
-        return {"_next": (slot + 1) % self.window_size}
+        super()._commit_learned(update)
