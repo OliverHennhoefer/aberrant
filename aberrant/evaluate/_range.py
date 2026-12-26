@@ -64,7 +64,7 @@ def vus(
     order_desc = sorted_score[::-1]
     grid = order_desc[np.linspace(0, n - 1, thresholds).astype(int)]
     if rust is not None:
-        curves = rust.RangeCurves(label, score, grid)
+        curves = rust.RangeCurves(label, score, grid, window_size)
         tpr = np.empty(thresholds + 2)
         fpr = np.empty_like(tpr)
         precision = np.empty(thresholds + 1)

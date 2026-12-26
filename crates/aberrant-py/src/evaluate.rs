@@ -25,24 +25,31 @@ fn ranking_metrics(pairs: Vec<(u8, f64)>, block: usize) -> PyResult<evaluate::Ra
     evaluate::ranking(pairs, block).map_err(PyValueError::new_err)
 }
 
-#[pyclass(module = "aberrant_rs")]
+#[pyclass(frozen, module = "aberrant_rs")]
 struct RangeCurves(evaluate::RangeCurves);
 
 #[pymethods]
 impl RangeCurves {
     #[new]
+    #[pyo3(signature = (labels, scores, grid, max_margin = None))]
     fn new(
         py: Python<'_>,
         labels: PyBuffer<f64>,
         scores: PyBuffer<f64>,
         grid: PyBuffer<f64>,
+        max_margin: Option<usize>,
     ) -> PyResult<Self> {
         check(
             labels.dimensions() == 1 && scores.shape() == labels.shape() && grid.dimensions() == 1,
         )?;
-        evaluate::RangeCurves::new(labels.to_vec(py)?, scores.to_vec(py)?, grid.to_vec(py)?)
-            .map(Self)
-            .map_err(PyValueError::new_err)
+        evaluate::RangeCurves::new(
+            labels.to_vec(py)?,
+            scores.to_vec(py)?,
+            grid.to_vec(py)?,
+            max_margin,
+        )
+        .map(Self)
+        .map_err(PyValueError::new_err)
     }
     fn curve(
         &self,

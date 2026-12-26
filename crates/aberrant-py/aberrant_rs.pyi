@@ -1064,7 +1064,9 @@ def ranking_metrics(
 
 @final
 class RangeCurves:
-    def __new__(cls, labels: Any, scores: Any, grid: Any) -> Self: ...
+    def __new__(
+        cls, labels: Any, scores: Any, grid: Any, max_margin: int | None = None
+    ) -> Self: ...
     def curve(self, margin: int, tpr: Any, fpr: Any, precision: Any) -> None: ...
 
 @final

@@ -108,6 +108,45 @@ def test_range_curves_overlap_and_series_boundaries(n, margin, thresholds, ties)
         )
 
 
+def test_range_curves_sparse_max_margin_fallback_and_frozen():
+    rs = pytest.importorskip("aberrant_rs")
+    n = 2000
+    rng = np.random.default_rng(314)
+    labels = np.zeros(n, dtype=float)
+    labels[100:115] = 1.0
+    labels[900:910] = 1.0
+    labels[1700:1720] = 1.0
+    scores = np.round(rng.standard_normal(n), 2)
+    scores[50:60] = -0.0
+    scores[102:106] = 0.0
+    scores[905:908] = -0.0
+    assert vus(labels, scores, window_size=60, thresholds=100, backend="rust") == vus(
+        labels, scores, window_size=60, thresholds=100, backend="python"
+    )
+
+    grid = np.sort(scores)[::-1][np.linspace(0, n - 1, 100).astype(int)]
+    full = rs.RangeCurves(labels, scores, grid, max_margin=None)
+    compact = rs.RangeCurves(labels, scores, grid, max_margin=8)
+    zero = rs.RangeCurves(labels, scores, grid, max_margin=0)
+    dense = rs.RangeCurves(labels, scores, grid, max_margin=n * 2)
+    with pytest.raises(AttributeError):
+        compact.extra = 1  # type: ignore[attr-defined]
+
+    def fetch(curves, margin):
+        tpr = np.empty(len(grid) + 2)
+        fpr = np.empty_like(tpr)
+        precision = np.empty(len(grid) + 1)
+        curves.curve(margin, tpr, fpr, precision)
+        return tpr, fpr, precision
+
+    for margin in (0, 1, 4, 8, 9, 25):
+        expected = fetch(full, margin)
+        for curves in (compact, zero, dense):
+            actual = fetch(curves, margin)
+            for got, want in zip(actual, expected, strict=True):
+                assert np.array_equal(got, want)
+
+
 def test_native_event_validation_and_callback_isolation():
     pytest.importorskip("aberrant_rs")
 
