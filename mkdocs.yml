@@ -30,6 +30,7 @@ nav:
   - User Guide:
     - Overview: user_guide/index.md
     - Concepts and Terminology: user_guide/concepts.md
+    - Python and Rust Backends: user_guide/backends.md
     - Models: user_guide/models.md
     - Transformers: user_guide/transformers.md
     - Benchmark Datasets: user_guide/datasets.md

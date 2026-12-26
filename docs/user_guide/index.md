@@ -5,6 +5,9 @@ contain, when state changes, what a score means, how long a detector needs to
 warm up, and which state-growth policy it uses. Constructor signatures and
 individual method parameters live in the [API reference](../api/index.md).
 
+The [backend guide](backends.md) explains how to select Python or Rust,
+compare seeded runs and move checkpoints between installations.
+
 ## The online lifecycle
 
 For an event `x`, a model exposes two separate operations:

@@ -41,7 +41,8 @@ code needs a final run without it.
 ``--compare-backends`` uses the same paired rounds to measure Python and Rust
 from one checkout. Both workers explicitly require their implementation.
 "close" marks repeatable scores that differ within rtol=1e-14 and atol=1e-15.
-The optional ``--require-same-scores`` flag still requires exact fingerprints.
+Use ``--require-close-scores`` to enforce that tolerance for a paired run.
+``--require-same-scores`` still requires exact fingerprints.
 For a single measurement choose ``--backend python`` or ``--backend rust``.
 With ``--against``, ``--base-backend`` can override the baseline worker alone.
 
@@ -88,6 +89,7 @@ correlated features, every injected anomaly kind, no download); any
 that dataset. Every stream is min-max scaled to ``[0, 1]`` with its global
 ranges before the clock starts, because Half-Space Trees expects that range.
 
+``--suites all`` selects all four suites, including the PyTorch wrapper.
 ``--suites deep`` trains a fresh seeded PyTorch VanillaAutoencoder with SGD
 and mean squared error, in float32 and float64. It takes the input width
 from each stream. Torch is imported only for this suite.
@@ -116,6 +118,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import copy
 import cProfile
 import gc
 import hashlib
@@ -300,6 +303,15 @@ def _signature(model_id: str) -> inspect.Signature:
 
 def _model(model_id: str, params: dict[str, Any], backend: str) -> Any:
     """Keep backend out of the case key so both workers compare the same job."""
+    if (
+        model_id == "score_ensemble"
+        and "backend" not in _signature("random").parameters
+    ):
+        # The baseline holds member costs fixed on Python. Before the
+        # RandomModel port, Python was the only choice.
+        params = copy.deepcopy(params)
+        for member in params["models"]:
+            member["params"].pop("backend", None)
     if backend != "auto":
         option = _signature(model_id).parameters.get("backend")
         # A previous checkout can predate a port. KNN used to accept
@@ -450,6 +462,8 @@ def _variants(model_id: str) -> list[tuple[str, dict[str, object]]]:
 
 def catalog_cases(suites: set[str], backend: str = "auto") -> list[Case]:
     """Create deterministic cases for all catalog detectors in the given suites."""
+    if "all" in suites:
+        suites = {"tabular", "series", "graph", "deep"}
     cases = _deep_cases(backend) if "deep" in suites else []
     for model_id in MODEL_CATALOG:
         if model_id == "autoencoder":
@@ -856,7 +870,7 @@ def environment() -> dict[str, Any]:
         "commit": _git("rev-parse", "--short", "HEAD"),
         "dirty": bool(_git("status", "--porcelain", "--", "aberrant")),
     }
-    for distribution in ("aberrant-rs", "river", "pysad"):
+    for distribution in ("aberrant-rs", "river", "pysad", "torch", "scikit-learn"):
         with contextlib.suppress(metadata.PackageNotFoundError):
             versions[distribution] = metadata.version(distribution)
     return versions
@@ -1007,6 +1021,9 @@ def _candidate_id(root: Path) -> str:
     log rows of the same edit share it and rows of different edits do not.
     """
     head = _git("rev-parse", "--short", "HEAD")
+    if head == "unknown":
+        # Source archives have no Git metadata or list of untracked files.
+        return head
     diff = subprocess.run(
         [
             "git",
@@ -1104,8 +1121,9 @@ def against(args: argparse.Namespace) -> int:
         }
         _write_json(args.json, payload)
     failed = False
-    changed = sum(not check["same_scores"] for check in checks)
-    if args.require_same_scores and changed:
+    score_key = "close_scores" if args.require_close_scores else "same_scores"
+    changed = sum(not check[score_key] for check in checks)
+    if (args.require_close_scores or args.require_same_scores) and changed:
         print(f"\n{changed} score sequence(s) changed.", file=sys.stderr)
         failed = True
     slower = sum("speed" in check["worse"] for check in checks)
@@ -1621,7 +1639,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--suites",
         default="tabular,series",
-        help="tabular, series, graph, deep (PyTorch)",
+        help="tabular, series, graph, deep (PyTorch) or all",
     )
     parser.add_argument(
         "--cases", default="", help="comma-separated catalog ids or names to keep"
@@ -1652,7 +1670,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--baseline", help="compare with the JSON file of an earlier run"
     )
-    parser.add_argument(
+    parity = parser.add_mutually_exclusive_group()
+    parity.add_argument(
+        "--require-close-scores",
+        action="store_true",
+        help="require repeatable scores within rtol=1e-14 and atol=1e-15 in paired runs",
+    )
+    parity.add_argument(
         "--require-same-scores",
         action="store_true",
         help="exit with status 1 when a score sequence differs from --baseline "
@@ -1738,12 +1762,20 @@ def select(
 ) -> tuple[list[Case], list[Stream]]:
     """The cases and streams that ``args`` selects."""
     suites = {suite.strip() for suite in args.suites.split(",") if suite.strip()}
+    unknown = suites - {"tabular", "series", "graph", "deep", "all"}
+    if unknown:
+        parser.error(f"unknown benchmark suites: {sorted(unknown)}")
     cases = catalog_cases(suites, args.backend)
     if args.peers:
         cases += peer_cases()
     if args.cases:
         keep = {name.strip() for name in args.cases.split(",")}
-        # A detector id also selects its ``@defaults`` variant.
+        unknown = (
+            keep - {c.name for c in cases} - {c.name.partition("@")[0] for c in cases}
+        )
+        if unknown:
+            parser.error(f"unknown cases in these suites: {sorted(unknown)}")
+        # A detector id also selects all variants.
         cases = [
             case
             for case in cases
@@ -1789,6 +1821,8 @@ def worker(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
 def _validate_options(
     args: argparse.Namespace, parser: argparse.ArgumentParser
 ) -> None:
+    if args.require_close_scores and not (args.compare_backends or args.against):
+        parser.error("--require-close-scores requires --compare-backends or --against")
     if args.base_backend and not args.against:
         parser.error("--base-backend requires --against")
     if args.compare_backends and (
