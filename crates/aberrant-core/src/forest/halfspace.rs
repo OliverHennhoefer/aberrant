@@ -121,10 +121,10 @@ impl HalfSpaceTrees {
                 "window_size must be a positive integer",
             ));
         }
-        let Some(nodes_p1) = 1usize.checked_shl((height + 1) as u32) else {
+        if height >= usize::BITS as usize - 1 {
             return Err(HstError::InvalidParameter("height is too large"));
-        };
-        let nodes_per_tree = nodes_p1 - 1;
+        }
+        let nodes_per_tree = (1usize << (height + 1)) - 1;
         let internal_per_tree = (1usize << height) - 1;
         if n_trees.checked_mul(nodes_per_tree).is_none() {
             return Err(HstError::InvalidParameter(
@@ -323,21 +323,12 @@ impl HalfSpaceTrees {
             self.initialize_trees(values.len());
         }
 
-        let height = self.height;
-        let internal_per_tree = self.internal_per_tree;
-        let nodes_per_tree = self.nodes_per_tree;
         for t in 0..self.n_trees {
-            let base = t * nodes_per_tree;
-            let ibase = t * internal_per_tree;
-            let mut idx = 0usize;
-            for _ in 0..height {
+            let base = t * self.nodes_per_tree;
+            let mut idx = 0;
+            for _ in 0..self.height {
                 self.l_mass[base + idx] += 1;
-                let feat = self.features[ibase + idx] as usize;
-                idx = if values[feat] < self.thresholds[ibase + idx] {
-                    2 * idx + 1
-                } else {
-                    2 * idx + 2
-                };
+                (_, idx) = self.branch(values, t, idx);
             }
             self.l_mass[base + idx] += 1;
         }
@@ -352,16 +343,53 @@ impl HalfSpaceTrees {
         Ok(())
     }
 
-    fn max_score_f64(&self) -> f64 {
-        let base = (self.n_trees as u128) * (self.reference_window_size as u128);
-        if self.height < 64 {
-            base.checked_shl(self.height as u32).map_or_else(
-                || (base as f64) * 2.0_f64.powi(self.height as i32),
-                |v| v as f64,
-            )
+    // Learning, scoring and attribution take the same child at equality.
+    fn branch(&self, values: &[f64], tree: usize, node: usize) -> (usize, usize) {
+        let i = tree * self.internal_per_tree + node;
+        let feature = self.features[i] as usize;
+        let child = if values[feature] < self.thresholds[i] {
+            2 * node + 1
         } else {
-            (base as f64) * 2.0_f64.powi(self.height as i32)
+            2 * node + 2
+        };
+        (feature, child)
+    }
+
+    fn max_score(&self) -> f64 {
+        // Construction checks n_trees * (2^(height + 1) - 1) fits in usize.
+        // Multiplying the smaller leaf count by a window size fits in u128.
+        let leaves = self.n_trees << self.height;
+        (leaves as u128 * self.reference_window_size as u128) as f64
+    }
+
+    // Attribution uses the drop in weighted mass at each split. Scoring
+    // needs just the last mass on each path, with the same stopping rule.
+    // Scaling an integer mass by 2^depth only changes its exponent, so
+    // converting before scaling rounds exactly as converting the product.
+    #[inline]
+    fn walk(&self, values: &[f64], mut shares: Option<&mut [f64]>) -> f64 {
+        let size_limit = 0.1 * (self.window_size as f64);
+        let mut total = 0.0;
+        for t in 0..self.n_trees {
+            let base = t * self.nodes_per_tree;
+            let mut idx = 0;
+            let mut weight = 1.0;
+            for _ in 0..self.height {
+                let mass = self.r_mass[base + idx] as f64;
+                if mass <= size_limit {
+                    break;
+                }
+                let (feat, next) = self.branch(values, t, idx);
+                idx = next;
+                if let Some(shares) = shares.as_deref_mut() {
+                    let child = self.r_mass[base + idx] as f64;
+                    shares[feat] += mass * weight - child * (2.0 * weight);
+                }
+                weight *= 2.0;
+            }
+            total += self.r_mass[base + idx] as f64 * weight;
         }
+        total
     }
 
     /// Compute the normalized anomaly score in `[0, 1]`.
@@ -371,40 +399,11 @@ impl HalfSpaceTrees {
     /// Returns [`HstError`] if empty, non-finite, or mismatched in width.
     pub fn score(&self, values: &[f64]) -> Result<f64, HstError> {
         self.validate_values(values)?;
-        if !self.initialized || self.reference_window_size == 0 {
+        if !self.ready() {
             return Ok(0.0);
         }
-        let max_score = self.max_score_f64();
-        if max_score <= 0.0 {
-            return Ok(0.0);
-        }
-
-        let size_limit = 0.1 * (self.window_size as f64);
-        let height = self.height;
-        let internal_per_tree = self.internal_per_tree;
-        let nodes_per_tree = self.nodes_per_tree;
-        let mut total = 0.0f64;
-
-        for t in 0..self.n_trees {
-            let base = t * nodes_per_tree;
-            let ibase = t * internal_per_tree;
-            let mut idx = 0usize;
-            let mut weight = 1u128;
-            for _ in 0..height {
-                if (self.r_mass[base + idx] as f64) <= size_limit {
-                    break;
-                }
-                let feat = self.features[ibase + idx] as usize;
-                idx = if values[feat] < self.thresholds[ibase + idx] {
-                    2 * idx + 1
-                } else {
-                    2 * idx + 2
-                };
-                weight <<= 1;
-            }
-            total += ((self.r_mass[base + idx] as u128) * weight) as f64;
-        }
-        Ok((1.0 - total / max_score).clamp(0.0, 1.0))
+        let total = self.walk(values, None);
+        Ok((1.0 - total / self.max_score()).clamp(0.0, 1.0))
     }
 
     /// Return each feature's share of `score(values)` above its baseline.
@@ -415,37 +414,11 @@ impl HalfSpaceTrees {
     pub fn attribute(&self, values: &[f64]) -> Result<Vec<f64>, HstError> {
         self.validate_values(values)?;
         let mut shares = vec![0.0f64; values.len()];
-        if !self.initialized || self.reference_window_size == 0 {
+        if !self.ready() {
             return Ok(shares);
         }
-        let total = self.max_score_f64();
-        let size_limit = 0.1 * (self.window_size as f64);
-        let height = self.height;
-        let internal_per_tree = self.internal_per_tree;
-        let nodes_per_tree = self.nodes_per_tree;
-
-        for t in 0..self.n_trees {
-            let base = t * nodes_per_tree;
-            let ibase = t * internal_per_tree;
-            let mut idx = 0usize;
-            let mut weighted = self.r_mass[base] as f64;
-            let mut weight = 1u128;
-            for _ in 0..height {
-                if (self.r_mass[base + idx] as f64) <= size_limit {
-                    break;
-                }
-                let feat = self.features[ibase + idx] as usize;
-                idx = if values[feat] < self.thresholds[ibase + idx] {
-                    2 * idx + 1
-                } else {
-                    2 * idx + 2
-                };
-                weight <<= 1;
-                let child = ((self.r_mass[base + idx] as u128) * weight) as f64;
-                shares[feat] += weighted - child;
-                weighted = child;
-            }
-        }
+        self.walk(values, Some(&mut shares));
+        let total = self.max_score();
         for share in &mut shares {
             *share /= total;
         }
@@ -555,6 +528,36 @@ impl HalfSpaceTrees {
 #[allow(clippy::float_cmp, reason = "exact round-trip checks")]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn equality_goes_right_and_large_masses_round_like_weighted_integers() {
+        let n = (1u64 << 54) + 7;
+        let left = (1u64 << 53) + 1;
+        let mut hst = HalfSpaceTrees::new(1, 1, n as usize, 7).unwrap();
+        hst.learn(&[0.0]).unwrap();
+        hst.reference_window_size = n as usize;
+        hst.r_mass.copy_from_slice(&[n, left, n - left]);
+        let max = (2 * n) as f64;
+        for (x, count) in [
+            (hst.thresholds[0] - 1.0, left),
+            (hst.thresholds[0], n - left),
+        ] {
+            let weighted = (2 * count) as f64;
+            assert_eq!(hst.score(&[x]).unwrap(), 1.0 - weighted / max);
+            assert_eq!(hst.attribute(&[x]).unwrap(), [(n as f64 - weighted) / max]);
+        }
+    }
+
+    #[test]
+    fn invalid_heights_are_rejected_before_shift_or_narrowing() {
+        for height in [usize::BITS as usize - 1, usize::MAX, usize::MAX / 2 + 1] {
+            assert!(matches!(
+                HalfSpaceTrees::new(1, height, 1, 0),
+                Err(HstError::InvalidParameter("height is too large"))
+            ));
+        }
+    }
 
     #[test]
     fn imported_state_continues_exactly() {
