@@ -170,6 +170,7 @@ jobs:
         run: |
           uv run --locked --extra rust python -m pytest \
             tests/test_*_rust.py \
+            tests/test_backend_coverage.py \
             tests/test_catalog_backends.py \
             tests/test_graph_pipeline.py \
             tests/test_pipeline.py \
