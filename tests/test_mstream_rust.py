@@ -56,6 +56,93 @@ def _events(
     return out
 
 
+def test_projection_cancellation_picks_the_same_bucket():
+    # On a two-lane einsum the third record has projection 0, compared
+    # with -2**-54 on a left-to-right reduction. Its sign changes the count.
+    py, rs = (
+        MStream(seed=0, n_hashes=1, sketch_width=2, backend=impl)
+        for impl in ("python", "rust")
+    )
+    for x, y in ((0.0, 0.0), (9.0, 9.0), (9.0, 0.8746743662908245), (9.0, 1.0)):
+        event = {"a": x, "b": x, "c": y}
+        score_sequences.assert_scores_close(rs.score_one(event), py.score_one(event))
+        py.learn_one(event)
+        rs.learn_one(event)
+        assert rs._export_state() == py._export_state()
+
+
+def test_failed_sign_resolution_precedes_rollover_and_bound_changes(monkeypatch):
+    model = MStream(n_hashes=1, sketch_width=2, backend="rust", seed=0)
+    model.learn_one({"a": 0.0, "b": 0.0})
+    state = model._export_state()
+    state["rec_planes"] = np.array([1.0, -1.0], dtype="<f8").tobytes()
+    model._import_state(state)
+    saved = pickle.dumps(model)
+
+    def fail(*args):
+        raise ValueError("projection failed")
+
+    monkeypatch.setattr(np, "einsum", fail)
+    for operation in (model.score_one, model.learn_one):
+        with pytest.raises(ValueError, match="projection"):
+            operation({"a": 1.0, "b": 1.0})
+        assert pickle.dumps(model) == saved
+
+
+@pytest.mark.parametrize("width", [1, 31, 1024])
+@pytest.mark.parametrize("categories", [(), ("category",)])
+def test_planes_and_all_sketch_state_are_bit_exact(width, categories):
+    # Scalar and vector Box-Muller transforms can round differently. Even a
+    # last-bit change in a plane can change the sign used for a record hash.
+    for seed in (5, 11, 13, 42):
+        py, rs = (
+            MStream(
+                sketch_width=width,
+                seed=seed,
+                categorical_features=categories,
+                backend=impl,
+            )
+            for impl in ("python", "rust")
+        )
+        for i, x in enumerate((-0.0, 0.0, -0.0, 1.0, -1.0, 0.1)):
+            event = {"a": x, "b": x, "category": float(i % 2)}
+            score_sequences.assert_scores_close(
+                rs.score_one(event), py.score_one(event)
+            )
+            py.learn_one(event)
+            rs.learn_one(event)
+            assert rs._export_state() == py._export_state()
+
+
+def test_unseeded_checkpoint_before_first_draw_and_failed_initialization(monkeypatch):
+    with monkeypatch.context() as patch:
+        patch.setattr(backend_mod, "rust_module", lambda: None)
+        py = MStream(categorical_features=("cat",))
+        saved = pickle.dumps(py)
+    rs = pickle.loads(saved)
+    assert rs.active_backend == "rust"
+    with pytest.raises(ValueError):
+        rs.learn_one({"x": 1.0, "cat": 0.5})
+    assert rs._export_state() == py._export_state()
+    for model in (rs, py):
+        model.learn_one({"x": 1.0, "cat": 1.0})
+    assert rs._export_state() == py._export_state()
+
+
+def test_invalid_native_planes_cannot_advance_sketch():
+    model = aberrant_rs.MStream(n_hashes=1, sketch_width=2, seed=42)
+    before = model.export_state()
+    for planes in ([], [0.0, 1.0], [math.inf]):
+        with pytest.raises(ValueError):
+            model.learn_values([1.0], False, [0], [], np.asarray(planes, dtype=float))
+        assert before == model.export_state()
+    model.learn_values([1.0], False, [0], [], np.array([0.1]))
+    before = model.export_state()
+    with pytest.raises(ValueError):
+        model.learn_values([1.0], False, [0], [], np.array([0.1]))
+    assert before == model.export_state()
+
+
 @pytest.mark.parametrize(
     "case",
     score_sequences.load("mstream"),
@@ -69,7 +156,8 @@ def test_recorded_cases_match_python(case: dict[str, Any]) -> None:
 
     py_scores = score_sequences.replay(py_model, case)
     rs_scores = score_sequences.replay(rs_model, case)
-    np.testing.assert_allclose(rs_scores, py_scores, rtol=1e-13, atol=0)
+    score_sequences.assert_scores_close(rs_scores, py_scores)
+    assert rs_model._export_state() == py_model._export_state()
     assert rs_model.n_samples_seen == py_model.n_samples_seen
     assert rs_model.readiness == py_model.readiness
 
@@ -107,8 +195,8 @@ def test_diverse_streams_match_python(
     rs_model = MStream(**params, backend="rust")
 
     for event in events:
-        np.testing.assert_allclose(
-            rs_model.score_one(event), py_model.score_one(event), rtol=1e-13, atol=0
+        score_sequences.assert_scores_close(
+            rs_model.score_one(event), py_model.score_one(event)
         )
         py_model.learn_one(event)
         rs_model.learn_one(event)
@@ -142,7 +230,7 @@ def test_huge_buckets_and_large_categorical_ids_match_python() -> None:
     py_score = py_model.score_one(huge)
     rs_score = rs_model.score_one(huge)
     assert math.isfinite(rs_score)
-    np.testing.assert_allclose(rs_score, py_score, rtol=1e-13, atol=0)
+    score_sequences.assert_scores_close(rs_score, py_score)
 
 
 @pytest.mark.parametrize("stop", [0, 1, 6, 20])
@@ -195,13 +283,14 @@ def test_cross_backend_pickles_continue_identically(
             restored.score_one(stale)
 
     for event in events[stop:]:
-        np.testing.assert_allclose(
-            restored.score_one(event), orig.score_one(event), rtol=1e-13, atol=0
+        score_sequences.assert_scores_close(
+            restored.score_one(event), orig.score_one(event)
         )
         orig.learn_one(event)
         restored.learn_one(event)
         assert restored.n_samples_seen == orig.n_samples_seen
         assert restored.readiness == orig.readiness
+        assert restored._export_state() == orig._export_state()
 
 
 def test_explicit_rust_raises_when_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:

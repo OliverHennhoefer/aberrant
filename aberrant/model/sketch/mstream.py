@@ -156,7 +156,7 @@ class MStream(BaseModel):
         self._reset_state()
 
     def _reset_state(self) -> None:
-        self._rng = Rng(self.seed)
+        self._rng = Rng(self.seed, backend=self.backend)
         self._row_index = np.arange(self.n_hashes, dtype=np.intp)
         n_record_bits = math.ceil(math.log2(self.sketch_width))
         self._bit_weights = np.left_shift(
@@ -313,6 +313,8 @@ class MStream(BaseModel):
         """Replace learned state with one from ``_export_state``."""
         if self._rust is not None:
             self._rust.import_state(state)
+            if not state["initialized"]:
+                self._set_rng_state(state["rng"])
             return
         required = (
             "initialized",
@@ -501,6 +503,33 @@ class MStream(BaseModel):
         categorical = np.remainder(rounded, self.sketch_width).astype(np.int64)
         return numeric, categorical
 
+    def _categorical_hashes(self, n: int) -> tuple[np.ndarray, np.ndarray]:
+        shape = (n, self.n_hashes)
+        return (
+            self._rng.integers(
+                1, max(self.sketch_width, 2), size=shape, dtype=np.int64
+            ),
+            self._rng.integers(0, self.sketch_width, size=shape, dtype=np.int64),
+        )
+
+    def _planes(self, n: int) -> np.ndarray:
+        shape = (self.n_hashes, self._bit_weights.size, n)
+        return np.asarray(self._rng.normal(size=shape))
+
+    def _initial_planes(self, n_numeric: int, n_categorical: int) -> np.ndarray | None:
+        if not n_numeric or not self._bit_weights.size:
+            return None
+        # The projection signs determine future buckets. Use the same NumPy
+        # transform on both backends. Replay the bounded hash draws instead
+        # of guessing how many raw words rejection sampling consumed.
+        state = self._rng.state
+        try:
+            if n_categorical:
+                self._categorical_hashes(n_categorical)
+            return self._planes(n_numeric)
+        finally:
+            self._rng.state = state
+
     def _create_state(
         self,
         *,
@@ -526,7 +555,7 @@ class MStream(BaseModel):
             ),
         )
 
-        high = max(self.sketch_width, 2)
+        hash_a, hash_b = self._categorical_hashes(n_categorical)
         categorical_current = np.zeros(
             (n_categorical, self.n_hashes, self.sketch_width),
             dtype=np.float64,
@@ -534,30 +563,17 @@ class MStream(BaseModel):
         categorical = _CategoricalState(
             indices=categorical_indices,
             feature_index=np.arange(n_categorical, dtype=np.intp)[:, np.newaxis],
-            hash_a=self._rng.integers(
-                1,
-                high,
-                size=(n_categorical, self.n_hashes),
-                dtype=np.int64,
-            ),
-            hash_b=self._rng.integers(
-                0,
-                self.sketch_width,
-                size=(n_categorical, self.n_hashes),
-                dtype=np.int64,
-            ),
+            hash_a=hash_a,
+            hash_b=hash_b,
             counts=_CountState(
                 current=categorical_current,
                 total=np.zeros_like(categorical_current),
             ),
         )
 
-        n_record_bits = math.ceil(math.log2(self.sketch_width))
         record_current = np.zeros((self.n_hashes, self.sketch_width), dtype=np.float64)
         record = _RecordState(
-            numeric_planes=self._rng.normal(
-                size=(self.n_hashes, n_record_bits, n_numeric)
-            ),
+            numeric_planes=self._planes(n_numeric),
             categorical_weights=self._rng.integers(
                 0,
                 self.sketch_width,
@@ -815,6 +831,7 @@ class MStream(BaseModel):
                 False,
                 numeric_indices.tolist(),
                 categorical_indices.tolist(),
+                self._initial_planes(len(numeric_indices), len(categorical_indices)),
             )
             self._first_bucket = bucket
             self._current_bucket = bucket

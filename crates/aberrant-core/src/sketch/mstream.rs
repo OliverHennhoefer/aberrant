@@ -138,14 +138,11 @@ fn log_anomaly_with_terms(
 
 #[inline]
 fn transform_numeric(x: f64) -> f64 {
-    if x > 0.0 {
-        (1.0 + x).log10()
-    } else if x < 0.0 {
-        -(1.0 - x).log10()
-    } else {
-        0.0
-    }
+    (1.0 + x.abs()).log10().copysign(x)
 }
+
+/// Re-evaluate only a dot product whose rounding could change a record hash.
+pub type Projection = fn(&[f64], &[f64]) -> Result<f64, MStreamError>;
 
 /// Bounded multi-aspect stream anomaly detector (`MStream`).
 #[derive(Clone, Debug)]
@@ -173,6 +170,8 @@ pub struct MStream {
     cat_total: Vec<f64>,
 
     rec_planes: Vec<f64>,
+    resolve_sign: Option<Projection>,
+    roundoff: f64,
     rec_cat_weights: Vec<i64>,
     rec_current: Vec<f64>,
     rec_total: Vec<f64>,
@@ -224,10 +223,17 @@ impl MStream {
             cat_current: Vec::new(),
             cat_total: Vec::new(),
             rec_planes: Vec::new(),
+            resolve_sign: None,
+            roundoff: 0.0,
             rec_cat_weights: Vec::new(),
             rec_current: Vec::new(),
             rec_total: Vec::new(),
         })
+    }
+
+    /// Use the caller's reduction order if cancellation can change the sign.
+    pub fn resolve_cancellation_with(&mut self, project: Projection) {
+        self.resolve_sign = Some(project);
     }
 
     /// Configured `n_hashes`.
@@ -327,11 +333,28 @@ impl MStream {
         Ok(())
     }
 
+    // NumPy selects the incoming value on equality, including opposite zeros.
+    fn bounds(&self, i: usize, t: f64) -> (f64, f64) {
+        let (lo, hi) = (self.numeric_min[i], self.numeric_max[i]);
+        (if lo < t { lo } else { t }, if hi > t { hi } else { t })
+    }
+
+    fn set_planes(&mut self, planes: Vec<f64>) {
+        // Normalized inputs lie in [0,1]. Each sum of absolute products
+        // is at most n * max(|coefficient|). Bound the rounding from both
+        // reduction orders once instead of adding magnitudes on every event.
+        let n = self.numeric_indices.len() as f64;
+        let scale = planes.iter().map(|x| x.abs()).fold(0., f64::max);
+        self.roundoff = 4.0 * n * n * f64::EPSILON * scale;
+        self.rec_planes = planes;
+    }
+
     fn initialize_state(
         &mut self,
         dim: usize,
         numeric_indices: &[usize],
         categorical_indices: &[usize],
+        planes: Option<Vec<f64>>,
     ) {
         let n_num = numeric_indices.len();
         let n_cat = categorical_indices.len();
@@ -359,9 +382,16 @@ impl MStream {
         self.cat_current = vec![0.0; n_cat * h * w];
         self.cat_total = vec![0.0; n_cat * h * w];
 
-        self.rec_planes = (0..h * bits * n_num)
-            .map(|_| self.rng.standard_normal())
-            .collect();
+        let coefficients = if let Some(draws) = planes {
+            // Box-Muller always consumes two uniforms per plane coefficient.
+            self.rng.advance(2 * draws.len() as i128);
+            draws
+        } else {
+            (0..h * bits * n_num)
+                .map(|_| self.rng.standard_normal())
+                .collect()
+        };
+        self.set_planes(coefficients);
         self.rec_cat_weights = (0..h * n_cat)
             .map(|_| self.rng.below(w as u64) as i64)
             .collect();
@@ -371,14 +401,17 @@ impl MStream {
         self.initialized = true;
     }
 
-    fn record_bins(&self, normalized: &[f64], categorical: &[i64], out: &mut Vec<usize>) {
-        out.clear();
+    fn record_bins(
+        &self,
+        normalized: &[f64],
+        categorical: &[i64],
+    ) -> Result<Vec<usize>, MStreamError> {
         let h = self.n_hashes;
         let bits = self.n_record_bits;
         let n_num = normalized.len();
         let n_cat = categorical.len();
         let w = self.sketch_width as i128;
-        out.reserve(h);
+        let mut out = Vec::with_capacity(h);
 
         for r in 0..h {
             let mut num_hash = 0i128;
@@ -387,9 +420,11 @@ impl MStream {
                 for b in 0..bits {
                     let row =
                         &self.rec_planes[plane_base + b * n_num..plane_base + (b + 1) * n_num];
-                    let mut dot = 0.0f64;
-                    for (j, &val) in normalized.iter().enumerate() {
-                        dot += row[j] * val;
+                    let mut dot: f64 = row.iter().zip(normalized).map(|(x, y)| x * y).sum();
+                    if dot.abs() <= self.roundoff && normalized.iter().any(|&v| v > 0.) {
+                        if let Some(project) = self.resolve_sign {
+                            dot = project(row, normalized)?;
+                        }
                     }
                     if dot >= 0.0 {
                         num_hash += 1i128 << b;
@@ -405,6 +440,7 @@ impl MStream {
             }
             out.push((num_hash + cat_hash).rem_euclid(w) as usize);
         }
+        Ok(out)
     }
 
     /// Initialize (on first call) and update sketches with one validated sample.
@@ -423,23 +459,40 @@ impl MStream {
         numeric_indices: Option<&[usize]>,
         categorical_indices: Option<&[usize]>,
     ) -> Result<(), MStreamError> {
+        self.learn_with_planes(values, rollover, numeric_indices, categorical_indices, None)
+    }
+
+    /// Like [`Self::learn`], with optional Box-Muller coefficients on the first
+    /// observation. A binding can use its own vector math library for these
+    /// persistent hash parameters without changing the order of the draws.
+    ///
+    /// # Errors
+    /// Also rejects nonfinite planes, a wrong shape or a second initialization.
+    pub fn learn_with_planes(
+        &mut self,
+        values: &[f64],
+        rollover: bool,
+        numeric_indices: Option<&[usize]>,
+        categorical_indices: Option<&[usize]>,
+        planes: Option<Vec<f64>>,
+    ) -> Result<(), MStreamError> {
+        if let Some(ref draws) = planes {
+            let count = self
+                .n_hashes
+                .checked_mul(self.n_record_bits)
+                .and_then(|n| n.checked_mul(numeric_indices.map_or(0, <[usize]>::len)));
+            if self.initialized
+                || count != Some(draws.len())
+                || draws.iter().any(|d| !d.is_finite())
+            {
+                return Err(MStreamError::InvalidState("invalid initial record planes"));
+            }
+        }
         self.validate_values(values)?;
 
         let mut categorical = Vec::new();
         if self.initialized {
             self.extract_categorical(values, &self.categorical_indices, &mut categorical)?;
-            if rollover {
-                let alpha = self.alpha;
-                for c in &mut self.numeric_current {
-                    *c *= alpha;
-                }
-                for c in &mut self.cat_current {
-                    *c *= alpha;
-                }
-                for c in &mut self.rec_current {
-                    *c *= alpha;
-                }
-            }
         } else {
             let num_idx = numeric_indices.ok_or(MStreamError::InvalidState(
                 "missing numeric_indices on initial learn",
@@ -456,22 +509,39 @@ impl MStream {
                 ));
             }
             self.extract_categorical(values, cat_idx, &mut categorical)?;
-            self.initialize_state(values.len(), num_idx, cat_idx);
+            self.initialize_state(values.len(), num_idx, cat_idx, planes);
         }
 
         let w = self.sketch_width;
         let w_m1 = (w - 1) as f64;
         let n_num = self.numeric_indices.len();
         let mut normalized = Vec::with_capacity(n_num);
+        let mut bounds = Vec::with_capacity(n_num);
         for (i, &feat_idx) in self.numeric_indices.iter().enumerate() {
             let t = transform_numeric(values[feat_idx]);
-            let mn = self.numeric_min[i].min(t);
-            let mx = self.numeric_max[i].max(t);
-            self.numeric_min[i] = mn;
-            self.numeric_max[i] = mx;
+            let (mn, mx) = self.bounds(i, t);
+            bounds.push((mn, mx));
             let range = mx - mn;
             let norm = if range > 0.0 { (t - mn) / range } else { 0.0 };
             normalized.push(norm);
+        }
+
+        // Resolve all hash signs before mutating bounds or decaying counts.
+        let rec_bins = self.record_bins(&normalized, &categorical)?;
+        if rollover {
+            // Keep each inner loop contiguous so the compiler can vectorize it.
+            for counts in [
+                &mut self.numeric_current,
+                &mut self.cat_current,
+                &mut self.rec_current,
+            ] {
+                for count in counts {
+                    *count *= self.alpha;
+                }
+            }
+        }
+        for (i, &norm) in normalized.iter().enumerate() {
+            (self.numeric_min[i], self.numeric_max[i]) = bounds[i];
             let bin = (norm * w_m1).floor() as usize;
             let cell = i * w + bin;
             self.numeric_current[cell] += 1.0;
@@ -492,8 +562,6 @@ impl MStream {
             }
         }
 
-        let mut rec_bins = Vec::with_capacity(h);
-        self.record_bins(&normalized, &categorical, &mut rec_bins);
         for (r, &bin) in rec_bins.iter().enumerate() {
             let cell = r * w + bin;
             self.rec_current[cell] += 1.0;
@@ -539,8 +607,7 @@ impl MStream {
 
         for (i, &feat_idx) in self.numeric_indices.iter().enumerate() {
             let t = transform_numeric(values[feat_idx]);
-            let mn = self.numeric_min[i].min(t);
-            let mx = self.numeric_max[i].max(t);
+            let (mn, mx) = self.bounds(i, t);
             let range = mx - mn;
             let norm = if range > 0.0 { (t - mn) / range } else { 0.0 };
             normalized.push(norm);
@@ -578,8 +645,7 @@ impl MStream {
             acc = logaddexp(acc, stat);
         }
 
-        let mut rec_bins = Vec::with_capacity(h);
-        self.record_bins(&normalized, &categorical, &mut rec_bins);
+        let rec_bins = self.record_bins(&normalized, &categorical)?;
         let mut rec_min_curr = f64::INFINITY;
         let mut rec_min_tot = f64::INFINITY;
         for (r, &bin) in rec_bins.iter().enumerate() {
@@ -714,7 +780,7 @@ impl MStream {
         self.cat_hash_b.clone_from(&state.cat_hash_b);
         self.cat_current.clone_from(&state.cat_current);
         self.cat_total.clone_from(&state.cat_total);
-        self.rec_planes.clone_from(&state.rec_planes);
+        self.set_planes(state.rec_planes.clone());
         self.rec_cat_weights.clone_from(&state.rec_cat_weights);
         self.rec_current.clone_from(&state.rec_current);
         self.rec_total.clone_from(&state.rec_total);
