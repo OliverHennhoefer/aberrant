@@ -4,6 +4,10 @@
 use crate::distance::sum_like_numpy;
 use std::fmt;
 
+// A score that becomes a member of an ordered history must retain the
+// host's tie order. Standalone scores use the native order.
+type TieOrder<'a, E> = Option<&'a dyn Fn(&[f64]) -> Result<Vec<usize>, E>>;
+
 /// Distance metric supported by [`LocalOutlierFactor`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DistanceMetric {
@@ -364,7 +368,13 @@ impl LocalOutlierFactor {
         }
     }
 
-    fn neighborhood(&self, distances: &[f64], radius: f64, exclude: Option<usize>) -> Vec<usize> {
+    fn neighborhood<E>(
+        &self,
+        distances: &[f64],
+        radius: f64,
+        exclude: Option<usize>,
+        order: TieOrder<'_, E>,
+    ) -> Result<Vec<usize>, E> {
         let mut members: Vec<(f64, usize, usize)> = Vec::new();
         for (slot, &d) in distances.iter().enumerate() {
             if exclude == Some(slot) {
@@ -375,7 +385,24 @@ impl LocalOutlierFactor {
             }
         }
         members.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        members.into_iter().map(|(_, _, slot)| slot).collect()
+        if let Some(argsort) = order {
+            if members
+                .windows(2)
+                .any(|w| w[0].0.to_bits() == w[1].0.to_bits())
+            {
+                // NumPy sorts the full window, then filters the result.
+                let mut arrival = distances.to_vec();
+                arrival.rotate_left(self.oldest);
+                let n = arrival.len();
+                return Ok(argsort(&arrival)?
+                    .into_iter()
+                    .filter(|&i| i < n && arrival[i] <= radius)
+                    .map(|i| (i + self.oldest) % n)
+                    .filter(|&slot| exclude != Some(slot))
+                    .collect());
+            }
+        }
+        Ok(members.into_iter().map(|(_, _, slot)| slot).collect())
     }
 
     #[inline]
@@ -405,7 +432,13 @@ impl LocalOutlierFactor {
         }
     }
 
-    fn neighbor_lrd(&self, slot: usize, dim: usize, dist_buf: &mut Vec<f64>) -> f64 {
+    fn neighbor_lrd<E>(
+        &self,
+        slot: usize,
+        dim: usize,
+        dist_buf: &mut Vec<f64>,
+        order: TieOrder<'_, E>,
+    ) -> Result<f64, E> {
         let near = &self.near_dist[slot];
         let k_distance = self.k_distances[slot];
         let size = near.partition_point(|&d| d <= k_distance);
@@ -427,13 +460,13 @@ impl LocalOutlierFactor {
                 }
             }
             if !order_sensitive_tie {
-                return Self::reachability(&reach);
+                return Ok(Self::reachability(&reach));
             }
         }
         let point = &self.window[slot * dim..(slot + 1) * dim];
         self.compute_distances(point, dist_buf);
-        let members = self.neighborhood(dist_buf, k_distance, Some(slot));
-        self.lrd_from_slots(dist_buf, &members)
+        let members = self.neighborhood(dist_buf, k_distance, Some(slot), order)?;
+        Ok(self.lrd_from_slots(dist_buf, &members))
     }
 
     /// Compute the Local Outlier Factor score for `values` without mutating state.
@@ -442,7 +475,21 @@ impl LocalOutlierFactor {
     ///
     /// Returns [`LofError`] if empty, non-finite, or mismatched in width.
     pub fn score(&self, values: &[f64]) -> Result<f64, LofError> {
-        self.validate_values(values)?;
+        self.score_with_order(values, std::convert::identity, None)
+    }
+
+    /// Use the host's sort when a tie could affect a subsequent rank.
+    /// The callback takes distances in arrival order and returns sorted indices.
+    ///
+    /// # Errors
+    /// Returns validation or sorting errors before changing any state.
+    pub fn score_with_order<E>(
+        &self,
+        values: &[f64],
+        map_error: impl FnOnce(LofError) -> E,
+        order: TieOrder<'_, E>,
+    ) -> Result<f64, E> {
+        self.validate_values(values).map_err(map_error)?;
         if !self.ready() {
             return Ok(0.0);
         }
@@ -454,7 +501,7 @@ impl LocalOutlierFactor {
         let (_, k_dist_ref, _) = sorted_d.select_nth_unstable_by(self.k - 1, f64::total_cmp);
         let k_distance = *k_dist_ref;
 
-        let neighbors = self.neighborhood(&distances, k_distance, None);
+        let neighbors = self.neighborhood(&distances, k_distance, None, order)?;
         let lrd_query = self.lrd_from_slots(&distances, &neighbors);
         if lrd_query <= 0.0 {
             return Ok(0.0);
@@ -463,7 +510,7 @@ impl LocalOutlierFactor {
         let mut lof_sum = 0.0f64;
         let mut scratch_dist = Vec::new();
         for &neighbor in &neighbors {
-            let lrd_neighbor = self.neighbor_lrd(neighbor, dim, &mut scratch_dist);
+            let lrd_neighbor = self.neighbor_lrd(neighbor, dim, &mut scratch_dist, order)?;
             if lrd_neighbor > 0.0 {
                 if lrd_neighbor.is_infinite() && lrd_query.is_infinite() {
                     lof_sum += 1.0;

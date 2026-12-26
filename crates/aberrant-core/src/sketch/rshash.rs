@@ -483,12 +483,34 @@ impl RSHash {
     ///
     /// Returns [`RSHashError`] if `values` is invalid.
     pub fn score(&mut self, values: &[f64], decay_factor: f64) -> Result<f64, RSHashError> {
+        let (mass, mut minima) = self.occupancies(values, decay_factor)?;
+        let normalizer = (1.0 + mass).ln();
+        for value in &mut minima {
+            *value = if *value >= mass {
+                0.0
+            } else {
+                (1.0 - value.ln_1p() / normalizer).clamp(0.0, 1.0)
+            };
+        }
+        Ok((sum_like_numpy(&minima) / (self.n_members as f64)).max(0.0))
+    }
+
+    /// Faded stream mass and per-member bucket minima. Before warm-up the
+    /// minima are empty. This also caches the bucket addresses for learning.
+    ///
+    /// # Errors
+    /// Returns a validation error for invalid features or decay.
+    pub fn occupancies(
+        &mut self,
+        values: &[f64],
+        decay_factor: f64,
+    ) -> Result<(f64, Vec<f64>), RSHashError> {
         self.validate_values(values)?;
         if !decay_factor.is_finite() || decay_factor < 0.0 {
             return Err(RSHashError::NotFinite);
         }
         if self.resolved_subspace_size.is_none() || self.samples_seen < self.warm_up {
-            return Ok(0.0);
+            return Ok((1.0, Vec::new()));
         }
 
         let mut z_values = Vec::with_capacity(values.len());
@@ -501,12 +523,10 @@ impl RSHash {
             self.scale * decay_factor
         };
         let mass = (self.mass * query_scale).max(1.0);
-        let normalizer = (1.0 + mass).ln();
-
         let n_members = self.n_members;
         let n_hashes = self.n_hashes;
         let width = self.sketch_width;
-        let mut component_scores = Vec::with_capacity(n_members);
+        let mut minima = Vec::with_capacity(n_members);
         for member in 0..n_members {
             let mut min_occ = f64::INFINITY;
             for table in 0..n_hashes {
@@ -517,19 +537,12 @@ impl RSHash {
                     min_occ = occ;
                 }
             }
-            let occ_min = min_occ.max(0.0);
-            let comp = if occ_min >= mass {
-                0.0
-            } else {
-                (1.0 - occ_min.ln_1p() / normalizer).clamp(0.0, 1.0)
-            };
-            component_scores.push(comp);
+            minima.push(min_occ.max(0.0));
         }
         let bits: Vec<u64> = values.iter().map(|v| v.to_bits()).collect();
         self.scored = Some((bits, buckets));
 
-        let score = sum_like_numpy(&component_scores) / (n_members as f64);
-        Ok(score.max(0.0))
+        Ok((mass, minima))
     }
 
     /// Export learned state in the portable layout shared with Python.

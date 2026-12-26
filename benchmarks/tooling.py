@@ -39,9 +39,9 @@ from aberrant import (
     transform,
 )
 from aberrant.base import Pipeline
-from aberrant.model import NullModel, RandomModel, ThresholdModel
+from aberrant.model import NullModel, RandomModel, ScoreEnsemble, ThresholdModel
 from aberrant.model.distance import LocalOutlierFactor
-from aberrant.model.sketch import LODA
+from aberrant.model.sketch import LODA, RSHash
 
 if __package__:
     from . import detectors
@@ -784,6 +784,37 @@ def _catalog_cases(backend: str, values: list[float]) -> Iterator[Case]:
             )
 
 
+def _ensemble_history(backend: str, events: int, name: str) -> Step:
+    if name.startswith("lof"):
+        window = 1000 if name == "lof-1000" else 31
+        member = LocalOutlierFactor(k=3, window_size=window, backend=backend)
+    elif name == "loda":
+        member = LODA(warm_up=10, seed=7, backend=backend)
+    else:
+        member = RSHash(warm_up=10, n_members=4, seed=7, backend=backend)
+    model = ScoreEnsemble(
+        [member, NullModel(backend=backend)],
+        normalize="rank" if name.startswith("lof") else "zscore",
+        window_size=64,
+        warm_up=5,
+        backend=backend,
+    )
+    if name == "lof-1000":
+        points = np.random.default_rng(42).integers(20, size=(events, 3)).astype(float)
+        rows = [dict(zip("abc", row, strict=True)) for row in points.tolist()]
+    else:
+        rows = [{"a": i % 7 + 0.1, "b": i % 3 + 0.2} for i in range(events)]
+
+    def step(i: int) -> Any:
+        score = model.score_one(rows[i])
+        # These values enter the history on learn. Check them exactly.
+        stored = model._scored[1]
+        model.learn_one(rows[i])
+        return score, stored, model.readiness
+
+    return step
+
+
 def cases(backend: str, events: int) -> Iterator[Case]:
     rng = np.random.default_rng(42)
     values = (
@@ -809,6 +840,13 @@ def cases(backend: str, events: int) -> Iterator[Case]:
     yield from _datasets(backend, values)
     yield from _pipelines(backend, values)
     yield from _catalog_cases(backend, values)
+    for name in ("lof", "lof-1000", "loda", "rshash"):
+        yield Case(
+            "history",
+            f"history@{name}",
+            lambda name=name: _ensemble_history(backend, events, name),
+            score_with_state=True,
+        )
 
 
 def _trace(results: list[Any]) -> str:
