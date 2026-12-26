@@ -6,7 +6,7 @@
     reason = "PyO3 extracts owned sequences"
 )]
 use aberrant_core::drift::{self, Mode, adwin::Window};
-use pyo3::exceptions::{PyOverflowError, PyValueError, PyZeroDivisionError};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
 #[pyfunction]
@@ -87,7 +87,7 @@ impl AdwinBuckets {
         self.0.restore(rows, state).map_err(PyValueError::new_err)
     }
     fn remove(&mut self, count: usize) -> PyResult<State> {
-        self.0.remove(count).map_err(PyOverflowError::new_err)?;
+        self.0.remove(count).map_err(crate::numeric_error)?;
         Ok(self.0.moments())
     }
     fn update(
@@ -97,13 +97,12 @@ impl AdwinBuckets {
         minimum: usize,
         delta: f64,
     ) -> PyResult<(State, bool)> {
-        self.0.insert(x).map_err(PyOverflowError::new_err)?;
+        self.0.insert(x).map_err(crate::numeric_error)?;
         let changed = check
-            && self.0.detect(minimum, delta).map_err(|s| match s {
-                "float division by zero" => PyZeroDivisionError::new_err(s),
-                "math domain error" => PyValueError::new_err(s),
-                _ => PyOverflowError::new_err(s),
-            })?;
+            && self
+                .0
+                .detect(minimum, delta)
+                .map_err(crate::numeric_error)?;
         Ok((self.0.moments(), changed))
     }
 }

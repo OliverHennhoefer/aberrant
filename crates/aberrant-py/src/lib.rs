@@ -32,6 +32,17 @@ mod transform;
 
 use pyo3::pymodule;
 
+fn numeric_error(error: aberrant_core::NumericError) -> pyo3::PyErr {
+    use aberrant_core::NumericError;
+    use pyo3::exceptions::{PyOverflowError, PyValueError, PyZeroDivisionError};
+
+    match error {
+        NumericError::Invalid(message) => PyValueError::new_err(message),
+        NumericError::Overflow(message) => PyOverflowError::new_err(message),
+        NumericError::DivisionByZero => PyZeroDivisionError::new_err("float division by zero"),
+    }
+}
+
 /// Rust implementations of aberrant components, for testing and benchmarks.
 #[pymodule]
 mod aberrant_rs {

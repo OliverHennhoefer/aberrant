@@ -94,13 +94,8 @@ fn update_errors(
     alpha: f64,
     weights: Option<Vec<f64>>,
 ) -> PyResult<Vec<f64>> {
-    forecast::update_errors(mae, y, &predictions, alpha, weights.as_deref()).map_err(|message| {
-        if message == "invalid forecast error dimensions" {
-            PyValueError::new_err(message)
-        } else {
-            PyOverflowError::new_err(message)
-        }
-    })
+    forecast::update_errors(mae, y, &predictions, alpha, weights.as_deref())
+        .map_err(crate::numeric_error)
 }
 
 #[pyfunction]

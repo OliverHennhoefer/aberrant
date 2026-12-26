@@ -7,6 +7,8 @@ pub mod regression;
 pub mod seasonal;
 pub mod trees;
 
+use crate::NumericError;
+
 /// Symmetrize one square covariance matrix after its shape has been checked.
 fn symmetrize(matrix: &mut [f64], d: usize) {
     for i in 0..d {
@@ -78,15 +80,16 @@ pub fn update_errors(
     predictions: &[Option<f64>],
     alpha: f64,
     weights: Option<&[f64]>,
-) -> Result<Vec<f64>, &'static str> {
+) -> Result<Vec<f64>, NumericError> {
     if predictions.len() > mae.len() || weights.is_some_and(|w| w.len() != predictions.len()) {
-        return Err("invalid forecast error dimensions");
+        return Err(NumericError::Invalid("invalid forecast error dimensions"));
     }
     for (i, (average, forecast)) in mae.iter_mut().zip(predictions).enumerate() {
         let Some(expected) = forecast else { continue };
-        let error = add(y, -expected)?.abs();
+        let error = add(y, -expected).map_err(NumericError::Overflow)?.abs();
         let weight = weights.map_or(alpha, |w| w[i].max(alpha));
-        *average = add((1.0 - weight) * *average, weight * error)?;
+        *average =
+            add((1.0 - weight) * *average, weight * error).map_err(NumericError::Overflow)?;
     }
     Ok(mae)
 }

@@ -163,6 +163,18 @@ def test_large_counters_and_extreme_opposite_means():
     assert observed[0] == observed[1]
 
 
+def test_adwin_rejects_nonfinite_observations_before_expiry():
+    rs = pytest.importorskip("aberrant_rs")
+    window = rs.AdwinBuckets(2, 2)
+    for x in (1.0, 2.0):
+        window.update(x, False, 1, 0.1)
+    before = window.buckets(), window.moments()
+    for x in (math.inf, -math.inf, math.nan):
+        with pytest.raises(ValueError, match="observation must be finite"):
+            window.update(x, False, 1, 0.1)
+        assert before == (window.buckets(), window.moments())
+
+
 def test_adwin_rejects_inconsistent_restore_without_mutating_previous_state():
     rs = pytest.importorskip("aberrant_rs")
     window = rs.AdwinBuckets(3, 14)

@@ -188,6 +188,8 @@ def test_native_kernel_validation_and_readonly_atomicity():
     assert rs.quantile_interval(0.5, (0.1, 0.9), (0.0, 2.0), float("nan")) is None
     with pytest.raises(ValueError, match="dimensions"):
         rs.update_errors([0.5], 1.0, [1.0, 2.0], 0.1, None)
+    with pytest.raises(OverflowError, match="Forecast arithmetic"):
+        rs.update_errors([0.5], 1e308, [-1e308], 0.1, None)
 
     hist = np.zeros((3, 1, 1), dtype=np.float64)
     outside = np.zeros(1, dtype=np.float64)
