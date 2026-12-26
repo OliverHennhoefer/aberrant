@@ -133,6 +133,14 @@ def test_choice_with_replacement_pool_and_probabilities():
 
 
 @pytest.mark.parametrize("key", KEYS)
+def test_scalar_normals_match_the_reference(key):
+    reference, rng = Reference(key), _rng(key)
+    for _ in range(1024):
+        assert rng.standard_normal().hex() == reference.standard_normal().hex()
+    assert rng.state == (reference.state, reference.increment)
+
+
+@pytest.mark.parametrize("key", KEYS)
 def test_transcendental_draws_follow_the_specification(key):
     reference = Reference(key)
     rng = _rng(key)
@@ -170,6 +178,19 @@ def test_poisson_has_the_right_moments():
     counts = Rng(19).poisson(6.0, size=20_000)
     assert abs(counts.mean() - 6.0) < 0.1
     assert abs(counts.var() - 6.0) < 0.3
+
+
+def test_normal_preserves_broadcasting_and_zero_dimensional_inputs():
+    rng, reference = Rng(42), Reference((42,))
+    for loc, scale in [(1, 2), (1.0, 2.0), (np.array(1.0), np.float64(2.0))]:
+        assert rng.normal(loc, scale) == 1.0 + 2.0 * reference.standard_normal()
+    # Array inputs still use the same vector transform as an explicit size.
+    checkpoint = copy.copy(rng)
+    offsets = np.array([1.0, 2.0, 3.0])
+    np.testing.assert_array_equal(
+        rng.normal(offsets, 2.0), offsets + 2.0 * checkpoint.standard_normal(3)
+    )
+    assert rng.state == checkpoint.state
 
 
 def test_arrays_match_scalar_draws_in_order():

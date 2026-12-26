@@ -103,6 +103,10 @@ Semantic Versioning.
 
 ### Changed
 
+- Single normal draws now use the scalar Box–Muller reference on both
+  backends, avoiding temporary arrays. Some historical scalar normals can
+  differ in the last few bits. Array draws, random words and generator
+  positions are unchanged.
 - Keep the scores that enter `ScoreEnsemble` histories exact across
   backends, including tied LOF neighborhoods and logarithms in LODA and
   RSHash. Standalone scores can still differ by rounding.
