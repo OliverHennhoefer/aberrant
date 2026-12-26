@@ -15,6 +15,7 @@ mod extreme;
 mod features;
 mod forecast;
 mod forecast_ensemble;
+mod forecast_evaluation;
 mod graph;
 mod kalman;
 mod recursive;
@@ -79,6 +80,7 @@ mod aberrant_rs {
         crate::bayes::register(module)?;
         crate::extreme::register(module)?;
         crate::evaluate::register(module)?;
+        crate::forecast_evaluation::register(module)?;
         crate::graph::register(module)
     }
 

@@ -208,9 +208,14 @@ def forecasters(
 
 
 def evaluate(
-    model: ForecasterProtocol, values: list[float], horizon: int, burn_in: int
+    model: ForecasterProtocol,
+    values: list[float],
+    horizon: int,
+    burn_in: int,
+    *,
+    backend: Backend = "auto",
 ) -> tuple[float, float, float, float, float]:
-    result = ForecastEvaluator(model, warm_up=burn_in).evaluate(values)
+    result = ForecastEvaluator(model, warm_up=burn_in, backend=backend).evaluate(values)
     first, last = result.lead(1), result.lead(horizon)
     micros = ((result.forecast_time_ns or 0) + (result.learn_time_ns or 0)) / 1e3
     return (
@@ -253,7 +258,7 @@ def run(
     for seed in seeds:
         for name, values in series(events, seed).items():
             for label, factory in factories.items():
-                row = evaluate(factory(), values, horizon, burn_in)
+                row = evaluate(factory(), values, horizon, burn_in, backend=backend)
                 if not all(math.isfinite(v) for v in row):
                     raise RuntimeError(f"{label} on {name} gave {row}")
                 totals.setdefault(name, {}).setdefault(label, []).append(row)
