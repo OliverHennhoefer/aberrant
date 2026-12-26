@@ -179,21 +179,6 @@ def test_import_state_rejects_corrupted_state(target_backend: str) -> None:
         model._import_state(bad_uninit)
 
 
-def test_tied_distances_preserve_window_across_eviction():
-    # Sorting just the ties, sorting the whole window and using arrival
-    # order can give different sums for these non-uniform neighborhoods.
-    python = LocalOutlierFactor(k=3, window_size=31, backend="python")
-    rust = LocalOutlierFactor(k=3, window_size=31, backend="rust")
-    for i in range(120):
-        x = {"a": i % 7 + 0.1, "b": i % 3 + 0.2}
-        score_sequences.assert_scores_close(rust.score_one(x), python.score_one(x))
-        python.learn_one(x)
-        rust.learn_one(x)
-        if i == 64:
-            rust = pickle.loads(pickle.dumps(rust))
-        assert rust._export_state() == python._export_state()
-
-
 @pytest.mark.parametrize("k", [1, 3, 10])
 @pytest.mark.parametrize("distance", ["manhattan", "euclidean"])
 def test_tied_neighbors_match_exactly_when_reused_as_state(k, distance):
@@ -215,3 +200,18 @@ def test_tied_neighbors_match_exactly_when_reused_as_state(k, distance):
             assert rust._export_state() == python._export_state()
     finally:
         backend_mod.SCORE_IS_STATE.reset(token)
+
+
+def test_tied_distances_preserve_window_across_eviction():
+    # Sorting just the ties, sorting the whole window and using arrival
+    # order can give different sums for these non-uniform neighborhoods.
+    python = LocalOutlierFactor(k=3, window_size=31, backend="python")
+    rust = LocalOutlierFactor(k=3, window_size=31, backend="rust")
+    for i in range(120):
+        x = {"a": i % 7 + 0.1, "b": i % 3 + 0.2}
+        score_sequences.assert_scores_close(rust.score_one(x), python.score_one(x))
+        python.learn_one(x)
+        rust.learn_one(x)
+        if i == 64:
+            rust = pickle.loads(pickle.dumps(rust))
+        assert rust._export_state() == python._export_state()
