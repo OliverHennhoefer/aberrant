@@ -79,6 +79,21 @@ Positions follow the local clock of `timezone`, so a pattern tied to working
 hours keeps its place across daylight saving time. Zone names other than
 `"UTC"` need the system's time zone database or the `tzdata` package.
 
+## Selecting the implementation
+
+`MinMaxScaler`, `StandardScaler`, `RollingRobustScaler`, `RandomProjection`
+and `IncrementalPCA` accept `backend="auto"` (the default), `"python"` and
+`"rust"`. Install `aberrant[rust]` to enable Rust. Each transformer reports
+its choice through `active_backend`. An `"auto"` pipeline preserves its
+scaling state, random matrix and PCA basis across installations.
+
+Rust handles ordinary dictionaries of finite floats. Python handles
+coercion and validation for other mapping and number types. The robust
+scaler stages each rolling window before committing an event. Random
+projection uses the same weighted draws on both backends. PCA uses Rust
+to form its rank-one update and NumPy for matrix products and the
+symmetric eigensolver.
+
 ## Scaling one stream
 
 The scalers maintain each feature independently. They do not impose a global

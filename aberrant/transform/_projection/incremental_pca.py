@@ -3,16 +3,19 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
 from copy import copy
+from typing import cast
 
 import numpy as np
 
+from aberrant._utils.backend import Backend
 from aberrant._utils.validation import coerce_feature_values, coerce_integer_count
+from aberrant.base._backend import BackendSupport
 from aberrant.base.readiness import Readiness
 from aberrant.base.transformer import BaseTransformer
 from aberrant.transform._projection._schema import ProjectionSchema
 
 
-class IncrementalPCA(BaseTransformer):
+class IncrementalPCA(BackendSupport, BaseTransformer):
     """
     Incremental Principal Component Analysis for online dimensionality reduction.
 
@@ -22,6 +25,7 @@ class IncrementalPCA(BaseTransformer):
     conventional mean-centered PCA semantics are required.
 
     Args:
+        backend: Select Python, require Rust, or use Rust when installed (auto).
         n_components: Number of principal components to keep.
         warm_up: Initial number of samples for warm-up phase. Must be at least
             ``n_components`` to establish every output component.
@@ -47,6 +51,7 @@ class IncrementalPCA(BaseTransformer):
         features: list[str] | None = None,
         tol: float = 1e-7,
         forgetting_factor: float | None = None,
+        backend: Backend = "auto",
     ) -> None:
         """
         Initialize the IncrementalPCA transformer.
@@ -94,6 +99,7 @@ class IncrementalPCA(BaseTransformer):
         self._schema = ProjectionSchema(n_components, features)
         self.tol: float = tol
         self.forgetting_factor = forgetting_factor
+        self._init_backend(backend)
 
         # State variables
         self.window: list[np.ndarray] = []  # Store data points during initialization
@@ -156,9 +162,6 @@ class IncrementalPCA(BaseTransformer):
             else self.forgetting_factor
         )
 
-        # Update eigenvalues with forgetting factor
-        lambda_updated = (1 - f) * self.values
-
         # Scale new data point and projection onto current subspace
         x_scaled = np.sqrt(f) * data_vector
         xhat = self.vectors.T @ x_scaled
@@ -168,13 +171,26 @@ class IncrementalPCA(BaseTransformer):
         norm_residual = float(np.linalg.norm(residual))
 
         vectors = self.vectors
-        if norm_residual > 0.0 and norm_residual >= self.tol:
-            lambda_updated = np.append(lambda_updated, 0.0)
-            xhat = np.append(xhat, norm_residual)
+        expand = norm_residual > 0.0 and norm_residual >= self.tol
+        if expand:
             vectors = np.column_stack((vectors, residual / norm_residual))
 
-        # Compute eigendecomposition of updated covariance matrix
-        matrix_to_decompose = np.diag(lambda_updated) + np.outer(xhat, xhat)
+        if self._rust is not None:
+            width = self.n_components + int(expand)
+            matrix_to_decompose = np.empty((width, width), dtype=np.float64)
+            self._rust.pca_matrix(
+                self.values,
+                xhat,
+                1 - f,
+                norm_residual if expand else None,
+                matrix_to_decompose,
+            )
+        else:
+            lambda_updated = (1 - f) * self.values
+            if expand:
+                lambda_updated = np.append(lambda_updated, 0.0)
+                xhat = np.append(xhat, norm_residual)
+            matrix_to_decompose = np.diag(lambda_updated) + np.outer(xhat, xhat)
         # This update is real symmetric. The Hermitian solver preserves a real,
         # orthogonal basis even for repeated or nearly repeated eigenvalues.
         eigenvalues, eigenvectors = np.linalg.eigh(matrix_to_decompose)
@@ -219,7 +235,7 @@ class IncrementalPCA(BaseTransformer):
         Raises:
             ValueError: If `n_components` is greater than the number of features in `x`.
         """
-        prepared = self._schema.prepare(x)
+        prepared = self._schema.prepare(x, self._rust)
         data_vector = prepared.values
 
         if self.n0_reached:
@@ -243,7 +259,7 @@ class IncrementalPCA(BaseTransformer):
 
         data_vector = None
         if self._schema.is_established:
-            data_vector = self._schema.prepare(x).values
+            data_vector = self._schema.prepare(x, self._rust).values
         else:
             coerce_feature_values(x)
         if self.n0_reached:
@@ -253,6 +269,10 @@ class IncrementalPCA(BaseTransformer):
                 )
 
             transformed_x = self.vectors.T @ data_vector
+            if self._rust is not None:
+                return cast(
+                    dict[str, float], self._rust.projection_result(transformed_x)
+                )
             return {f"component_{i}": float(val) for i, val in enumerate(transformed_x)}
         else:
             # Return zeros during initialization phase

@@ -46,6 +46,13 @@ impl ScoreWindow {
         }
     }
 
+    fn robust_preview(&self, x: f64, fallback: f64) -> Option<(Self, (f64, f64))> {
+        let mut next = self.clone();
+        next.0.add(x);
+        let stats = aberrant_core::transform::robust(next.0.ordered(), fallback)?;
+        Some((next, stats))
+    }
+
     fn rank(&self, score: f64) -> PyResult<f64> {
         self.0
             .rank(score)

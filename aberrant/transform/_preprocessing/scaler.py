@@ -5,7 +5,9 @@ from collections import Counter, defaultdict
 from collections.abc import Iterator, MutableMapping
 from contextlib import contextmanager
 
+from aberrant._utils.backend import Backend
 from aberrant._utils.validation import coerce_feature_values
+from aberrant.base._backend import BackendSupport
 from aberrant.base.readiness import Readiness
 from aberrant.base.transformer import BaseTransformer
 from aberrant.exceptions import ValidationError
@@ -22,7 +24,7 @@ def _restore_features[Value: (int, float)](
             values[feature] = value
 
 
-class MinMaxScaler(BaseTransformer):
+class MinMaxScaler(BackendSupport, BaseTransformer):
     """
     Min-max scaler for normalizing features to a specified range.
 
@@ -30,6 +32,7 @@ class MinMaxScaler(BaseTransformer):
     for algorithms that are sensitive to the scale of input features.
 
     Args:
+        backend: Select Python, require Rust, or use Rust when installed (auto).
         feature_range: Target range for scaled features.
         clip: Bound transformed values to ``feature_range``. False preserves
             extrapolation beyond the extrema learned so far.
@@ -45,7 +48,11 @@ class MinMaxScaler(BaseTransformer):
     """
 
     def __init__(
-        self, *, feature_range: tuple[float, float] = (0, 1), clip: bool = False
+        self,
+        *,
+        feature_range: tuple[float, float] = (0, 1),
+        clip: bool = False,
+        backend: Backend = "auto",
     ) -> None:
         """
         Initialize the MinMaxScaler.
@@ -55,6 +62,7 @@ class MinMaxScaler(BaseTransformer):
             clip: Whether transformed values are clipped to the target range.
         """
         super().__init__()
+        self._init_backend(backend)
         if len(feature_range) != 2:
             raise ValueError("feature_range must contain exactly two values")
         lower, upper = (float(bound) for bound in feature_range)
@@ -92,6 +100,8 @@ class MinMaxScaler(BaseTransformer):
         Args:
             x: A dictionary of feature-value pairs.
         """
+        if self._rust is not None and self._rust.minmax_learn(x, self.min, self.max):
+            return
         for feature, numeric_value in coerce_feature_values(x).items():
             if feature not in self.min:
                 self.min[feature] = math.inf
@@ -116,6 +126,12 @@ class MinMaxScaler(BaseTransformer):
         Raises:
             ValueError: If a feature was not seen once learning has started.
         """
+        if self._rust is not None:
+            scaled: dict[str, float] | None = self._rust.minmax_transform(
+                x, self.min, self.max, self.feature_range, self.clip
+            )
+            if scaled is not None:
+                return scaled
         values = coerce_feature_values(x)
         if not self.min:
             return dict.fromkeys(values, self.feature_range[0])
@@ -147,7 +163,7 @@ class MinMaxScaler(BaseTransformer):
         return scaled_x
 
 
-class StandardScaler(BaseTransformer):
+class StandardScaler(BackendSupport, BaseTransformer):
     """
     Standard scaler for normalizing features using z-score normalization.
 
@@ -156,6 +172,7 @@ class StandardScaler(BaseTransformer):
     and on similar scales.
 
     Args:
+        backend: Select Python, require Rust, or use Rust when installed (auto).
         with_std: Whether to scale to unit variance.
 
     Examples:
@@ -168,7 +185,7 @@ class StandardScaler(BaseTransformer):
         ```
     """
 
-    def __init__(self, *, with_std: bool = True) -> None:
+    def __init__(self, *, with_std: bool = True, backend: Backend = "auto") -> None:
         """
         Initialize the StandardScaler.
 
@@ -176,6 +193,7 @@ class StandardScaler(BaseTransformer):
             with_std: Whether normalization should be divided by standard deviation.
         """
         super().__init__()
+        self._init_backend(backend)
         self.with_std = with_std
         self.counts: Counter[str] = Counter()
         self.means: defaultdict[str, float] = defaultdict(float)
@@ -209,6 +227,10 @@ class StandardScaler(BaseTransformer):
         Args:
             x: A dictionary of feature-value pairs.
         """
+        if self._rust is not None and self._rust.standard_learn(
+            x, self.counts, self.means, self.sum_sq_diffs, bool(self.with_std)
+        ):
+            return
         for feature, numeric_value in coerce_feature_values(x).items():
             self.counts[feature] += 1
             old_mean = self.means[feature]
@@ -240,6 +262,12 @@ class StandardScaler(BaseTransformer):
         Raises:
             ValueError: If a feature was not seen once learning has started.
         """
+        if self._rust is not None:
+            scaled: dict[str, float] | None = self._rust.standard_transform(
+                x, self.counts, self.means, self.sum_sq_diffs, bool(self.with_std)
+            )
+            if scaled is not None:
+                return scaled
         values = coerce_feature_values(x)
         if not self.counts:
             return dict.fromkeys(values, 0.0)

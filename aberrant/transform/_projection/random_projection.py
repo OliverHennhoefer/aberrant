@@ -3,17 +3,20 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
 from copy import copy
+from typing import cast
 
 import numpy as np
 
+from aberrant._utils.backend import Backend
 from aberrant._utils.rng import Rng
 from aberrant._utils.validation import coerce_feature_values, coerce_integer_count
+from aberrant.base._backend import BackendSupport
 from aberrant.base.readiness import Readiness
 from aberrant.base.transformer import BaseTransformer
 from aberrant.transform._projection._schema import ProjectionSchema
 
 
-class RandomProjection(BaseTransformer):
+class RandomProjection(BackendSupport, BaseTransformer):
     """Sparse Achlioptas random projection for streaming feature mappings.
 
     A fixed matrix maps the input vector to ``n_components`` output values named
@@ -22,6 +25,7 @@ class RandomProjection(BaseTransformer):
     establishes feature order but does not adapt the matrix afterward.
 
     Args:
+        backend: Select Python, require Rust, or use Rust when installed (auto).
         n_components: Number of projected dimensions. It cannot exceed the
             number of input features.
         features: Explicit feature order. If omitted, the first learned mapping's
@@ -40,6 +44,7 @@ class RandomProjection(BaseTransformer):
         n_components: int,
         features: list[str] | None = None,
         seed: int | None = None,
+        backend: Backend = "auto",
     ) -> None:
         """Initialize the projection and, when possible, its random matrix."""
         super().__init__()
@@ -49,6 +54,7 @@ class RandomProjection(BaseTransformer):
         self.features = None if features is None else list(features)
         self._schema = ProjectionSchema(n_components, features)
         self.seed = seed
+        self._init_backend(backend)
 
         self.n_dimensions = 0
         self.random_matrix: np.ndarray = np.array([])
@@ -68,7 +74,7 @@ class RandomProjection(BaseTransformer):
         return self._schema.feature_names
 
     def _create_random_matrix(self, n_dimensions: int) -> np.ndarray:
-        rng = Rng(self.seed)
+        rng = Rng(self.seed, backend=self.backend)
         return np.asarray(
             np.sqrt(3.0 / self.n_components)
             * rng.choice(
@@ -92,7 +98,7 @@ class RandomProjection(BaseTransformer):
         """
         if not x:
             return
-        prepared = self._schema.prepare(x)
+        prepared = self._schema.prepare(x, self._rust)
         if not self._schema.is_established:
             matrix = self._create_random_matrix(len(prepared.names))
             self.random_matrix = matrix
@@ -131,6 +137,8 @@ class RandomProjection(BaseTransformer):
                 "Cannot transform before learning. Call learn_one() first or pass features."
             )
 
-        data_vector = self._schema.prepare(x).values
+        data_vector = self._schema.prepare(x, self._rust).values
         transformed_x = self.random_matrix.T @ data_vector
+        if self._rust is not None:
+            return cast(dict[str, float], self._rust.projection_result(transformed_x))
         return {f"component_{i}": float(val) for i, val in enumerate(transformed_x)}

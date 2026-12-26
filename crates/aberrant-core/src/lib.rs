@@ -17,3 +17,4 @@ pub mod sketch;
 pub mod stats;
 pub mod svm;
 pub mod timeseries;
+pub mod transform;
