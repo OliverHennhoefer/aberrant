@@ -32,6 +32,8 @@ def test_catalog_comparisons_pair_the_same_parameters():
     "flags",
     [
         ["--base-backend", "rust"],
+        ["--require-close-scores"],
+        ["--require-same-scores", "--require-close-scores"],
         ["--compare-backends", "--backend", "rust"],
         ["--compare-backends", "--against", "HEAD"],
     ],
@@ -124,3 +126,24 @@ def test_residual_benchmarks_pin_nested_forecaster():
                 assert (
                     detector.active_backend == detector.model.active_backend == backend
                 )
+
+
+@pytest.mark.parametrize(
+    ("flag", "close", "status"),
+    [
+        ("--require-close-scores", True, 0),
+        ("--require-close-scores", False, 1),
+        ("--require-same-scores", True, 1),
+    ],
+)
+def test_paired_score_checks_keep_the_exact_option(monkeypatch, flag, close, status):
+    args = detectors.build_parser().parse_args(["--compare-backends", flag])
+    monkeypatch.setattr(detectors, "_alternate", lambda *args: {})
+    check = {"same_scores": False, "close_scores": close, "worse": []}
+    monkeypatch.setattr(detectors, "_verdicts", lambda *args: ([], [], [check]))
+    assert detectors.against(args) == status
+
+
+def test_benchmark_source_archive_does_not_read_an_unknown_path(tmp_path, monkeypatch):
+    monkeypatch.setattr(detectors, "_git", lambda *args: "unknown")
+    assert detectors._candidate_id(tmp_path) == "unknown"

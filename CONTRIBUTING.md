@@ -56,7 +56,8 @@ uv run python -m pytest tests/integration -m benchmark -q
 `benchmarks/detectors.py` measures catalog detectors on tabular and time
 series data by default. Add `--suites graph` for the four graph detectors
 on discrete edge streams, or `--suites tabular,series,graph` for all three
-suites. Use `--suites deep` for the separate PyTorch wrapper benchmark with
+suites. Use `--suites all` for all catalog detectors.
+Use `--suites deep` for the separate PyTorch wrapper benchmark with
 a seeded network, SGD and a mean squared error loss. Include both
 `--extra dl` and `--extra rust` for that comparison. To measure a Rust port, include `--extra rust` in `uv run`.
 
@@ -73,6 +74,9 @@ uv run --locked --extra rust python benchmarks/detectors.py \
     --cases knn,null,random,threshold --compare-backends --pareto \
     --require-same-scores --json .benchmarks/detectors.json
 uv run --locked --extra rust python benchmarks/kernels.py
+uv run --locked --extra rust --extra dl python benchmarks/detectors.py \
+    --suites all --compare-backends --pareto --require-close-scores \
+    --json .benchmarks/all.json
 ```
 
 The benchmark reports events per second, per-event latency, pickled state
@@ -114,12 +118,12 @@ spell the trade-off out in the pull request, with the numbers, for review.
 module can move every detector that imports it, so run the final check
 without `--cases` (about 25 minutes for the whole catalog).
 Paired runs report `same` for matching fingerprints and `close` for repeatable
-scores within the tolerance below. `--require-same-scores` still requires
-exact fingerprints. Use it when optimizing a single backend. Check the
-score fixtures in `tests/data/score_sequences/` and run the test suite to
-cover inputs the benchmark never reaches, such as a very large
-`window_size`. Detectors
-whose parameters the benchmark overrides also run at their defaults
+scores within the tolerance below. Use `--require-close-scores` for paired
+comparisons. `--require-same-scores` still requires exact fingerprints.
+Use it when optimizing a single backend. Check the score fixtures in
+`tests/data/score_sequences/` and run the test suite to cover inputs the
+benchmark never reaches, such as a very large `window_size`. Detectors whose
+parameters the benchmark overrides also run at their defaults
 (`<id>@defaults`), so a gain in one regime cannot hide a loss in the other.
 
 Timings are noisy on shared machines: run nothing else meanwhile, and treat
@@ -175,9 +179,15 @@ values, compare with `rtol=1e-14` and `atol=1e-15` using
 `tests.score_sequences.assert_scores_close`. Check feature names, order,
 readiness and checkpoint state separately with exact equality.
 
-Tests that use `aberrant_rs` skip
-when the extension is missing. To work on the port, install a Rust toolchain
-with `rustup` and run the following commands.
+The [backend guide](docs/user_guide/backends.md) explains how to select
+implementations and resume checkpoints. `tests/test_backend_coverage.py`
+checks that both benchmark variants cover every catalog detector.
+`tests/test_catalog_backends.py` exercises the public builders for
+declarative detectors, transformers and forecast components.
+
+Tests that use `aberrant_rs` skip when the extension is missing.
+To work on the port, install a Rust toolchain with `rustup` and run the
+following commands.
 
 ```bash
 cargo fmt --all --check
@@ -186,7 +196,8 @@ cargo test --workspace
 uv sync --extra rust   # builds aberrant_rs; rebuilds when Rust files change
 uv run --extra rust python -m mypy.stubtest aberrant_rs \
     --allowlist crates/aberrant-py/stubtest-allowlist.txt
-uv run --extra rust python -m pytest tests/test_*_rust.py -q
+uv run --extra rust python -m pytest tests/test_*_rust.py \
+    tests/test_backend_coverage.py tests/test_catalog_backends.py -q
 ```
 
 A plain `uv sync` removes `aberrant_rs` again. `aberrant-rs` is version-locked
@@ -201,8 +212,12 @@ pairs explicit Python and Rust implementations in the same checkout.
 Add `--against REF` to import the Python baseline from that revision.
 Fresh workers alternate the order of the two implementations and repeat
 cases that cross the detector benchmark's timing thresholds. Repeats on
-each backend and all forecast traces must match exactly. The `parity`
-suite compares every score and attribution value with the tolerance above.
+each backend and all forecast traces must match exactly. The `parity`,
+`pipelines`, `catalog` and `history` suites compare final scores and
+attribution values with the tolerance above. Readiness, learning outcomes
+and member scores saved in an ensemble history must match exactly. The
+`decisions` suite checks full evaluation records including scores used for
+learning decisions and ranking metrics.
 Use `--list` to see available cases and `--forbid-slower` to fail on
 confirmed throughput or p99 latency regressions.
 

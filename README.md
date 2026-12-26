@@ -79,6 +79,12 @@ pip install "aberrant[eval,faiss]"
 
 </details>
 
+The base install works without a Rust toolchain. With `aberrant[rust]`,
+`backend="auto"` uses the matching extension. Select `"python"` for the
+reference implementation or `"rust"` to require the extension. See the
+[backend guide](https://oliverhennhoefer.github.io/aberrant/user_guide/backends/)
+for seeded comparisons and checkpoint portability.
+
 ## Quick start
 
 Every detector implements the same two methods. `score_one(event)` returns an

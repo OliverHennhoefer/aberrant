@@ -9,6 +9,9 @@ Semantic Versioning.
 
 ### Added
 
+- Add a backend selection and checkpoint guide, plus `--suites all`
+  for paired benchmarks of every detector, including PyTorch. Use
+  `--require-close-scores` to check repeated runs and score tolerances.
 - Catalog builders accept a runtime backend choice for the whole detector,
   including nested models. Add `catalog.create_forecaster` for forecasters
   and regressors, and keep metadata inspection independent of the extension.
