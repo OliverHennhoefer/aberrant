@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import gc
+import json
 import math
-import tracemalloc
+import subprocess
+import sys
 import weakref
 from collections import deque
 
@@ -239,45 +241,64 @@ def test_numpy_autoencoder_stages_overflowing_updates_before_publishing_weights(
 
 
 def test_retained_python_memory_plateaus_after_warmup_across_model_families() -> None:
-    models = [
-        MovingZScore(window_size=23),
-        MovingMAD(window_size=23),
-        MovingCovariance(window_size=23),
-        RollingMatrixProfile(subsequence_length=4, window_size=23),
-        MultivariateRollingMatrixProfile(subsequence_length=4, window_size=23),
-        DAMP(subsequence_length=4, x_lag=23, start_index=8),
-        OnlineAutoencoderEnsemble(
-            feature_map_warm_up=13,
-            detector_warm_up=17,
-            learning_rate=0.02,
-            adaptive_after_warm_up=True,
-            seed=7,
-        ),
-    ]
+    # tracemalloc measures the entire process; isolate from xdist worker traffic.
+    script = """
+import gc, json, math, tracemalloc
+from aberrant.model.deep.kitnet import OnlineAutoencoderEnsemble
+from aberrant.model.stat import MovingCovariance, MovingMAD, MovingZScore
+from aberrant.model.timeseries import (
+    DAMP,
+    MultivariateRollingMatrixProfile,
+    RollingMatrixProfile,
+)
 
-    def run(count: int) -> None:
-        for index in range(count):
-            point = {"x": math.sin(index * 0.17)}
-            paired = {**point, "y": math.cos(index * 0.21)}
-            for model_index, model in enumerate(models):
-                sample = paired if model_index in (2, 4, 6) else point
-                if index % 4 == 0:
-                    model.score_one(sample)
-                model.learn_one(sample)
+models = [
+    MovingZScore(window_size=23),
+    MovingMAD(window_size=23),
+    MovingCovariance(window_size=23),
+    RollingMatrixProfile(subsequence_length=4, window_size=23),
+    MultivariateRollingMatrixProfile(subsequence_length=4, window_size=23),
+    DAMP(subsequence_length=4, x_lag=23, start_index=8),
+    OnlineAutoencoderEnsemble(
+        feature_map_warm_up=13,
+        detector_warm_up=17,
+        learning_rate=0.02,
+        adaptive_after_warm_up=True,
+        seed=7,
+    ),
+]
 
-    tracemalloc.start()
-    try:
-        run(300)
-        gc.collect()
-        baseline, _ = tracemalloc.get_traced_memory()
-        run(3_000)
-        gc.collect()
-        retained, _ = tracemalloc.get_traced_memory()
-        # Allow allocator/library housekeeping, while rejecting one retained
-        # point per event (and larger) across this many window turnovers.
-        assert retained - baseline < 128 * 1_024
-    finally:
-        tracemalloc.stop()
+def run(count: int) -> None:
+    for index in range(count):
+        point = {"x": math.sin(index * 0.17)}
+        paired = {**point, "y": math.cos(index * 0.21)}
+        for model_index, model in enumerate(models):
+            sample = paired if model_index in (2, 4, 6) else point
+            if index % 4 == 0:
+                model.score_one(sample)
+            model.learn_one(sample)
+
+tracemalloc.start()
+try:
+    run(300)
+    gc.collect()
+    baseline, _ = tracemalloc.get_traced_memory()
+    run(3_000)
+    gc.collect()
+    retained, _ = tracemalloc.get_traced_memory()
+finally:
+    tracemalloc.stop()
+print(json.dumps({"growth": retained - baseline}))
+"""
+    output = subprocess.check_output(
+        [sys.executable, "-c", script],
+        text=True,
+        timeout=120,
+    )
+    row = json.loads(output)
+    # Allow allocator/library housekeeping, while rejecting one retained
+    # point per event (and larger) across this many window turnovers.
+    assert row["growth"] < 128 * 1_024, row
 
 
 @pytest.mark.parametrize("recurrent", [False, True])

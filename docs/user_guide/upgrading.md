@@ -80,7 +80,7 @@ Every public name has exactly one import path.
 | `SeasonalResidualDetector` | `ResidualDetector(HoltWinters(season_length=m), target="x")` |
 | `StationaryRegionNeighborDetector` | `CellNeighborhoodDetector` |
 | `MovingAverage`, `MovingVariance`, `MovingMedian`, `MovingQuantile` and six other univariate moving statistics | `MovingZScore` or `MovingMAD` |
-| `aberrant.similarity`, `similarity_engine` | `KNN(backend="numpy")` (default) or `KNN(backend="faiss")` |
+| `aberrant.similarity`, `similarity_engine` | `KNN()` (`backend="auto"` default; uses Rust when installed or NumPy otherwise), `KNN(backend="numpy")`, or `KNN(backend="faiss")` |
 | `OnlineIsolationForest(n_jobs=...)`, `learn_batch`, `score_batch` | `learn_many`, `score_many` on every model |
 | `is_ready`, `ReadinessProtocol`, `WarmupRequirement`, `GraphNotReadyError`, `minimum_updates` | `readiness` on every component |
 | `CalibratorParameter` | `CalibratorSpec.parameters` and `CalibratorSpec.schema()` |
