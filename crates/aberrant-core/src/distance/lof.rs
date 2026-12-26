@@ -4,6 +4,9 @@
 use crate::distance::sum_like_numpy;
 use std::fmt;
 
+// A distance and the physical slot of its point in the circular window.
+type Neighbor = (f64, usize);
+
 // A score that becomes a member of an ordered history must retain the
 // host's tie order. Standalone scores use the native order.
 type TieOrder<'a, E> = Option<&'a dyn Fn(&[f64]) -> Result<Vec<usize>, E>>;
@@ -108,16 +111,13 @@ pub struct LocalOutlierFactor {
     distance: DistanceMetric,
     list_size: usize,
     dim: Option<usize>,
-    n_points: usize,
     oldest: usize,
     /// Flat row-major point buffer (`n_points * dim`).
     window: Vec<f64>,
-    near_dist: Vec<Vec<f64>>,
-    near_slots: Vec<Vec<usize>>,
+    near: Vec<Vec<Neighbor>>,
     holders: Vec<Vec<usize>>,
     k_distances: Vec<f64>,
     complete: Vec<bool>,
-    last: Vec<f64>,
 }
 
 impl LocalOutlierFactor {
@@ -140,22 +140,19 @@ impl LocalOutlierFactor {
                 "k must be less than window_size",
             ));
         }
-        let list_size = (2 * k).min(window_size - 1);
+        let list_size = k.saturating_mul(2).min(window_size - 1);
         Ok(Self {
             k,
             window_size,
             distance,
             list_size,
             dim: None,
-            n_points: 0,
             oldest: 0,
             window: Vec::new(),
-            near_dist: Vec::new(),
-            near_slots: Vec::new(),
+            near: Vec::new(),
             holders: Vec::new(),
             k_distances: Vec::new(),
             complete: Vec::new(),
-            last: Vec::new(),
         })
     }
 
@@ -180,19 +177,19 @@ impl LocalOutlierFactor {
     /// Current number of points in the window.
     #[must_use]
     pub fn n_points(&self) -> usize {
-        self.n_points
+        self.near.len()
     }
 
     /// Whether the window holds at least `k + 1` points.
     #[must_use]
     pub fn ready(&self) -> bool {
-        self.n_points > self.k
+        self.n_points() > self.k
     }
 
     /// `(ready, observed, required)` matching Python's `Readiness.after(n_points, k + 1)`.
     #[must_use]
     pub fn readiness(&self) -> (bool, usize, usize) {
-        (self.n_points > self.k, self.n_points, self.k + 1)
+        (self.ready(), self.n_points(), self.k + 1)
     }
 
     fn validate_values(&self, values: &[f64]) -> Result<(), LofError> {
@@ -215,7 +212,7 @@ impl LocalOutlierFactor {
 
     fn compute_distances(&self, point: &[f64], out: &mut Vec<f64>) {
         let dim = point.len();
-        let n = self.n_points;
+        let n = self.n_points();
         out.clear();
         out.reserve(n);
         let mut scratch = if dim >= 8 { vec![0.0; dim] } else { Vec::new() };
@@ -233,64 +230,46 @@ impl LocalOutlierFactor {
     }
 
     #[inline]
-    fn refresh_listed(&mut self, slot: usize) {
-        let near = &self.near_dist[slot];
-        self.k_distances[slot] = if near.len() >= self.k {
-            near[self.k - 1]
-        } else {
-            f64::INFINITY
-        };
-        self.last[slot] = near.last().copied().unwrap_or(f64::INFINITY);
+    fn refresh_k_distance(&mut self, slot: usize) {
+        let near = &self.near[slot];
+        self.k_distances[slot] = near.get(self.k - 1).map_or(f64::INFINITY, |p| p.0);
     }
 
     fn forget(&mut self, slot: usize) -> Vec<usize> {
         let holders = std::mem::take(&mut self.holders[slot]);
         for &row in &holders {
-            if let Some(pos) = self.near_slots[row].iter().position(|&s| s == slot) {
-                self.near_slots[row].remove(pos);
-                self.near_dist[row].remove(pos);
-                self.refresh_listed(row);
+            if let Some(pos) = self.near[row].iter().position(|&(_, s)| s == slot) {
+                self.near[row].remove(pos);
+                self.refresh_k_distance(row);
             }
         }
         holders
     }
 
     fn set_list(&mut self, slot: usize, distances: &[f64]) {
-        let old_slots = std::mem::take(&mut self.near_slots[slot]);
-        for other in old_slots {
+        let near = &mut self.near[slot];
+        for (_, other) in near.drain(..) {
             Self::remove_holder(&mut self.holders[other], slot);
         }
-        let n = distances.len();
-        let size = self.list_size;
-        let complete = n.saturating_sub(1) <= size;
-
-        let mut candidates: Vec<(f64, usize)> = Vec::with_capacity(n.saturating_sub(1));
+        let mut candidates = Vec::with_capacity(distances.len() - 1);
         for (other, &d) in distances.iter().enumerate() {
             if other != slot {
                 candidates.push((d, other));
             }
         }
-        if complete {
-            candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        } else {
-            candidates.select_nth_unstable_by(size - 1, |a, b| {
-                a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1))
-            });
-            candidates.truncate(size);
-            candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let by_distance =
+            |a: &Neighbor, b: &Neighbor| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1));
+        self.complete[slot] = candidates.len() <= self.list_size;
+        if !self.complete[slot] {
+            candidates.select_nth_unstable_by(self.list_size - 1, by_distance);
+            candidates.truncate(self.list_size);
         }
-
-        let mut near_d = Vec::with_capacity(candidates.len());
-        let mut near_s = Vec::with_capacity(candidates.len());
-        for (d, other) in candidates {
-            near_d.push(d);
-            near_s.push(other);
+        candidates.sort_unstable_by(by_distance);
+        near.extend_from_slice(&candidates);
+        for (_, other) in candidates {
             self.holders[other].push(slot);
         }
-        self.near_dist[slot] = near_d;
-        self.near_slots[slot] = near_s;
-        self.complete[slot] = complete;
-        self.refresh_listed(slot);
+        self.refresh_k_distance(slot);
     }
 
     /// Add one point to the sliding window and update affected neighbor lists.
@@ -301,27 +280,23 @@ impl LocalOutlierFactor {
     pub fn learn(&mut self, values: &[f64]) -> Result<(), LofError> {
         self.validate_values(values)?;
         let dim = *self.dim.get_or_insert(values.len());
-        let (slot, shortened) = if self.n_points == self.window_size {
+        let (slot, shortened) = if self.n_points() == self.window_size {
             let slot = self.oldest;
             self.oldest = (slot + 1) % self.window_size;
+            self.window[slot * dim..(slot + 1) * dim].copy_from_slice(values);
             let shortened = self.forget(slot);
             (slot, shortened)
         } else {
-            let slot = self.n_points;
-            self.n_points += 1;
-            self.window.resize(self.n_points * dim, 0.0);
-            self.near_dist.push(Vec::with_capacity(self.list_size + 1));
-            self.near_slots.push(Vec::with_capacity(self.list_size + 1));
+            let slot = self.n_points();
+            self.window.extend_from_slice(values);
+            self.near.push(Vec::new());
             self.holders.push(Vec::new());
             self.k_distances.push(f64::INFINITY);
             self.complete.push(false);
-            self.last.push(f64::INFINITY);
             (slot, Vec::new())
         };
 
-        self.window[slot * dim..(slot + 1) * dim].copy_from_slice(values);
-
-        let mut distances = Vec::with_capacity(self.n_points);
+        let mut distances = Vec::with_capacity(self.n_points());
         self.compute_distances(values, &mut distances);
 
         let size = self.list_size;
@@ -329,43 +304,34 @@ impl LocalOutlierFactor {
             if row == slot {
                 continue;
             }
-            if !self.complete[row] && (dist >= self.last[row] || dist.is_nan()) {
-                continue;
+            let near = &mut self.near[row];
+            if !self.complete[row] {
+                let last = near.last().map_or(f64::INFINITY, |p| p.0);
+                if dist >= last || dist.is_nan() {
+                    continue;
+                }
             }
-            let idx = self.near_dist[row].partition_point(|&d| d < dist);
-            self.near_dist[row].insert(idx, dist);
-            self.near_slots[row].insert(idx, slot);
+            let idx = near.partition_point(|&(d, _)| d < dist);
+            near.insert(idx, (dist, slot));
             self.holders[slot].push(row);
-            if self.near_dist[row].len() > size {
-                self.near_dist[row].pop();
-                if let Some(evicted) = self.near_slots[row].pop() {
+            if near.len() > size {
+                if let Some((_, evicted)) = near.pop() {
                     Self::remove_holder(&mut self.holders[evicted], row);
                 }
                 self.complete[row] = false;
             }
-            self.refresh_listed(row);
+            self.refresh_k_distance(row);
         }
 
         self.set_list(slot, &distances);
 
-        let mut row_distances = Vec::new();
         for row in shortened {
-            if self.near_dist[row].len() < self.k && !self.complete[row] {
-                let row_vec = self.window[row * dim..(row + 1) * dim].to_vec();
-                self.compute_distances(&row_vec, &mut row_distances);
-                self.set_list(row, &row_distances);
+            if self.near[row].len() < self.k && !self.complete[row] {
+                self.compute_distances(&self.window[row * dim..(row + 1) * dim], &mut distances);
+                self.set_list(row, &distances);
             }
         }
         Ok(())
-    }
-
-    #[inline]
-    fn arrival_order(&self, slot: usize) -> usize {
-        if slot >= self.oldest {
-            slot - self.oldest
-        } else {
-            slot + self.n_points - self.oldest
-        }
     }
 
     fn neighborhood<E>(
@@ -374,61 +340,48 @@ impl LocalOutlierFactor {
         radius: f64,
         exclude: Option<usize>,
         order: TieOrder<'_, E>,
-    ) -> Result<Vec<usize>, E> {
-        let mut members: Vec<(f64, usize, usize)> = Vec::new();
-        for (slot, &d) in distances.iter().enumerate() {
-            if exclude == Some(slot) {
-                continue;
-            }
-            if d <= radius {
-                members.push((d, self.arrival_order(slot), slot));
+    ) -> Result<Vec<Neighbor>, E> {
+        // Stable distance sorting breaks ties in arrival order, even after eviction.
+        let n = distances.len();
+        let mut members = Vec::with_capacity(self.k);
+        for slot in (self.oldest..n).chain(0..self.oldest) {
+            if Some(slot) != exclude && distances[slot] <= radius {
+                members.push((distances[slot], slot));
             }
         }
-        members.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        members.sort_by(|a, b| a.0.total_cmp(&b.0));
         if let Some(argsort) = order {
             if members
                 .windows(2)
                 .any(|w| w[0].0.to_bits() == w[1].0.to_bits())
             {
-                // NumPy sorts the full window, then filters the result.
+                // For learned scores NumPy sorts the full window before filtering.
                 let mut arrival = distances.to_vec();
                 arrival.rotate_left(self.oldest);
-                let n = arrival.len();
-                return Ok(argsort(&arrival)?
-                    .into_iter()
-                    .filter(|&i| i < n && arrival[i] <= radius)
-                    .map(|i| (i + self.oldest) % n)
-                    .filter(|&slot| exclude != Some(slot))
-                    .collect());
+                members.clear();
+                for i in argsort(&arrival)? {
+                    if i < n && arrival[i] <= radius {
+                        let slot = (i + self.oldest) % n;
+                        if Some(slot) != exclude {
+                            members.push((arrival[i], slot));
+                        }
+                    }
+                }
             }
         }
-        Ok(members.into_iter().map(|(_, _, slot)| slot).collect())
+        Ok(members)
     }
 
-    #[inline]
-    fn reachability(reach_dists: &[f64]) -> f64 {
-        let mut sum = 0.0f64;
-        for &r in reach_dists {
-            sum += r;
-        }
+    fn reach(&self, (distance, slot): Neighbor) -> f64 {
+        distance.max(self.k_distances[slot])
+    }
+
+    fn lrd(&self, neighbors: &[Neighbor]) -> f64 {
+        let sum: f64 = neighbors.iter().map(|&p| self.reach(p)).sum();
         if sum <= 0.0 {
             f64::INFINITY
         } else {
-            (reach_dists.len() as f64) / sum
-        }
-    }
-
-    fn lrd_from_slots(&self, distances: &[f64], slots: &[usize]) -> f64 {
-        let mut sum = 0.0f64;
-        for &slot in slots {
-            let d = distances[slot];
-            let kd = self.k_distances[slot];
-            sum += if kd > d { kd } else { d };
-        }
-        if sum <= 0.0 {
-            f64::INFINITY
-        } else {
-            (slots.len() as f64) / sum
+            neighbors.len() as f64 / sum
         }
     }
 
@@ -439,34 +392,23 @@ impl LocalOutlierFactor {
         dist_buf: &mut Vec<f64>,
         order: TieOrder<'_, E>,
     ) -> Result<f64, E> {
-        let near = &self.near_dist[slot];
+        let near = &self.near[slot];
         let k_distance = self.k_distances[slot];
-        let size = near.partition_point(|&d| d <= k_distance);
+        let size = near.partition_point(|&(d, _)| d <= k_distance);
+        // A truncated list may omit ties at the boundary. Within a complete
+        // neighborhood, only ties with different reach distances need sorting.
         if size < near.len() || self.complete[slot] {
-            let slots = &self.near_slots[slot];
-            let mut reach = Vec::with_capacity(size);
-            for i in 0..size {
-                let d = near[i];
-                let kd = self.k_distances[slots[i]];
-                reach.push(if kd > d { kd } else { d });
-            }
-            let mut order_sensitive_tie = false;
-            for i in 0..size.saturating_sub(1) {
-                if near[i].to_bits() == near[i + 1].to_bits()
-                    && reach[i].to_bits() != reach[i + 1].to_bits()
-                {
-                    order_sensitive_tie = true;
-                    break;
-                }
-            }
-            if !order_sensitive_tie {
-                return Ok(Self::reachability(&reach));
+            let members = &near[..size];
+            if !members.windows(2).any(|w| {
+                w[0].0.to_bits() == w[1].0.to_bits()
+                    && self.reach(w[0]).to_bits() != self.reach(w[1]).to_bits()
+            }) {
+                return Ok(self.lrd(members));
             }
         }
-        let point = &self.window[slot * dim..(slot + 1) * dim];
-        self.compute_distances(point, dist_buf);
+        self.compute_distances(&self.window[slot * dim..(slot + 1) * dim], dist_buf);
         let members = self.neighborhood(dist_buf, k_distance, Some(slot), order)?;
-        Ok(self.lrd_from_slots(dist_buf, &members))
+        Ok(self.lrd(&members))
     }
 
     /// Compute the Local Outlier Factor score for `values` without mutating state.
@@ -494,7 +436,7 @@ impl LocalOutlierFactor {
             return Ok(0.0);
         }
         let dim = values.len();
-        let mut distances = Vec::with_capacity(self.n_points);
+        let mut distances = Vec::with_capacity(self.n_points());
         self.compute_distances(values, &mut distances);
 
         let mut sorted_d = distances.clone();
@@ -502,14 +444,14 @@ impl LocalOutlierFactor {
         let k_distance = *k_dist_ref;
 
         let neighbors = self.neighborhood(&distances, k_distance, None, order)?;
-        let lrd_query = self.lrd_from_slots(&distances, &neighbors);
+        let lrd_query = self.lrd(&neighbors);
         if lrd_query <= 0.0 {
             return Ok(0.0);
         }
 
         let mut lof_sum = 0.0f64;
-        let mut scratch_dist = Vec::new();
-        for &neighbor in &neighbors {
+        let mut scratch_dist = sorted_d;
+        for &(_, neighbor) in &neighbors {
             let lrd_neighbor = self.neighbor_lrd(neighbor, dim, &mut scratch_dist, order)?;
             if lrd_neighbor > 0.0 {
                 if lrd_neighbor.is_infinite() && lrd_query.is_infinite() {
@@ -531,11 +473,8 @@ impl LocalOutlierFactor {
                 window: Vec::new(),
             };
         };
-        let mut window = Vec::with_capacity(self.n_points * dim);
-        for offset in 0..self.n_points {
-            let slot = (self.oldest + offset) % self.n_points;
-            window.extend_from_slice(&self.window[slot * dim..(slot + 1) * dim]);
-        }
+        let mut window = self.window.clone();
+        window.rotate_left(self.oldest * dim);
         LofState {
             dim: Some(dim),
             window,
@@ -573,25 +512,17 @@ impl LocalOutlierFactor {
         };
 
         self.dim = dim;
-        self.n_points = rows;
         self.oldest = 0;
         self.window.clone_from(&state.window);
-        self.near_dist = (0..rows)
-            .map(|_| Vec::with_capacity(self.list_size + 1))
-            .collect();
-        self.near_slots = (0..rows)
-            .map(|_| Vec::with_capacity(self.list_size + 1))
-            .collect();
-        self.holders = (0..rows).map(|_| Vec::new()).collect();
+        self.near = vec![Vec::new(); rows];
+        self.holders = vec![Vec::new(); rows];
         self.k_distances = vec![f64::INFINITY; rows];
         self.complete = vec![false; rows];
-        self.last = vec![f64::INFINITY; rows];
 
         if let Some(d) = dim {
             let mut distances = Vec::with_capacity(rows);
             for slot in 0..rows {
-                let point = self.window[slot * d..(slot + 1) * d].to_vec();
-                self.compute_distances(&point, &mut distances);
+                self.compute_distances(&self.window[slot * d..(slot + 1) * d], &mut distances);
                 self.set_list(slot, &distances);
             }
         }
@@ -604,6 +535,16 @@ impl LocalOutlierFactor {
 mod tests {
     use super::*;
     use crate::rng::Rng;
+
+    #[test]
+    fn large_k_allocates_only_for_present_neighbors() {
+        let mut model =
+            LocalOutlierFactor::new(usize::MAX - 1, usize::MAX, DistanceMetric::Euclidean).unwrap();
+        model.learn(&[0.0]).unwrap();
+        model.learn(&[1.0]).unwrap();
+        model.import(&model.export()).unwrap();
+        assert_eq!(model.readiness(), (false, 2, usize::MAX));
+    }
 
     #[test]
     fn imported_state_continues_exactly() {
