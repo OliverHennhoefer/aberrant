@@ -271,6 +271,9 @@ Semantic Versioning.
 
 ### Fixed
 
+- MStream now keeps identical numeric projection coefficients, generator
+  positions and signed-zero bounds across Python and Rust checkpoints.
+  Its record hashes use NumPy when cancellation can change the sign.
 - Python and Rust now use the same scalar logarithm for Mondrian split
   times. Mondrian and Online isolation forests keep the same signed zeros
   in tree bounds. Rust isolation forests use Python's exponentiation
