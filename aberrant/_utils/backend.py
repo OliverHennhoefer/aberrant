@@ -3,8 +3,8 @@
 Models with a Rust port take a ``backend`` parameter. ``"auto"`` uses Rust
 when ``aberrant_rs`` is installed in this aberrant's version and Python
 otherwise, ``"python"`` always uses Python and ``"rust"`` requires Rust. Both
-implementations return the same scores, bit for bit, so the choice changes
-speed only.
+implementations preserve the random stream and learned state. Floating-point
+scores and attribution values can differ by rounding.
 """
 
 from __future__ import annotations
@@ -39,8 +39,8 @@ _BUFFERED_SUM = np.lib.NumpyVersion(np.__version__) < "2.3.0"
 def rust_module() -> ModuleType | None:
     """Return ``aberrant_rs`` if it is installed in this aberrant's version.
 
-    A port must reproduce its Python model exactly, which only the matching
-    release promises, so another version warns once and is not used.
+    Only matching releases share a checkpoint layout and backend API.
+    Warn once and fall back to Python for other versions.
     """
     try:
         module = importlib.import_module("aberrant_rs")

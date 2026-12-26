@@ -26,11 +26,12 @@ def test_projection_on_histogram_edge_survives_backend_change(monkeypatch):
     assert restored.active_backend == "python"
     query = dict.fromkeys("abcde", 1)
     for _ in range(2):
-        assert restored.score_one(query) == pytest.approx(
-            model.score_one(query), rel=1e-14
+        score_sequences.assert_scores_close(
+            restored.score_one(query), model.score_one(query)
         )
         restored.learn_one(query)
         model.learn_one(query)
+        assert restored._export_state() == model._export_state()
 
 
 def _events(
@@ -71,9 +72,10 @@ def test_recorded_cases_match_python(case: dict[str, Any]) -> None:
 
     py_scores = score_sequences.score_then_learn(py_model, events)
     rs_scores = score_sequences.score_then_learn(rs_model, events)
-    np.testing.assert_allclose(rs_scores, py_scores, rtol=1e-13, atol=0)
+    score_sequences.assert_scores_close(rs_scores, py_scores)
     assert rs_model.n_samples_seen == py_model.n_samples_seen
     assert rs_model.readiness == py_model.readiness
+    assert rs_model._export_state() == py_model._export_state()
 
 
 @pytest.mark.parametrize(
@@ -131,22 +133,20 @@ def test_diverse_streams_and_attribution_match_python(
     rs_model = LODA(**params, backend="rust")
 
     for event in events:
-        np.testing.assert_allclose(
-            rs_model.score_one(event), py_model.score_one(event), rtol=1e-13, atol=0
+        score_sequences.assert_scores_close(
+            rs_model.score_one(event), py_model.score_one(event)
         )
         py_attr = py_model.attribute_one(event)
         rs_attr = rs_model.attribute_one(event)
         assert list(rs_attr) == list(py_attr)
-        np.testing.assert_allclose(
-            list(rs_attr.values()),
-            list(py_attr.values()),
-            rtol=1e-12,
-            atol=1e-13,
+        score_sequences.assert_scores_close(
+            list(rs_attr.values()), list(py_attr.values())
         )
         py_model.learn_one(event)
         rs_model.learn_one(event)
         assert rs_model.n_samples_seen == py_model.n_samples_seen
         assert rs_model.readiness == py_model.readiness
+        assert rs_model._export_state() == py_model._export_state()
 
     py_model.reset()
     rs_model.reset()
@@ -157,7 +157,7 @@ def test_diverse_streams_and_attribution_match_python(
 @pytest.mark.parametrize("stop", [0, 1, 10, 20, 40])
 @pytest.mark.parametrize("source_backend", ["python", "rust"])
 @pytest.mark.parametrize("time_key", [None, "t"])
-def test_cross_backend_pickles_continue_identically(
+def test_cross_backend_pickles_preserve_state(
     stop: int,
     source_backend: str,
     time_key: str | None,
@@ -200,12 +200,14 @@ def test_cross_backend_pickles_continue_identically(
         with pytest.raises(ValueError, match="Non-monotonic timestamp"):
             restored.score_one(stale)
 
+    assert restored._export_state() == orig._export_state()
     for event in events[stop:]:
-        np.testing.assert_allclose(
-            restored.score_one(event), orig.score_one(event), rtol=1e-13, atol=0
+        score_sequences.assert_scores_close(
+            restored.score_one(event), orig.score_one(event)
         )
         orig.learn_one(event)
         restored.learn_one(event)
+        assert restored._export_state() == orig._export_state()
         assert restored.n_samples_seen == orig.n_samples_seen
 
 
@@ -247,3 +249,10 @@ def test_import_state_rejects_corrupted_state(target_backend: str) -> None:
     bad_uninit["dim"] = None
     with pytest.raises(ValueError):
         model._import_state(bad_uninit)
+
+
+def test_numpy_buffer_size_preserves_scores_and_state():
+    params = {"n_projections": 137, "n_bins": 19, "seed": 89, "warm_up": 12}
+    native = LODA(backend="rust", **params)
+    reference = LODA(backend="python", **params)
+    score_sequences.assert_reduction_parity(native, reference)

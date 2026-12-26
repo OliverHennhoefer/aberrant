@@ -69,6 +69,17 @@ def test_paired_workers_require_both_backends_and_save_checks(tmp_path):
         assert {row["case"] for row in rows} == {"knn", "random"}
         assert {row["backend"] for row in rows} == {expected}
     assert all(check["same_scores"] for check in data["checks"])
+    assert all(check["close_scores"] for check in data["checks"])
+    assert "scores" not in rows[0]
+
+
+def test_score_tolerance_is_elementwise_and_preserves_infinities():
+    assert detectors.scores_close([1.0 + 2e-16, 1e-16], [1.0, 0.0])
+    assert not detectors.scores_close([1.0, 1e-12], [1.0, 0.0])
+    assert not detectors.scores_close([1.0, 1.0], [1.0])
+    assert not detectors.scores_close([float("nan")], [float("nan")])
+    assert detectors.scores_close([float("inf")], [float("inf")])
+    assert not detectors.scores_close([float("-inf")], [float("inf")])
 
 
 def test_old_numpy_only_knn_cannot_be_mislabeled_as_rust(monkeypatch):

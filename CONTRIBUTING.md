@@ -113,12 +113,12 @@ spell the trade-off out in the pull request, with the numbers, for review.
 `--cases` keeps the loop fast, but a change outside one detector's own
 module can move every detector that imports it, so run the final check
 without `--cases` (about 25 minutes for the whole catalog).
-`--require-same-scores` fails when any score sequence changed, which a speed
-or memory change must not do; the score fixtures in
-`tests/data/score_sequences/` check the same at the unit level. The gate
-measures the benchmark's parameters only: it is not a correctness check, so
-a kept change also needs the test suite, including inputs the benchmark never
-reaches, such as a very large `window_size`. Detectors
+Paired runs report `same` for matching fingerprints and `close` for repeatable
+scores within the tolerance below. `--require-same-scores` still requires
+exact fingerprints. Use it when optimizing a single backend. Check the
+score fixtures in `tests/data/score_sequences/` and run the test suite to
+cover inputs the benchmark never reaches, such as a very large
+`window_size`. Detectors
 whose parameters the benchmark overrides also run at their defaults
 (`<id>@defaults`), so a gain in one regime cannot hide a loss in the other.
 
@@ -166,10 +166,16 @@ random stream and `tests/test_*_rust.py` check for all seven forest models
 distance models (`CellNeighborhoodDetector`, `LocalOutlierFactor`, and
 `SDOStream`), all three sketch models (`LODA`, `MStream`, and `RSHash`), and
 the graph models (`AnoEdgeL`, `ISCONNA`, `MIDAS`, and `StreamSpot`).
-Use a fixed addition order in new code, such as left-to-right loops or
-`np.add.accumulate`. When porting existing reductions, match the reference
-order. For example, `StreamSpot` uses NumPy's pairwise reduction and
-`AnoEdgeL` uses Python's compensated sum. Tests that use `aberrant_rs` skip
+
+Keep RNG state, sampling, hashing, eviction and learned state exact. Match
+the reference addition order whenever rounding can affect a state update.
+For example, `StreamSpot` uses NumPy's pairwise reduction and `AnoEdgeL` uses
+Python's compensated sum. For final floating-point scores and attribution
+values, compare with `rtol=1e-14` and `atol=1e-15` using
+`tests.score_sequences.assert_scores_close`. Check feature names, order,
+readiness and checkpoint state separately with exact equality.
+
+Tests that use `aberrant_rs` skip
 when the extension is missing. To work on the port, install a Rust toolchain
 with `rustup` and run the following commands.
 
@@ -194,13 +200,15 @@ in `pyproject.toml` (followed by `cargo update -w` and `uv lock`).
 pairs explicit Python and Rust implementations in the same checkout.
 Add `--against REF` to import the Python baseline from that revision.
 Fresh workers alternate the order of the two implementations and repeat
-cases that cross the detector benchmark's timing thresholds. The run
-fails if any complete output sequence changes between workers or rounds.
+cases that cross the detector benchmark's timing thresholds. Repeats on
+each backend and all forecast traces must match exactly. The `parity`
+suite compares every score and attribution value with the tolerance above.
 Use `--list` to see available cases and `--forbid-slower` to fail on
 confirmed throughput or p99 latency regressions.
 
 ```bash
 uv run --locked --extra rust python benchmarks/tooling.py --suites forecast --json .benchmarks/forecast.json
+uv run --locked --extra rust python benchmarks/tooling.py --suites parity --json .benchmarks/parity.json
 ```
 
 ## PR expectations

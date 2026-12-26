@@ -53,14 +53,9 @@ def test_recorded_cases_match_python(case: dict[str, Any]) -> None:
 
     py_scores = score_sequences.replay(py_model, case)
     rs_scores = score_sequences.replay(rs_model, case)
-    np.testing.assert_allclose(rs_scores, py_scores, rtol=1e-14, atol=0)
+    score_sequences.assert_scores_close(rs_scores, py_scores)
     assert rs_model.readiness == py_model.readiness
-
-    py_state = py_model._export_state()
-    rs_state = rs_model._export_state()
-    assert rs_state["rng"] == py_state["rng"]
-    assert rs_state["node_feature"] == py_state["node_feature"]
-    assert rs_state["window"] == py_state["window"]
+    assert rs_model._export_state() == py_model._export_state()
 
 
 @pytest.mark.parametrize(
@@ -124,21 +119,16 @@ def test_diverse_streams_match_python(
     for event in events:
         py_score = py_model.score_one(event)
         rs_score = rs_model.score_one(event)
-        np.testing.assert_allclose(rs_score, py_score, rtol=1e-14, atol=0)
+        score_sequences.assert_scores_close(rs_score, py_score)
         py_model.learn_one(event)
         rs_model.learn_one(event)
         assert rs_model.readiness == py_model.readiness
-
-    py_state = py_model._export_state()
-    rs_state = rs_model._export_state()
-    assert rs_state["rng"] == py_state["rng"]
-    assert rs_state["node_feature"] == py_state["node_feature"]
-    assert rs_state["fits_completed"] == py_state["fits_completed"]
+        assert rs_model._export_state() == py_model._export_state()
 
 
 @pytest.mark.parametrize("stop", [0, 1, 7, 16, 28])
 @pytest.mark.parametrize("source_backend", ["python", "rust"])
-def test_cross_backend_pickles_continue_identically(
+def test_cross_backend_pickles_preserve_state(
     stop: int, source_backend: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     events = _events(seed=19, n_events=60, n_features=3)
@@ -170,12 +160,14 @@ def test_cross_backend_pickles_continue_identically(
             restored = pickle.loads(blob)
             assert restored.active_backend == "python"
 
+    assert restored._export_state() == orig._export_state()
     for event in events[stop:]:
-        np.testing.assert_allclose(
-            restored.score_one(event), orig.score_one(event), rtol=1e-14, atol=0
+        score_sequences.assert_scores_close(
+            restored.score_one(event), orig.score_one(event)
         )
         orig.learn_one(event)
         restored.learn_one(event)
+        assert restored._export_state() == orig._export_state()
 
 
 def test_explicit_rust_raises_when_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:

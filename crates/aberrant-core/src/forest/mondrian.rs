@@ -231,10 +231,15 @@ impl Tree {
         let r_start = (right as usize) * 2 * sub;
         let out_start = self.bounds.len();
         self.bounds.resize(out_start + 2 * sub, 0.0);
+        // NumPy keeps the right operand on ties, including signed zeros.
         for d in 0..sub {
-            self.bounds[out_start + d] = self.bounds[l_start + d].min(self.bounds[r_start + d]);
-            self.bounds[out_start + sub + d] =
-                self.bounds[l_start + sub + d].max(self.bounds[r_start + sub + d]);
+            let (lo, other_lo) = (self.bounds[l_start + d], self.bounds[r_start + d]);
+            self.bounds[out_start + d] = if lo < other_lo { lo } else { other_lo };
+            let (hi, other_hi) = (
+                self.bounds[l_start + sub + d],
+                self.bounds[r_start + sub + d],
+            );
+            self.bounds[out_start + sub + d] = if hi > other_hi { hi } else { other_hi };
         }
         self.nodes.push(Node::branch(
             count,
@@ -408,10 +413,10 @@ impl Tree {
             let (min, max) = self.bounds_mut(leaf_idx);
             for d in 0..sub {
                 let x = scratch.projected[d];
-                if x < min[d] {
+                if x <= min[d] {
                     min[d] = x;
                 }
-                if x > max[d] {
+                if x >= max[d] {
                     max[d] = x;
                 }
             }
@@ -428,14 +433,14 @@ impl Tree {
                 let (min, max) = self.bounds_mut(node_idx);
                 if do_below {
                     for d in 0..sub {
-                        if scratch.projected[d] < min[d] {
+                        if scratch.projected[d] <= min[d] {
                             min[d] = scratch.projected[d];
                         }
                     }
                 }
                 if do_above {
                     for d in 0..sub {
-                        if scratch.projected[d] > max[d] {
+                        if scratch.projected[d] >= max[d] {
                             max[d] = scratch.projected[d];
                         }
                     }
@@ -844,7 +849,7 @@ impl MondrianIsolationForest {
         if c_factor <= 0.0 {
             return Ok(0.0);
         }
-        let score = 2.0_f64.powf(-avg_path_length / c_factor);
+        let score = super::isolation_score(-avg_path_length / c_factor);
         Ok(score.clamp(0.0, 1.0))
     }
 
