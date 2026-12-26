@@ -28,7 +28,7 @@ from typing import Any
 
 import numpy as np
 
-from aberrant import forecast
+from aberrant import drift, forecast
 from aberrant.model.distance import LocalOutlierFactor
 from aberrant.model.sketch import LODA
 
@@ -112,6 +112,33 @@ def _forecasts(backend: str, values: list[float]) -> Iterator[Case]:
         )
 
 
+def _drift_step(detector: Any, values: list[float]) -> Step:
+    def step(i: int) -> Any:
+        return detector.update(values[i])
+
+    return step
+
+
+def _drift(backend: str, values: list[float]) -> Iterator[Case]:
+    # Repeated upward and downward shifts exercise the restart paths.
+    signal = [x + 3.0 * ((i // 500) % 2) for i, x in enumerate(values)]
+    for cls, label, params in (
+        (drift.ADWIN, "ADWIN", {}),
+        (drift.ADWIN, "ADWIN@bounded", {"max_window_size": 256, "clock": 1}),
+        (drift.KSWIN, "KSWIN", {"seed": 42}),
+        (drift.CUSUM, "CUSUM", {}),
+        (drift.CUSUM, "CUSUM@fixed", {"target": 0.0, "scale": 1.0}),
+        (drift.PageHinkley, "PageHinkley", {}),
+    ):
+        yield Case(
+            "drift",
+            label,
+            lambda cls=cls, params=params: _drift_step(
+                _component(cls, backend, **params), signal
+            ),
+        )
+
+
 def _lof_ties(backend: str, events: int) -> Step:
     model = _component(LocalOutlierFactor, backend, k=3, window_size=31)
     rows = [{"a": i % 7 + 0.1, "b": i % 3 + 0.2} for i in range(events)]
@@ -141,6 +168,7 @@ def cases(backend: str, events: int) -> Iterator[Case]:
         np.sin(np.arange(events) * np.pi / 12) + rng.normal(0.0, 0.1, events)
     ).tolist()
     yield from _forecasts(backend, values)
+    yield from _drift(backend, values)
     yield Case("parity", "lof@ties", lambda: _lof_ties(backend, events))
     yield Case("parity", "loda@attribute", lambda: _loda_attribution(backend, events))
     yield Case("parity", "loda@256", lambda: _loda_attribution(backend, events, 256))

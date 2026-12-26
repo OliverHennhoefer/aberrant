@@ -9,6 +9,8 @@ Semantic Versioning.
 
 ### Added
 
+- Optional Rust drift detection for `ADWIN`, `CUSUM`, `KSWIN` and
+  `PageHinkley`, with portable checkpoints and the same seeded KS samples.
 - Optional Rust residual and quantile scores, intervals and seasonal
   forecasts with `ResidualDetector`, `HoltWinters` and `SeasonalNaive`.
   `benchmarks/tooling.py` pairs implementations in separate workers and

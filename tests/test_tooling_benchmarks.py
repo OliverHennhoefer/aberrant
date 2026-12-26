@@ -133,3 +133,20 @@ def test_scoring_parity_requires_exact_feature_names_and_order():
     assert tooling.detectors.scores_close([{"a": 1.0 + 2e-16, "b": 0.0}], scores)
     assert not tooling.detectors.scores_close([{"b": 0.0, "a": 1.0}], scores)
     assert not tooling.detectors.scores_close([{"a": 1.0, "c": 0.0}], scores)
+
+
+def test_drift_benchmarks_replay_shifts():
+    cases = [case for case in tooling.cases("python", 1050) if case.suite == "drift"]
+    assert {case.name for case in cases} == {
+        "ADWIN",
+        "ADWIN@bounded",
+        "CUSUM",
+        "CUSUM@fixed",
+        "KSWIN",
+        "PageHinkley",
+    }
+    for case in cases:
+        step = case.build()
+        signals = [step(i) for i in range(1050)]
+        assert all(isinstance(s, bool) for s in signals)
+        assert any(signals)

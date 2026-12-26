@@ -3,10 +3,10 @@
 import random
 import unittest
 import warnings
-from unittest import mock
 
 from scipy.stats import ks_2samp
 
+from aberrant._utils.rng import Rng
 from aberrant.drift import kswin as kswin_module
 from aberrant.drift.kswin import KSWIN
 
@@ -123,39 +123,32 @@ class TestKSWIN(unittest.TestCase):
         """After a drift the window restarts from its last stat_size samples."""
         detector = KSWIN(alpha=0.005, window_size=100, stat_size=30, seed=1)
         values = [0.0] * 100 + [5.0] * 100
-        drifts = []
+        drifts, tests = [], []
         for index, value in enumerate(values):
+            before = detector._rng.state
             detector.update(value)
+            if detector._rng.state != before:
+                tests.append(index)
             if detector.drift_detected:
                 drifts.append(index)
                 self.assertEqual(list(detector._window), values[index - 29 : index + 1])
         # The next test needs window_size - stat_size more samples, not a
         # whole new window.
         self.assertTrue(drifts)
-        detector = KSWIN(alpha=0.005, window_size=100, stat_size=30, seed=1)
-        tests = []
-        with mock.patch.object(
-            kswin_module, "_ks_two_sample", wraps=kswin_module._ks_two_sample
-        ) as test:
-            for index, value in enumerate(values):
-                calls = test.call_count
-                detector.update(value)
-                if test.call_count > calls:
-                    tests.append(index)
         self.assertEqual(tests[tests.index(drifts[0]) + 1], drifts[0] + 70)
 
     def test_p_value_is_the_exact_two_sample_ks_p_value(self):
         """The author implementation uses the exact KS distribution."""
         detector = KSWIN(window_size=100, stat_size=30, seed=3)
         rng = random.Random(0)
-        with mock.patch.object(
-            kswin_module, "_ks_two_sample", wraps=kswin_module._ks_two_sample
-        ) as test:
-            for _ in range(100):
-                detector.update(rng.gauss(0.0, 1.0))
-            recent, historical = test.call_args.args[:2]
-            samples = (recent, historical)
-        expected = ks_2samp(*samples, method="exact")
+        values = [rng.gauss(0.0, 1.0) for _ in range(100)]
+        for value in values:
+            detector.update(value)
+        # Reproduce the sample independently of which implementation ran.
+        reference = Rng(3, backend="python")
+        indices = reference.choice(70, size=30, replace=False)
+        self.assertEqual(detector._rng.state, reference.state)
+        expected = ks_2samp(values[-30:], [values[i] for i in indices], method="exact")
         self.assertEqual(detector.p_value, expected.pvalue)
         self.assertAlmostEqual(detector.statistic, expected.statistic, places=12)
 

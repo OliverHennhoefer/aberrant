@@ -1,0 +1,263 @@
+//! Exponential bucket histogram for ADWIN. Merge and expiry visit the same
+//! buckets, in the same order, as the Python reference.
+
+use std::collections::VecDeque;
+
+#[derive(Clone, Copy, Debug)]
+struct Bucket {
+    sum: f64,
+    m2: f64,
+}
+
+/// All occupied levels, from unit buckets to the oldest, largest group.
+#[derive(Clone, Debug)]
+pub struct Window {
+    levels: Vec<VecDeque<Bucket>>,
+    limit: usize,
+    capacity: Option<usize>,
+    width: usize,
+    total: f64,
+    variance: f64,
+}
+
+// Python's float ** 2 calls libm pow. Keep its rounding (which occasionally
+// differs from x*x) even when LLVM recognizes a constant integer exponent.
+fn square(value: f64) -> Result<f64, &'static str> {
+    let squared = value.powf(std::hint::black_box(2.0));
+    if squared.is_infinite() && value.is_finite() {
+        return Err("numerical result out of range");
+    }
+    Ok(squared)
+}
+
+impl Window {
+    /// Start an unbounded or hard-capped histogram.
+    ///
+    /// # Errors
+    /// Require positive bucket and window limits.
+    pub fn new(limit: usize, capacity: Option<usize>) -> Result<Self, &'static str> {
+        if limit == 0 || capacity == Some(0) {
+            return Err("invalid bucket or window limit");
+        }
+        Ok(Self {
+            levels: Vec::new(),
+            limit,
+            capacity,
+            width: 0,
+            total: 0.,
+            variance: 0.,
+        })
+    }
+
+    /// Retained width, total and unnormalized variance.
+    #[must_use]
+    pub fn moments(&self) -> (usize, f64, f64) {
+        (self.width, self.total, self.variance)
+    }
+
+    /// Number of occupied buckets per level.
+    #[must_use]
+    pub fn counts(&self) -> Vec<usize> {
+        self.levels.iter().map(VecDeque::len).collect()
+    }
+
+    /// Paired bucket sums and unnormalized variances for portable snapshots.
+    #[must_use]
+    pub fn buckets(&self) -> Vec<Vec<(f64, f64)>> {
+        self.levels
+            .iter()
+            .map(|row| row.iter().map(|b| (b.sum, b.m2)).collect())
+            .collect()
+    }
+
+    /// Restore a complete histogram after checking its dimensions and width.
+    ///
+    /// # Errors
+    /// Reject mismatched counts, excessive levels and capacity violations.
+    pub fn restore(
+        &mut self,
+        data: Vec<Vec<(f64, f64)>>,
+        state: (usize, f64, f64),
+    ) -> Result<(), &'static str> {
+        let (width, total, variance) = state;
+        if data.len() > usize::BITS as usize
+            || data.last().is_some_and(Vec::is_empty)
+            || self.capacity.is_some_and(|max| width > max)
+        {
+            return Err("invalid ADWIN state");
+        }
+        let mut computed = 0_usize;
+        let mut levels = Vec::new();
+        for (i, row) in data.into_iter().enumerate() {
+            if row.len() > self.limit {
+                return Err("too many ADWIN buckets");
+            }
+            computed = (1_usize << i)
+                .checked_mul(row.len())
+                .and_then(|v| computed.checked_add(v))
+                .ok_or("ADWIN width overflow")?;
+            levels.push(
+                row.into_iter()
+                    .map(|(sum, m2)| Bucket { sum, m2 })
+                    .collect(),
+            );
+        }
+        if computed != width {
+            return Err("ADWIN width mismatch");
+        }
+        self.levels = levels;
+        self.width = width;
+        self.total = total;
+        self.variance = variance;
+        Ok(())
+    }
+
+    /// Expire complete oldest buckets before admitting the next sample.
+    ///
+    /// # Errors
+    /// Return an error on overflow in bucket merging or expiry.
+    pub fn insert(&mut self, value: f64) -> Result<(), &'static str> {
+        if let Some(max) = self.capacity {
+            while self.width >= max {
+                self.remove(1_usize << (self.levels.len() - 1))?;
+            }
+        }
+        self.width = self.width.checked_add(1).ok_or("ADWIN width overflow")?;
+        let previous = self.total;
+        self.total += value;
+        if self.width > 1 {
+            let old = previous / (self.width - 1) as f64;
+            let new = self.total / self.width as f64;
+            self.variance += (value - old) * (value - new);
+        }
+        if self.levels.is_empty() {
+            self.levels.push(VecDeque::new());
+        }
+        self.levels[0].push_back(Bucket { sum: value, m2: 0. });
+        let mut level = 0;
+        while self.levels[level].len() > self.limit {
+            let a = self.levels[level][0];
+            let b = self.levels[level][1];
+            let n = (1_usize << level) as f64;
+            let m2 = a.m2 + b.m2 + n * n * square(a.sum / n - b.sum / n)? / (n + n);
+            self.levels[level].drain(..2);
+            level += 1;
+            if level == self.levels.len() {
+                self.levels.push(VecDeque::new());
+            }
+            self.levels[level].push_back(Bucket {
+                sum: a.sum + b.sum,
+                m2,
+            });
+        }
+        Ok(())
+    }
+
+    /// Detect a mean shift, starting with the smallest, newest buckets.
+    ///
+    /// # Errors
+    /// A cut can trigger the same overflow as explicit bucket expiry.
+    pub fn detect(&mut self, min_length: usize, delta: f64) -> Result<bool, &'static str> {
+        if min_length == 0 || self.width / 2 < min_length {
+            return Ok(false);
+        }
+        let variance = self.variance / self.width as f64;
+        let delta_prime = delta / (self.width as f64).ln();
+        if delta_prime == 0.0 {
+            return Err("float division by zero");
+        }
+        let log_term = (2.0 / delta_prime).ln();
+        let mut n0 = 0;
+        let mut sum0 = 0.;
+        for (level, row) in self.levels.iter().enumerate() {
+            for bucket in row.iter().rev() {
+                n0 += 1_usize << level;
+                sum0 += bucket.sum;
+                let n1 = self.width - n0;
+                if n0 < min_length || n1 < min_length {
+                    continue;
+                }
+                let mean0 = sum0 / n0 as f64;
+                let mean1 = (self.total - sum0) / n1 as f64;
+                let m = 1.0 / n0 as f64 + 1.0 / n1 as f64;
+                let radicand = 2.0 * m * variance * log_term;
+                if radicand < 0.0 {
+                    return Err("math domain error");
+                }
+                let eps = radicand.sqrt() + (2.0 / 3.0) * m * log_term;
+                if (mean0 - mean1).abs() > eps {
+                    self.remove(n1)?;
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Remove up to `count` oldest observations in complete buckets.
+    ///
+    /// # Errors
+    /// Reject overflowing reference powers in the variance decomposition.
+    pub fn remove(&mut self, count: usize) -> Result<(), &'static str> {
+        let mut sum = 0.;
+        let mut m2 = 0.;
+        let mut removed = 0;
+        for (level, row) in self.levels.iter_mut().enumerate().rev() {
+            let size = 1_usize << level;
+            while let Some(&bucket) = row.front() {
+                if size > count - removed {
+                    break;
+                }
+                if removed > 0 {
+                    let diff = sum / removed as f64 - bucket.sum / size as f64;
+                    m2 +=
+                        (removed as f64) * (size as f64) * square(diff)? / (removed + size) as f64;
+                }
+                sum += bucket.sum;
+                m2 += bucket.m2;
+                removed += size;
+                row.pop_front();
+            }
+        }
+        let original = self.width;
+        self.width -= removed;
+        self.total -= sum;
+        if self.width > 0 && removed > 0 {
+            let diff = sum / removed as f64 - self.total / self.width as f64;
+            let between = (removed as f64) * (self.width as f64) * square(diff)? / original as f64;
+            self.variance = (self.variance - m2 - between).max(0.0);
+        } else {
+            self.variance = 0.;
+        }
+        while self.levels.last().is_some_and(VecDeque::is_empty) {
+            self.levels.pop();
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn bounded_windows_round_trip_and_detect_a_shift() {
+        let mut left = Window::new(4, Some(127)).unwrap();
+        for _ in 0..500 {
+            left.insert(1.).unwrap();
+            assert!(left.width <= 127);
+        }
+        let mut right = Window::new(4, Some(127)).unwrap();
+        right.restore(left.buckets(), left.moments()).unwrap();
+        for _ in 0..128 {
+            left.insert(10.).unwrap();
+            right.insert(10.).unwrap();
+            let found = left.detect(5, 0.002).unwrap();
+            assert_eq!(found, right.detect(5, 0.002).unwrap());
+            assert_eq!(left.moments(), right.moments());
+            if found {
+                return;
+            }
+        }
+        panic!("no detected change");
+    }
+}

@@ -2,11 +2,13 @@
 
 from typing import Literal
 
+from aberrant._utils.backend import Backend
 from aberrant._utils.validation import coerce_integer_count
+from aberrant.base._backend import BackendSupport
 from aberrant.drift.base import BaseDriftDetector, _finite_observation
 
 
-class PageHinkley(BaseDriftDetector):
+class PageHinkley(BackendSupport, BaseDriftDetector):
     """
     Page-Hinkley drift detector.
 
@@ -18,6 +20,7 @@ class PageHinkley(BaseDriftDetector):
     and triggers drift when this deviation exceeds a threshold.
 
     Args:
+        backend: Select Python, require Rust, or use Rust when installed (auto).
         warm_up: Minimum number of observations before detection
             starts. Default is 30.
         delta: Magnitude of changes to tolerate. Smaller values make the
@@ -56,6 +59,7 @@ class PageHinkley(BaseDriftDetector):
         threshold: float = 50.0,
         alpha: float = 0.9999,
         mode: Literal["up", "down", "both"] = "both",
+        backend: Backend = "auto",
     ) -> None:
         warm_up = coerce_integer_count(warm_up, label="warm_up", minimum=1)
         if delta < 0:
@@ -72,6 +76,7 @@ class PageHinkley(BaseDriftDetector):
         self.threshold = threshold
         self.alpha = alpha
         self.mode = mode
+        self._init_backend(backend)
 
         self._reset_state()
 
@@ -120,7 +125,7 @@ class PageHinkley(BaseDriftDetector):
             x: The observed value.
 
         Returns:
-            self: Returns self for method chaining.
+            Whether the current observation signalled drift.
         """
         x = _finite_observation(x)
 
@@ -129,6 +134,30 @@ class PageHinkley(BaseDriftDetector):
             self._soft_reset()
         self._drift_detected = False
         self._n += 1
+        if self._rust is not None and self._n <= 2**53:
+            # Beyond the last exactly representable integer, keep Python's
+            # integer ratio in the overflow-safe weighted mean below.
+            state = (
+                self._mean,
+                self._sum_up,
+                self._sum_down,
+                self._min_sum_up,
+                self._max_sum_down,
+            )
+            state, detected = self._rust.page_step(
+                state, x, self._n, self.alpha, self.delta, self.threshold, self.mode
+            )
+            (
+                self._mean,
+                self._sum_up,
+                self._sum_down,
+                self._min_sum_up,
+                self._max_sum_down,
+            ) = state
+            if detected and self._n >= self.warm_up:
+                self._drift_detected = True
+                self._n_detections += 1
+            return self._drift_detected
 
         # Update running mean
         # Do not retain a lifetime sum: it can overflow even for a constant
