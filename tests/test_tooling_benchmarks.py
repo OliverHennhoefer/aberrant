@@ -272,3 +272,16 @@ def test_batch_metrics_use_a_whole_series_per_call():
     assert measured["steps"] == 1
     assert len(cases) == 6
     assert tooling._measure(cases["prequential@2"], 40, 0.0)["steps"] == 40
+
+
+def test_forecast_evaluation_includes_final_totals():
+    cases = [
+        c for c in tooling.cases("python", 105) if c.suite == "forecast_evaluation"
+    ]
+    assert len(cases) == 6
+    for case in cases:
+        step = case.build()
+        for i in range(105):
+            record, result = step(i)
+        assert result.n_seen == 105
+        assert len(record.errors) == len(result.leads) == result.horizon

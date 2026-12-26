@@ -9,6 +9,8 @@ Semantic Versioning.
 
 ### Added
 
+- Optional Rust matching of due forecast leads and accumulation of
+  forecast errors and spreads in `ForecastEvaluator`.
 - Optional Rust prequential event validation, average precision, ROC AUC
   and range-aware VUS curve construction. Evaluation and model backends
   can be selected independently.

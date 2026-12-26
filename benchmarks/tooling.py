@@ -590,6 +590,34 @@ def _evaluation(backend: str, values: list[float]) -> Iterator[Case]:
         )
 
 
+def _forecast_evaluation(backend: str, values: list[float]) -> Iterator[Case]:
+    def build(horizon: int, child: str) -> Step:
+        base = _component(
+            forecast.SeasonalNaive, child, horizon=horizon, season_length=12
+        )
+        evaluator = _component(
+            evaluate.ForecastEvaluator,
+            backend,
+            base,
+            season_length=12,
+            measure_time=False,
+        )
+
+        def step(i: int) -> Any:
+            row = evaluator.update(None if i % 43 in (1, 2) else values[i])
+            return row, evaluator.result() if i == len(values) - 1 else None
+
+        return step
+
+    for horizon in (1, 24, 96):
+        for label, child in (("wrapper", "python"), ("all", backend)):
+            yield Case(
+                "forecast_evaluation",
+                f"lead_errors@{horizon}-{label}",
+                lambda horizon=horizon, child=child: build(horizon, child),
+            )
+
+
 def cases(backend: str, events: int) -> Iterator[Case]:
     rng = np.random.default_rng(42)
     values = (
@@ -611,6 +639,7 @@ def cases(backend: str, events: int) -> Iterator[Case]:
     yield from _calibrators(backend, values)
     yield from _extreme(backend, values)
     yield from _evaluation(backend, values)
+    yield from _forecast_evaluation(backend, values)
 
 
 def _trace(results: list[Any]) -> str:

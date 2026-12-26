@@ -3,6 +3,7 @@
 from typing import Any, Self, final
 
 __all__ = [
+    "ForecastLedger",
     "RangeCurves",
     "evaluation_event",
     "ranking_metrics",
@@ -1052,3 +1053,20 @@ def ranking_metrics(
 class RangeCurves:
     def __new__(cls, labels: Any, scores: Any, grid: Any) -> Self: ...
     def curve(self, margin: int, tpr: Any, fpr: Any, precision: Any) -> None: ...
+
+@final
+class ForecastLedger:
+    def __new__(cls, initial: list[tuple[float, float, float, float]]) -> Self: ...
+    def totals(self) -> list[tuple[int, float, float, float, int, float]]: ...
+    def restore(
+        self,
+        forecast: tuple[tuple[int, ...], tuple[float, ...], tuple[float, ...] | None]
+        | None,
+    ) -> None: ...
+    def prepare(
+        self,
+        value: float | None,
+        forecast: tuple[tuple[int, ...], tuple[float, ...], tuple[float, ...] | None]
+        | None,
+    ) -> Any: ...
+    def publish(self, step: Any) -> tuple[float | None, ...]: ...
