@@ -96,6 +96,22 @@ def test_pipeline_checkpoints_reselect_auto(build, monkeypatch):
     assert pickle.loads(state).active_backend == "rust"
 
 
+@pytest.mark.parametrize("protocol", [0, 1])
+@pytest.mark.parametrize("selection", ["python", "rust", "auto", "legacy"])
+def test_pipeline_restores_without_calling_new(protocol, selection):
+    if selection == "rust":
+        pytest.importorskip("aberrant_rs")
+    engine = "auto" if selection == "legacy" else selection
+    model = _linear(engine)
+    _run(model)
+    if selection == "legacy":
+        del model.backend
+    restored = pickle.loads(pickle.dumps(model, protocol=protocol))
+    assert restored.backend == engine
+    assert restored.active_backend == model.active_backend
+    assert _run(restored) == _run(model)
+
+
 class _Stage(BaseTransformer):
     def __init__(self, key, log):
         self.key = key
