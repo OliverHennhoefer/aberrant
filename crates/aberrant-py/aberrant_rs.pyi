@@ -3,6 +3,8 @@
 from typing import Any, Self, final
 
 __all__ = [
+    "SampleRows",
+    "synthetic_walk",
     "ForecastLedger",
     "RangeCurves",
     "evaluation_event",
@@ -1071,3 +1073,11 @@ class ForecastLedger:
         | None,
     ) -> Any: ...
     def publish(self, step: Any) -> tuple[float | None, ...]: ...
+
+def synthetic_walk(steps: Any) -> None: ...
+
+@final
+class SampleRows:
+    def __new__(cls, names: list[str], rows: list[list[Any]]) -> Self: ...
+    def __iter__(self) -> Self: ...
+    def __next__(self) -> dict[str, Any]: ...
