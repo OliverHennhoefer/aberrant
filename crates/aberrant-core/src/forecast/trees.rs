@@ -3,6 +3,8 @@
 //! Candidate features appear in their sampled order and bins run from
 //! left to right. Preserve both orders when breaking merit ties.
 
+use crate::NumericError;
+
 /// A bin update stages the moment and out-of-grid counters together.
 ///
 /// # Errors
@@ -14,24 +16,26 @@ pub fn record(
     bins: usize,
     weight: f64,
     target: f64,
-) -> Result<(), &'static str> {
+) -> Result<(), NumericError> {
     let (x, low, width) = positions;
     let rows = x.len();
-    let stride = rows.checked_mul(bins).ok_or("invalid histogram")?;
+    let stride = rows
+        .checked_mul(bins)
+        .ok_or(NumericError::Invalid("invalid histogram"))?;
     if rows == 0
         || bins < 2
         || [low.len(), width.len(), outside.len()] != [rows; 3]
         || stats.len() % stride != 0
         || !matches!(stats.len() / stride, 3 | 6)
     {
-        return Err("invalid histogram");
+        return Err(NumericError::Invalid("invalid histogram"));
     }
     let mass = weight * target;
     for i in 0..rows {
         let v = x[i];
         let position = (v - low[i]) / width[i] * bins as f64;
         if position.is_nan() {
-            return Err("invalid bin position");
+            return Err(NumericError::Invalid("invalid bin position"));
         }
         if position < 0. || position > bins as f64 {
             outside[i] += weight;
@@ -49,7 +53,9 @@ pub fn record(
             let slot = &mut plane[i * bins + bin];
             *slot += increment;
             if !slot.is_finite() {
-                return Err("Regression arithmetic exceeds the float range");
+                return Err(NumericError::Overflow(
+                    "Regression arithmetic exceeds the float range",
+                ));
             }
         }
     }

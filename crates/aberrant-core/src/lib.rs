@@ -21,3 +21,14 @@ pub mod stats;
 pub mod svm;
 pub mod timeseries;
 pub mod transform;
+
+/// Failures from numerical kernels with multiple error categories.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NumericError {
+    /// Invalid dimensions or an argument outside its domain.
+    Invalid(&'static str),
+    /// Intermediate arithmetic exceeded the supported range.
+    Overflow(&'static str),
+    /// An exact zero denominator.
+    DivisionByZero,
+}

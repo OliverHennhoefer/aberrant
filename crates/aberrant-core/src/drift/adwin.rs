@@ -1,6 +1,7 @@
 //! Exponential bucket histogram for ADWIN. Merge and expiry visit the same
 //! buckets, in the same order, as the Python reference.
 
+use crate::NumericError;
 use std::collections::VecDeque;
 
 #[derive(Clone, Copy, Debug)]
@@ -22,10 +23,10 @@ pub struct Window {
 
 // Python's float ** 2 calls libm pow. Keep its rounding (which occasionally
 // differs from x*x) even when LLVM recognizes a constant integer exponent.
-fn square(value: f64) -> Result<f64, &'static str> {
+fn square(value: f64) -> Result<f64, NumericError> {
     let squared = value.powf(std::hint::black_box(2.0));
     if squared.is_infinite() && value.is_finite() {
-        return Err("numerical result out of range");
+        return Err(NumericError::Overflow("numerical result out of range"));
     }
     Ok(squared)
 }
@@ -115,17 +116,24 @@ impl Window {
     /// Expire complete oldest buckets before admitting the next sample.
     ///
     /// # Errors
-    /// Return an error on overflow in bucket merging or expiry.
-    pub fn insert(&mut self, value: f64) -> Result<(), &'static str> {
+    /// Reject non-finite observations before expiry. Bucket merging and
+    /// expiry may overflow on otherwise valid observations.
+    pub fn insert(&mut self, value: f64) -> Result<(), NumericError> {
+        if !value.is_finite() {
+            return Err(NumericError::Invalid("observation must be finite"));
+        }
         if let Some(max) = self.capacity {
             while self.width >= max {
                 let Some(top) = self.levels.len().checked_sub(1) else {
-                    return Err("invalid ADWIN state");
+                    return Err(NumericError::Invalid("invalid ADWIN state"));
                 };
                 self.remove(1_usize << top)?;
             }
         }
-        self.width = self.width.checked_add(1).ok_or("ADWIN width overflow")?;
+        self.width = self
+            .width
+            .checked_add(1)
+            .ok_or(NumericError::Overflow("ADWIN width overflow"))?;
         let previous = self.total;
         self.total += value;
         if self.width > 1 {
@@ -160,14 +168,14 @@ impl Window {
     ///
     /// # Errors
     /// A cut can trigger the same overflow as explicit bucket expiry.
-    pub fn detect(&mut self, min_length: usize, delta: f64) -> Result<bool, &'static str> {
+    pub fn detect(&mut self, min_length: usize, delta: f64) -> Result<bool, NumericError> {
         if min_length == 0 || self.width / 2 < min_length {
             return Ok(false);
         }
         let variance = self.variance / self.width as f64;
         let delta_prime = delta / (self.width as f64).ln();
         if delta_prime == 0.0 {
-            return Err("float division by zero");
+            return Err(NumericError::DivisionByZero);
         }
         let log_term = (2.0 / delta_prime).ln();
         let mut n0 = 0;
@@ -185,7 +193,7 @@ impl Window {
                 let m = 1.0 / n0 as f64 + 1.0 / n1 as f64;
                 let radicand = 2.0 * m * variance * log_term;
                 if radicand < 0.0 {
-                    return Err("math domain error");
+                    return Err(NumericError::Invalid("math domain error"));
                 }
                 let eps = radicand.sqrt() + (2.0 / 3.0) * m * log_term;
                 if (mean0 - mean1).abs() > eps {
@@ -201,7 +209,7 @@ impl Window {
     ///
     /// # Errors
     /// Reject overflowing reference powers in the variance decomposition.
-    pub fn remove(&mut self, count: usize) -> Result<(), &'static str> {
+    pub fn remove(&mut self, count: usize) -> Result<(), NumericError> {
         let mut sum = 0.;
         let mut m2 = 0.;
         let mut removed = 0;

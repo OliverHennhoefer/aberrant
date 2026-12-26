@@ -4,7 +4,7 @@
 use crate::buffers::check;
 use aberrant_core::forecast::trees;
 use pyo3::buffer::PyBuffer;
-use pyo3::exceptions::{PyOverflowError, PyValueError};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
 type Array = PyBuffer<f64>;
@@ -44,13 +44,7 @@ fn regression_histogram(
         weight,
         target,
     )
-    .map_err(|message| {
-        if message.starts_with("invalid ") {
-            PyValueError::new_err(message)
-        } else {
-            PyOverflowError::new_err(message)
-        }
-    })?;
+    .map_err(crate::numeric_error)?;
     out.0.copy_from_slice(py, &cells)?;
     out.1.copy_from_slice(py, &counts)
 }
