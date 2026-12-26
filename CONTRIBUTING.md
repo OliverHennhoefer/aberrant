@@ -188,6 +188,21 @@ to `aberrant`, so a version bump updates `aberrant/__init__.py`,
 `[workspace.package].version` in `Cargo.toml`, and the `aberrant-rs==...` pin
 in `pyproject.toml` (followed by `cargo update -w` and `uv lock`).
 
+## Component benchmarks
+
+`benchmarks/tooling.py` measures online components directly. The default
+pairs explicit Python and Rust implementations in the same checkout.
+Add `--against REF` to import the Python baseline from that revision.
+Fresh workers alternate the order of the two implementations and repeat
+cases that cross the detector benchmark's timing thresholds. The run
+fails if any complete output sequence changes between workers or rounds.
+Use `--list` to see available cases and `--forbid-slower` to fail on
+confirmed throughput or p99 latency regressions.
+
+```bash
+uv run --locked --extra rust python benchmarks/tooling.py --suites forecast --json .benchmarks/forecast.json
+```
+
 ## PR expectations
 
 - Keep changes scoped and reviewable.

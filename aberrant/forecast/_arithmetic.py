@@ -6,6 +6,10 @@ import math
 from collections import deque
 from collections.abc import Iterable
 from statistics import mean
+from types import ModuleType
+from typing import Any
+
+from aberrant._utils.backend import Backend, resolve_backend
 
 
 def finite(value: float) -> float:
@@ -143,7 +147,10 @@ class LeadErrors:
         min_scale: float,
         *,
         seeded: bool = True,
+        backend: Backend = "python",
     ) -> None:
+        self._backend = backend
+        self._rust: ModuleType | None = resolve_backend(backend)
         self.horizon = horizon
         self.residual_alpha = residual_alpha
         self.min_scale = min_scale
@@ -153,6 +160,15 @@ class LeadErrors:
         self.counts: list[int] | None = None if seeded else [0] * horizon
         self.stale = 0
 
+    def __getstate__(self) -> dict[str, Any]:
+        state = vars(self).copy()
+        state.pop("_rust", None)
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        vars(self).update(state)
+        self._rust = resolve_backend(getattr(self, "_backend", "python"))
+
     def _scored(self) -> range:
         """Leads with an issued forecast for the next value."""
         return range(1, min(self.horizon, len(self.issued)) + 1)
@@ -160,6 +176,11 @@ class LeadErrors:
     @property
     def scales(self) -> tuple[float, ...]:
         """Faded MAE per lead, floored at ``min_scale``."""
+        if self._rust is not None:
+            scales: tuple[float, ...] = self._rust.lead_scales(
+                self.mae, self.min_scale, min(self.stale, self.horizon)
+            )
+            return scales
         last = self.horizon - 1
         return tuple(
             max(self.min_scale, self.mae[min(self.stale + lead, last)])
@@ -172,6 +193,22 @@ class LeadErrors:
 
     def updated(self, y: float) -> list[float]:
         """MAE per lead after learning ``y``, without changing state."""
+        if self._rust is not None:
+            # At most one value per lead matures at this origin. Avoid
+            # marshalling the whole triangular forecast history per event.
+            due = [
+                self.issued[-h][h - 1] if self.observed[-h] else None
+                for h in self._scored()
+            ]
+            weights = (
+                None
+                if self.counts is None
+                else [1 / (self.counts[h - 1] + 1) for h in self._scored()]
+            )
+            updated: list[float] = self._rust.update_errors(
+                self.mae, y, due, self.residual_alpha, weights
+            )
+            return updated
         mae = list(self.mae)
         for lead in self._scored():
             if not self.observed[-lead]:

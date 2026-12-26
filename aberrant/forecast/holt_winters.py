@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from aberrant._utils.backend import Backend
 from aberrant._utils.validation import (
     coerce_event_number,
     coerce_finite_number,
     coerce_integer_count,
 )
+from aberrant.base._backend import BackendSupport
 from aberrant.base.forecast import Forecast
 from aberrant.base.readiness import Readiness
 from aberrant.forecast._arithmetic import (
@@ -18,7 +20,7 @@ from aberrant.forecast._arithmetic import (
 from aberrant.forecast.base import BaseForecaster, check_spread_parameters
 
 
-class HoltWinters(BaseForecaster):
+class HoltWinters(BackendSupport, BaseForecaster):
     """Forecast level, trend and one season with additive Holt-Winters.
 
     Lead ``h`` forecasts ``level + h * trend + season`` at the matching seasonal
@@ -34,6 +36,7 @@ class HoltWinters(BaseForecaster):
         residual_alpha: Weight of each new absolute error in the faded mean
             absolute error kept for every lead, in (0, 1].
         min_scale: Positive floor for the reported spread, in target units.
+        backend: Select Python, require Rust, or use Rust when installed (auto).
 
     Notes:
         Exactly two cycles initialize the model. Their mean difference gives
@@ -69,8 +72,10 @@ class HoltWinters(BaseForecaster):
         gamma: float = 0.1,
         residual_alpha: float = 0.05,
         min_scale: float = 1e-6,
+        backend: Backend = "auto",
     ) -> None:
         super().__init__(horizon=horizon)
+        self._init_backend(backend)
         self.season_length = coerce_integer_count(
             season_length, label="season_length", minimum=2
         )
@@ -100,7 +105,9 @@ class HoltWinters(BaseForecaster):
         self._seasonal: list[float] = []
         self._level = 0.0
         self._trend = 0.0
-        self._errors = LeadErrors(self.horizon, self.residual_alpha, self.min_scale)
+        self._errors = LeadErrors(
+            self.horizon, self.residual_alpha, self.min_scale, backend=self.backend
+        )
 
     def _means(
         self,
@@ -112,6 +119,11 @@ class HoltWinters(BaseForecaster):
     ) -> tuple[float, ...]:
         """Forecasts at ``origin``; ``updated`` overrides one seasonal position."""
         m = self.season_length
+        if self._rust is not None:
+            forecast: tuple[float, ...] = self._rust.seasonal_forecast(
+                seasonal, origin % m, self.horizon, updated, (level, trend)
+            )
+            return forecast
         means = []
         for lead in range(1, self.horizon + 1):
             position = (origin + lead - 1) % m
@@ -149,20 +161,33 @@ class HoltWinters(BaseForecaster):
             self._warmup = CycleWarmUp(m)
         else:
             phase = self._learned % m
-            base = fsum((self._level, self._trend))
-            if value is None:
-                level, trend, season = base, self._trend, self._seasonal[phase]
-                mae = list(self._errors.mae)
-                stale = self._errors.stale + 1
+            if self._rust is not None:
+                level, trend, season = self._rust.holt_update(
+                    (self._level, self._trend, self._seasonal[phase]),
+                    value,
+                    (self.alpha, self.beta, self.gamma),
+                )
+                mae = (
+                    list(self._errors.mae)
+                    if value is None
+                    else self._errors.updated(value)
+                )
+                stale = self._errors.stale + 1 if value is None else 0
             else:
-                residual = fsum((value, -fsum((base, self._seasonal[phase]))))
-                # Residual corrections avoid overflowing unweighted intermediates.
-                level_correction = self.alpha * residual
-                level = fsum((base, level_correction))
-                trend = fsum((self._trend, self.beta * level_correction))
-                season = fsum((self._seasonal[phase], self.gamma * residual))
-                mae = self._errors.updated(value)
-                stale = 0
+                base = fsum((self._level, self._trend))
+                if value is None:
+                    level, trend, season = base, self._trend, self._seasonal[phase]
+                    mae = list(self._errors.mae)
+                    stale = self._errors.stale + 1
+                else:
+                    residual = fsum((value, -fsum((base, self._seasonal[phase]))))
+                    # Residual corrections avoid overflowing unweighted intermediates.
+                    level_correction = self.alpha * residual
+                    level = fsum((base, level_correction))
+                    trend = fsum((self._trend, self.beta * level_correction))
+                    season = fsum((self._seasonal[phase], self.gamma * residual))
+                    mae = self._errors.updated(value)
+                    stale = 0
             means = self._means(level, trend, self._seasonal, origin, (phase, season))
             # Publish only after all arithmetic succeeds; no per-event copy.
             self._seasonal[phase] = season
