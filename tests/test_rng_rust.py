@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import copy
 import pickle
+import secrets
 
 import numpy as np
 import pytest
@@ -145,6 +146,37 @@ def test_state_round_trips_and_copies_are_independent():
     clone.random()
     assert clone.state != rs.state
     assert repr(aberrant_rs.Rng(7, path=[1])) == "Rng(key=(7, 1))"
+
+
+@pytest.mark.parametrize("name", ["SDOStream", "LODA", "MStream", "RSHash"])
+def test_native_reset_seed_precedence(monkeypatch, name):
+    draws = []
+
+    def next_seed(bits):
+        draws.append(bits)
+        return len(draws)
+
+    monkeypatch.setattr(secrets, "randbits", next_seed)
+    detector = getattr(aberrant_rs, name)
+    seeded = detector(seed=0)
+    seeded.reset(seed=7)
+    assert seeded.export_state()["rng"] == Rng(7, backend="python").state
+    seeded.reset()
+    assert seeded.export_state()["rng"] == Rng(0, backend="python").state
+    assert not draws
+
+    unseeded = detector()
+    assert unseeded.export_state()["rng"] == Rng(1, backend="python").state
+    unseeded.reset()
+    assert unseeded.export_state()["rng"] == Rng(2, backend="python").state
+    assert draws == [64, 64]
+
+
+def test_xstream_random_stream_override_preserves_zero():
+    seeded = aberrant_rs.XStream(seed=7)
+    override = aberrant_rs.XStream(seed=7, rng_seed=0)
+    assert seeded.export_state()["rng"] == Rng(7, backend="python").state
+    assert override.export_state()["rng"] == Rng(0, backend="python").state
 
 
 def test_unseeded_streams_differ():
