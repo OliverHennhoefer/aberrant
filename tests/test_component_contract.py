@@ -258,8 +258,10 @@ def test_regressor_contract():
 @pytest.mark.parametrize("detector", [ADWIN, CUSUM, KSWIN, PageHinkley])
 def test_drift_detector_contract(detector):
     signal = [0.0] * 200 + [5.0] * 200
-    built = detector()
-    fresh = detector()
+    # KSWIN samples the old window. This seed also exercises a second alarm.
+    params = {"seed": 6790} if detector is KSWIN else {}
+    built = detector(**params)
+    fresh = detector(**params)
     expected = [fresh.update(value) for value in signal]
 
     for value in signal:
