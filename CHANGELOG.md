@@ -103,6 +103,8 @@ Semantic Versioning.
 
 ### Changed
 
+- Keep learning filters and labeled rankings in `PrequentialEvaluator`
+  consistent across backends when detector scores are tied.
 - Single normal draws now use the scalar Box–Muller reference on both
   backends, avoiding temporary arrays. Some historical scalar normals can
   differ in the last few bits. Array draws, random words and generator

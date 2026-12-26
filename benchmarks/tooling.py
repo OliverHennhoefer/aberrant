@@ -784,16 +784,35 @@ def _catalog_cases(backend: str, values: list[float]) -> Iterator[Case]:
             )
 
 
-def _ensemble_history(backend: str, events: int, name: str) -> Step:
+def _history_member(backend: str, name: str) -> Any:
     if name.startswith("lof"):
         window = 1000 if name == "lof-1000" else 31
-        member = LocalOutlierFactor(k=3, window_size=window, backend=backend)
-    elif name == "loda":
-        member = LODA(warm_up=10, seed=7, backend=backend)
-    else:
-        member = RSHash(warm_up=10, n_members=4, seed=7, backend=backend)
+        return LocalOutlierFactor(k=3, window_size=window, backend=backend)
+    if name == "loda":
+        return LODA(warm_up=10, seed=7, backend=backend)
+    return RSHash(warm_up=10, n_members=4, seed=7, backend=backend)
+
+
+def _decision_step(backend: str, events: int, name: str, filtered: bool) -> Step:
+    evaluator = _component(
+        evaluate.PrequentialEvaluator,
+        backend,
+        _history_member(backend, name),
+        warm_up=27,
+        learn_filter=(lambda x, score: score is None or score <= 1.0)
+        if filtered
+        else None,
+        learn_policy_name="inlier" if filtered else None,
+        metrics=not filtered,
+        measure_time=False,
+    )
+    rows = [{"a": i % 7 + 0.1, "b": i % 3 + 0.2} for i in range(events)]
+    return lambda i: evaluator.update(rows[i], int(i % 3 == 0))
+
+
+def _ensemble_history(backend: str, events: int, name: str) -> Step:
     model = ScoreEnsemble(
-        [member, NullModel(backend=backend)],
+        [_history_member(backend, name), NullModel(backend=backend)],
         normalize="rank" if name.startswith("lof") else "zscore",
         window_size=64,
         warm_up=5,
@@ -836,6 +855,15 @@ def cases(backend: str, events: int) -> Iterator[Case]:
     yield from _calibrators(backend, values)
     yield from _extreme(backend, values)
     yield from _evaluation(backend, values)
+    yield Case(
+        "decisions", "filter@lof", lambda: _decision_step(backend, events, "lof", True)
+    )
+    for name in ("lof", "loda", "rshash"):
+        yield Case(
+            "decisions",
+            f"metrics@{name}",
+            lambda name=name: _decision_step(backend, events, name, False),
+        )
     yield from _forecast_evaluation(backend, values)
     yield from _datasets(backend, values)
     yield from _pipelines(backend, values)
