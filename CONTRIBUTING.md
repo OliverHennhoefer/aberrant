@@ -160,12 +160,10 @@ vectors as well. NumPy's own generators are fine for test inputs.
 bindings, built with maturin into the separate module `aberrant_rs`. Python
 stays the reference: a port must reproduce it, which
 `tests/data/rng_vectors.json` and `tests/test_rng_rust.py` check for the
-random stream and `tests/test_*_rust.py` check for all seven forest models
-(`ASDIsolationForest`, `HalfSpaceTrees`, `MondrianIsolationForest`,
-`OnlineIsolationForest`, `RHF`, `RandomCutForest`, and `XStream`), the
-distance models (`CellNeighborhoodDetector`, `LocalOutlierFactor`, and
-`SDOStream`), all three sketch models (`LODA`, `MStream`, and `RSHash`), and
-the graph models (`AnoEdgeL`, `ISCONNA`, `MIDAS`, and `StreamSpot`).
+random stream and `tests/test_*_rust.py` check across all 36 catalog models,
+all 20 transformers, all 14 forecasters and online regressors, drift
+detectors, calibration (`ScoreCalibrator`/`ScoreHistory`), and evaluation
+(`PrequentialEvaluator`/`vus`/`ForecastEvaluator`).
 
 Keep RNG state, sampling, hashing, eviction and learned state exact. Match
 the reference addition order whenever rounding can affect a state update.

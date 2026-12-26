@@ -471,6 +471,7 @@ def test_bounded_models_retained_python_allocations_plateau(name):
         [sys.executable, "-m", "benchmarks.retention", "--case", name],
         cwd=Path(__file__).resolve().parents[1],
         text=True,
+        timeout=120,
     )
     row = json.loads(output)
     assert row["case"] == name

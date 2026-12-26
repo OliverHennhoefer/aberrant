@@ -30,7 +30,7 @@ benchmark datasets.
 | `eval` | The evaluation examples and scikit-learn metrics | `scikit-learn` |
 | `dl` | The user-supplied PyTorch `Autoencoder` | `torch` |
 | `faiss` | the FAISS backend of `KNN` | `faiss-cpu` |
-| `rust` | Rust acceleration for all forest, sketch and graph detectors, plus `CellNeighborhoodDetector`, `LocalOutlierFactor` and `SDOStream` | `aberrant-rs` |
+| `rust` | Optional Rust acceleration for models, transformers, forecasters, drift detection, calibration and evaluation | `aberrant-rs` |
 | `all` | `eval`, `dl` and `faiss` together | `scikit-learn`, `torch`, `faiss-cpu` |
 
 Extras can be combined in one installation:
@@ -52,14 +52,10 @@ Extras can be combined in one installation:
 !!! important "Optional imports are explicit"
 
     `Autoencoder` and the neural-network `Architecture` base require the `dl`
-    extra. `KNN(backend="faiss")` requires the `faiss` extra. Every detector in
-    `aberrant.model.forest` (`ASDIsolationForest`, `HalfSpaceTrees`,
-    `MondrianIsolationForest`, `OnlineIsolationForest`, `RHF`,
-    `RandomCutForest`, and `XStream`), the non-FAISS detectors in
-    `aberrant.model.distance` (`CellNeighborhoodDetector`,
-    `LocalOutlierFactor`, and `SDOStream`), the sketch detectors (`LODA`,
-    `MStream`, and `RSHash`) and the graph detectors (`AnoEdgeL`, `ISCONNA`,
-    `MIDAS`, and `StreamSpot`) default to `backend="auto"`. This uses
+    extra. `KNN(backend="faiss")` requires the `faiss` extra. All catalog
+    models, built-in transformers, forecasters, online regressors, drift
+    detectors, `ScoreCalibrator`, `ScoreHistory`, `PrequentialEvaluator`,
+    `vus`, and `ForecastEvaluator` default to `backend="auto"`. This uses
     `aberrant-rs` when its version matches `aberrant` and Python otherwise.
     Use `backend="python"` to select Python explicitly or `backend="rust"`
     to require the `rust` extra. Core imports load no optional dependencies.

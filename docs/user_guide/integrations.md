@@ -211,9 +211,10 @@ assert len(dead_letters) == 1
 
 ## Configure KNN and FAISS
 
-`KNN` keeps its own window of recent events and computes exact distances with
-NumPy. For wide or long windows, `backend="faiss"` searches a FAISS index
-instead:
+`KNN` keeps its own window of recent events and computes exact distances
+(using Rust when `aberrant[rust]` is installed, or NumPy otherwise, under the
+default `backend="auto"`). For wide or long windows, `backend="faiss"` searches
+a FAISS index instead:
 
 ```python
 from aberrant.catalog import create_model
