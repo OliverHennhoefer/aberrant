@@ -39,6 +39,17 @@ checkpoint reselects its implementation when loaded. Compare the full
 threshold sequences for all methods with three-step feedback delays using
 `python benchmarks/tooling.py --suites calibration`.
 
+### Bayesian calibration
+
+For `nig`, `bocpd`, `bocpd_aci` and `cpcp` the native path can update
+empirical prior moments. It computes the bounded changepoint posterior
+where applicable, and inverts predictive Student-t mixtures for methods
+that issue their quantiles directly. The `belief` and `cpcp` methods use
+the same ordering of tied scores as the Python implementation. The
+calibrator keeps arbitrary-size run lengths and delayed feedback keys in
+Python. An exceptional numeric update can take the Python arithmetic
+path to preserve its error behavior.
+
 ## Delayed feedback
 
 `predict(key)` issues a threshold for one prediction and `update(key, score)`

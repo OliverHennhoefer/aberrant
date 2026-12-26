@@ -35,6 +35,9 @@ impl CalibrationWindow {
     fn range(&self, n: usize, spread: bool) -> f64 {
         self.0.range(n, spread)
     }
+    fn moments(&self, n: usize) -> Option<(f64, f64)> {
+        aberrant_core::stats::bayes::moments(&self.0.recent(n))
+    }
     fn beta(&self, score: f64) -> f64 {
         self.0.beta(score)
     }
@@ -104,6 +107,17 @@ impl WeightedWindow {
     }
     fn recent(&self) -> Vec<f64> {
         self.scores.recent()
+    }
+    fn belief(&self, coefficient: f64, low: f64, high: f64, target: f64) -> PyResult<f64> {
+        self.scores
+            .belief(&self.weights, coefficient, low, high, target)
+            .map_err(PyValueError::new_err)
+    }
+    #[allow(clippy::needless_pass_by_value, reason = "PyO3 argument conversion")]
+    fn changepoint(&self, runs: Vec<(usize, f64)>, alpha: f64) -> PyResult<f64> {
+        self.scores
+            .changepoint(&runs, &self.weights, alpha)
+            .map_err(PyValueError::new_err)
     }
     fn items(&self) -> Vec<(f64, usize)> {
         self.scores.items().collect()

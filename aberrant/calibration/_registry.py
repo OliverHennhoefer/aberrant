@@ -279,7 +279,7 @@ CALIBRATORS: Mapping[str, CalibratorSpec] = MappingProxyType({
             "empirical score distribution.",
             "bayesian", "none",
             (_discount("beta", "Discount", 0.99, "Per-step discount of past scores."),),
-            lambda h, a, p: BayesianBelief(a, p["beta"]),
+            lambda h, a, p: BayesianBelief(a, p["beta"],backend=h.backend),
         ),
         CalibratorSpec(
             "bocpd_aci", "BOCPD + ACI", "Adams & MacKay 2007; Gibbs & Candes 2021",

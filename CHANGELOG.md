@@ -9,6 +9,8 @@ Semantic Versioning.
 
 ### Added
 
+- Rust Student-t mixture quantiles, changepoint posteriors, age weights
+  and prior moments for the five Bayesian calibration methods.
 - Optional Rust score histories for every `ScoreCalibrator` method, plus
   native conformal ranks, adaptive expert thresholds and age-weighted
   quantiles for NexCP. Checkpoints retain delayed feedback and tied ranks.
