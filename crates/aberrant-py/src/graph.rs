@@ -5,7 +5,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
 
-use crate::aberrant_rs::{float_bytes, floats, required};
+use crate::aberrant_rs::{encode, float_bytes, floats, required};
 
 pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Midas>()?;
@@ -140,7 +140,7 @@ impl Isconna {
 
     fn export_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         let out = PyDict::new(py);
-        out.set_item("cells", PyBytes::new(py, &self.inner.export()))?;
+        out.set_item("cells", encode(py, self.inner.encoded_cells().map(Ok))?)?;
         Ok(out)
     }
 

@@ -348,14 +348,16 @@ mod aberrant_rs {
         checked_ints(item, "forest state indices must not be negative")
     }
 
-    fn encode<'py, T: Copy>(
-        py: Python<'py>,
-        values: &[T],
-        write: impl Fn(T) -> PyResult<[u8; 8]>,
-    ) -> PyResult<Bound<'py, PyBytes>> {
-        PyBytes::new_with(py, values.len() * 8, |out| {
-            for (slot, &value) in out.chunks_exact_mut(8).zip(values) {
-                slot.copy_from_slice(&write(value)?);
+    pub(super) fn encode<const N: usize>(
+        py: Python<'_>,
+        words: impl ExactSizeIterator<Item = PyResult<[u8; N]>>,
+    ) -> PyResult<Bound<'_, PyBytes>> {
+        if words.len() > isize::MAX as usize / N {
+            return Err(PyOverflowError::new_err("state buffer too large"));
+        }
+        PyBytes::new_with(py, words.len() * N, |out| {
+            for (slot, word) in out.chunks_exact_mut(N).zip(words) {
+                slot.copy_from_slice(&word?);
             }
             Ok(())
         })
@@ -365,18 +367,21 @@ mod aberrant_rs {
         py: Python<'py>,
         values: &[f64],
     ) -> PyResult<Bound<'py, PyBytes>> {
-        encode(py, values, |x| Ok(x.to_le_bytes()))
+        encode(py, values.iter().map(|x| Ok(x.to_le_bytes())))
     }
 
     fn int_bytes<'py, T: Copy + TryInto<i64>>(
         py: Python<'py>,
         values: &[T],
     ) -> PyResult<Bound<'py, PyBytes>> {
-        encode(py, values, |x| {
-            x.try_into()
-                .map(i64::to_le_bytes)
-                .map_err(|_| PyValueError::new_err("model state integer out of int64 range"))
-        })
+        encode(
+            py,
+            values.iter().map(|&x| {
+                x.try_into()
+                    .map(i64::to_le_bytes)
+                    .map_err(|_| PyValueError::new_err("model state integer out of int64 range"))
+            }),
+        )
     }
 
     fn read_trees<T>(
