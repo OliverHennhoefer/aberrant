@@ -9,6 +9,9 @@ Semantic Versioning.
 
 ### Added
 
+- Catalog builders accept a runtime backend choice for the whole detector,
+  including nested models. Add `catalog.create_forecaster` for forecasters
+  and regressors, and keep metadata inspection independent of the extension.
 - Optional Rust pipeline execution, graph schema checks and ordered merges.
   Each supplied component retains its own backend.
 - Optional Rust dataset replay and synthetic generation with a seeded

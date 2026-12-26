@@ -11,7 +11,14 @@ from types import MappingProxyType
 from typing import cast
 
 from aberrant import __version__
-from aberrant.base import ModelProtocol, Pipeline, TransformerProtocol
+from aberrant._utils.backend import Backend, resolve_backend
+from aberrant.base import (
+    ForecasterProtocol,
+    ModelProtocol,
+    Pipeline,
+    RegressorProtocol,
+    TransformerProtocol,
+)
 from aberrant.base.descriptors import (
     Location,
     copy_parameter,
@@ -249,9 +256,9 @@ class DetectorConfig:
         """Resolve and validate the configured detector's operational metadata."""
         return detector_capabilities(self)
 
-    def build(self) -> ModelProtocol:
-        """Construct the configured model or model-ending pipeline."""
-        return build_detector(self)
+    def build(self, *, backend: Backend = "auto") -> ModelProtocol:
+        """Construct with an optional runtime default for unpinned components."""
+        return build_detector(self, backend=backend)
 
 
 def _as_component_config(
@@ -292,14 +299,23 @@ class _ResolvedComponent:
     ]
     loc: Location
 
-    def build(self) -> object:
-        params = {name: copy_parameter(value) for name, value in self.params.items()}
+    def build(self, backend: Backend) -> object:
+        # Build dependencies once. Copying their entire configuration trees
+        # first would discard those copies as soon as the instances replace them.
+        params: dict[str, object] = {}
         for name, dependency in self.dependencies:
             params[name] = (
-                [item.build() for item in dependency]
+                [item.build(backend) for item in dependency]
                 if isinstance(dependency, tuple)
-                else dependency.build()
+                else dependency.build(backend)
             )
+        for name, value in self.params.items():
+            if name not in params:
+                params[name] = copy_parameter(value)
+        # A runtime default never overrides a pinned component or changes
+        # the canonical configuration.
+        if params.get("backend") == "auto":
+            params["backend"] = backend
         try:
             return self.constructor.component(**params)
         except (TypeError, ValueError) as error:
@@ -407,8 +423,13 @@ def _is_config_list(value: object) -> bool:
     )
 
 
-def _model_instance(component: _ResolvedComponent) -> ModelProtocol:
-    model = component.build()
+def _check_backend(backend: Backend) -> None:
+    if backend != "auto":
+        resolve_backend(backend)
+
+
+def _model_instance(component: _ResolvedComponent, backend: Backend) -> ModelProtocol:
+    model = component.build(backend)
     if not isinstance(model, ModelProtocol):  # pragma: no cover - catalog invariant
         raise RuntimeError(
             f"Catalog model '{component.spec.id}' has an invalid interface"
@@ -416,43 +437,73 @@ def _model_instance(component: _ResolvedComponent) -> ModelProtocol:
     return model
 
 
+def _transformer_instance(
+    component: _ResolvedComponent, backend: Backend
+) -> TransformerProtocol:
+    transformer = component.build(backend)
+    if not isinstance(transformer, TransformerProtocol):  # pragma: no cover
+        raise RuntimeError(
+            f"Catalog transformer '{component.spec.id}' has an invalid interface"
+        )
+    return transformer
+
+
+def _runtime_component(
+    spec: ComponentSpec, params: Mapping[str, object] | None
+) -> _ResolvedComponent:
+    return _Resolution().component(
+        spec, ComponentConfig(spec.id, params or {}), (), declarative=False
+    )
+
+
 def create_model(
     component_id: str,
     params: Mapping[str, object] | None = None,
+    *,
+    backend: Backend = "auto",
 ) -> ModelProtocol:
-    """Construct an allowlisted built-in model."""
-    spec = get_model_spec(component_id)
+    """Build a catalog model, using `backend` for each automatic choice."""
+    _check_backend(backend)
     return _model_instance(
-        _Resolution().component(
-            spec,
-            ComponentConfig(component_id, params or {}),
-            (),
-            declarative=False,
-        )
+        _runtime_component(get_model_spec(component_id), params), backend
     )
 
 
 def create_transformer(
     component_id: str,
     params: Mapping[str, object] | None = None,
+    *,
+    backend: Backend = "auto",
 ) -> TransformerProtocol:
-    """Construct an allowlisted built-in transformer."""
-    spec = get_transformer_spec(component_id)
-    transformer = (
-        _Resolution()
-        .component(
-            spec,
-            ComponentConfig(component_id, params or {}),
-            (),
-            declarative=False,
-        )
-        .build()
+    """Build a catalog transformer with an optional runtime backend."""
+    _check_backend(backend)
+    return _transformer_instance(
+        _runtime_component(get_transformer_spec(component_id), params), backend
     )
-    if not isinstance(transformer, TransformerProtocol):  # pragma: no cover
+
+
+def create_forecaster(
+    component_id: str,
+    params: Mapping[str, object] | None = None,
+    *,
+    backend: Backend = "auto",
+) -> ForecasterProtocol | RegressorProtocol:
+    """Build a catalog forecaster or regressor, including nested components.
+
+    Use `backend` as the default for unpinned members of a lagged model or
+    ensemble. An already constructed child retains its implementation.
+    """
+    _check_backend(backend)
+    component = _runtime_component(get_forecaster_spec(component_id), params).build(
+        backend
+    )
+    if not isinstance(
+        component, ForecasterProtocol | RegressorProtocol
+    ):  # pragma: no cover
         raise RuntimeError(
-            f"Catalog transformer '{component_id}' has an invalid interface"
+            f"Catalog forecaster '{component_id}' has an invalid interface"
         )
-    return transformer
+    return component
 
 
 @dataclass(frozen=True, slots=True)
@@ -475,28 +526,29 @@ class ResolvedDetectorConfig:
         """The unchanged canonical JSON digest; rejects non-JSON values."""
         return _fingerprint(self.config)
 
-    def build(self) -> ModelProtocol:
-        """Construct independent components, never reusing a learned detector."""
-        return _build_pipeline(_model_instance(self._model), self._transformers)
+    def build(self, *, backend: Backend = "auto") -> ModelProtocol:
+        """Construct independent components with a runtime backend default.
+
+        The plan and fingerprint are unchanged. Only automatic choices use
+        the requested implementation, including in nested models.
+        """
+        _check_backend(backend)
+        return _build_pipeline(
+            _model_instance(self._model, backend), self._transformers, backend
+        )
 
 
 def _build_pipeline(
-    model: ModelProtocol, transformers: tuple[_ResolvedComponent, ...]
+    model: ModelProtocol, transformers: tuple[_ResolvedComponent, ...], backend: Backend
 ) -> ModelProtocol:
-    built_transformers: list[TransformerProtocol] = []
-    for component in transformers:
-        transformer = component.build()
-        if not isinstance(transformer, TransformerProtocol):  # pragma: no cover
-            raise RuntimeError(
-                f"Catalog transformer '{component.spec.id}' has an invalid interface"
-            )
-        built_transformers.append(transformer)
-    if not built_transformers:
+    if not transformers:
         return model
-    prefix = built_transformers[0]
-    for transformer in built_transformers[1:]:
-        prefix = Pipeline(prefix, transformer)
-    return Pipeline(prefix, model)
+    prefix = _transformer_instance(transformers[0], backend)
+    for component in transformers[1:]:
+        prefix = Pipeline(
+            prefix, _transformer_instance(component, backend), backend=backend
+        )
+    return Pipeline(prefix, model, backend=backend)
 
 
 def _fingerprint(config: DetectorConfig) -> str:
@@ -562,6 +614,7 @@ def normalize_detector_config(
 def _capabilities_with_model(
     model: _ResolvedComponent,
     transformers: tuple[_ResolvedComponent, ...],
+    backend: Backend,
 ) -> tuple[ModelCapabilities, ModelProtocol]:
     feature_count: int | None = None
     for transformer in transformers:
@@ -574,7 +627,7 @@ def _capabilities_with_model(
     assert isinstance(model.spec, ModelSpec)
     with _at((*model.loc, "params")):
         capabilities = model.spec._resolved_capabilities(model.params)
-    instance = _model_instance(model)
+    instance = _model_instance(model, backend)
     capabilities = _with_warm_up(capabilities, instance)
     if feature_count is not None and not capabilities.feature_count.accepts(
         feature_count
@@ -623,7 +676,8 @@ def model_capabilities(
     )
     capabilities = spec._resolved_capabilities(resolved)
     try:
-        model = create_model(component_id, params)
+        # Metadata inspection should not import the optional extension.
+        model = create_model(component_id, params, backend="python")
     except ConfigurationError:
         return capabilities
     return _with_warm_up(capabilities, model)
@@ -654,7 +708,7 @@ def resolve_detector_config(
 ) -> ResolvedDetectorConfig:
     """Resolve a reusable configuration, building the model once for its warm-up."""
     normalized, model, transformers = _resolve_components(config)
-    capabilities, _ = _capabilities_with_model(model, transformers)
+    capabilities, _ = _capabilities_with_model(model, transformers, "python")
     return ResolvedDetectorConfig(normalized, capabilities, model, transformers)
 
 
@@ -667,8 +721,16 @@ def detector_capabilities(
 
 def build_detector(
     config: DetectorConfig | Mapping[str, object],
+    *,
+    backend: Backend = "auto",
 ) -> ModelProtocol:
-    """Validate and construct a model-ending pipeline from declarative config."""
+    """Build a model or pipeline from a declarative configuration.
+
+    `backend` selects the pipeline and all automatically configured stages,
+    recursively. Explicit component choices such as `"python"` and KNN's
+    `"faiss"` take precedence. No parameter or fingerprint is changed.
+    """
+    _check_backend(backend)
     _, model, transformers = _resolve_components(config)
-    _, instance = _capabilities_with_model(model, transformers)
-    return _build_pipeline(instance, transformers)
+    _, instance = _capabilities_with_model(model, transformers, backend)
+    return _build_pipeline(instance, transformers, backend)

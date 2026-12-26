@@ -322,3 +322,16 @@ def test_pipeline_cases_check_child_and_wrapper_modes():
             assert ready.ready
             if outcome:
                 assert outcome.model_updates == i + 1
+
+
+def test_catalog_cases_time_build_and_stream_separately():
+    cases = [c for c in tooling.cases("python", 40) if c.suite == "catalog"]
+    assert len(cases) == 4
+    for case in cases:
+        step = case.build()
+        if case.max_steps is None:
+            for i in range(40):
+                _, ready = step(i)
+            assert ready.ready
+        else:
+            assert step(0) == step(1)

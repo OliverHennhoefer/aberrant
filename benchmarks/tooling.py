@@ -30,6 +30,7 @@ import numpy as np
 
 from aberrant import (
     calibration,
+    catalog,
     compose,
     datasets,
     drift,
@@ -716,6 +717,73 @@ def _pipelines(backend: str, values: list[float]) -> Iterator[Case]:
                 )
 
 
+def _catalog_step(backend: str, values: list[float], kind: str, cold: bool) -> Step:
+    # Old checkouts require an explicit parameter on every level.
+    options = _options(catalog.DetectorConfig.build, backend)
+
+    def member(name: str, **params: Any) -> dict[str, Any]:
+        if not options:
+            params["backend"] = "python"
+        return {"id": name, "params": params}
+
+    if kind == "score":
+        model = member(
+            "score_ensemble",
+            models=[member("random", seed=7), member("knn", k=5)],
+            warm_up=8,
+        )
+    else:
+        lag = member("lag_forecaster", regressor=member("rls_regressor"))
+        ensemble = member(
+            "ensemble_forecaster",
+            forecasters=[lag, member("seasonal_naive", season_length=12)],
+        )
+        model = member("residual_detector", target="y", model=ensemble)
+    config = catalog.DetectorConfig(catalog.ComponentConfig.from_mapping(model))
+    plan = config.resolve()
+
+    def build() -> Any:
+        return plan.build(**options)
+
+    sample = build()
+    nested = (
+        [sample, *sample.models]
+        if kind == "score"
+        else [
+            sample,
+            sample.model,
+            *sample.model.forecasters,
+            sample.model.forecasters[0].regressor,
+        ]
+    )
+    if any(c.active_backend != backend for c in nested):
+        raise ValueError(f"{kind} did not pin all nested components")
+    if cold:
+        return lambda i: build().readiness
+
+    def step(i: int) -> Any:
+        event = {"y": values[i]}
+        score = sample.score_one(event)
+        sample.learn_one(event)
+        return score, sample.readiness
+
+    return step
+
+
+def _catalog_cases(backend: str, values: list[float]) -> Iterator[Case]:
+    for kind in ("score", "residual"):
+        for mode in ("build", "stream"):
+            yield Case(
+                "catalog",
+                f"catalog_{kind}@{mode}",
+                lambda kind=kind, mode=mode: _catalog_step(
+                    backend, values, kind, mode == "build"
+                ),
+                max_steps=64 if mode == "build" else None,
+                score_with_state=mode == "stream",
+            )
+
+
 def cases(backend: str, events: int) -> Iterator[Case]:
     rng = np.random.default_rng(42)
     values = (
@@ -740,6 +808,7 @@ def cases(backend: str, events: int) -> Iterator[Case]:
     yield from _forecast_evaluation(backend, values)
     yield from _datasets(backend, values)
     yield from _pipelines(backend, values)
+    yield from _catalog_cases(backend, values)
 
 
 def _trace(results: list[Any]) -> str:
