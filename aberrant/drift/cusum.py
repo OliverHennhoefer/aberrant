@@ -3,11 +3,13 @@
 import math
 from typing import Literal
 
+from aberrant._utils.backend import Backend
 from aberrant._utils.validation import coerce_integer_count
+from aberrant.base._backend import BackendSupport
 from aberrant.drift.base import BaseDriftDetector, _finite_observation
 
 
-class CUSUM(BaseDriftDetector):
+class CUSUM(BackendSupport, BaseDriftDetector):
     """
     Two-sided tabular CUSUM on standardized observations.
 
@@ -38,6 +40,7 @@ class CUSUM(BaseDriftDetector):
     follows a slow drift, and its threshold is in the signal's own units.
 
     Args:
+        backend: Select Python, require Rust, or use Rust when installed (auto).
         k: Allowance, in standard deviations. Default is 0.5.
         h: Decision threshold, in standard deviations. Default is 10.0.
         warm_up: Observations that estimate the reference. Default is 100.
@@ -78,6 +81,7 @@ class CUSUM(BaseDriftDetector):
         target: float | None = None,
         scale: float | None = None,
         mode: Literal["up", "down", "both"] = "both",
+        backend: Backend = "auto",
     ) -> None:
         warm_up = coerce_integer_count(warm_up, label="warm_up", minimum=2)
         if not (math.isfinite(k) and k >= 0):
@@ -97,6 +101,7 @@ class CUSUM(BaseDriftDetector):
         self.target = target
         self.scale = scale
         self.mode = mode
+        self._init_backend(backend)
         self._warmup_target = (
             0 if self.target is not None and self.scale is not None else self.warm_up
         )
@@ -174,9 +179,19 @@ class CUSUM(BaseDriftDetector):
                 self._half_deviation = self._deviation() / 2
             return False
 
-        z = _standardized(x / 2 - self._half_reference, self._half_deviation)
-        self._upper = max(0.0, self._upper + z - self.k)
-        self._lower = max(0.0, self._lower - z - self.k)
+        if self._rust is not None:
+            self._upper, self._lower = self._rust.cusum_step(
+                x,
+                self._half_reference,
+                self._half_deviation,
+                self.k,
+                self._upper,
+                self._lower,
+            )
+        else:
+            z = _standardized(x / 2 - self._half_reference, self._half_deviation)
+            self._upper = max(0.0, self._upper + z - self.k)
+            self._lower = max(0.0, self._lower - z - self.k)
         self._upper_run = self._upper_run + 1 if self._upper > 0 else 0
         self._lower_run = self._lower_run + 1 if self._lower > 0 else 0
 

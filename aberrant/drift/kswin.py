@@ -1,13 +1,16 @@
 """KSWIN (Kolmogorov-Smirnov WINdowing) drift detector."""
 
 from collections import deque
+from typing import Any
 
+from aberrant._utils.backend import Backend
 from aberrant._utils.rng import Rng
 from aberrant._utils.validation import coerce_integer_count
+from aberrant.base._backend import BackendSupport
 from aberrant.drift.base import BaseDriftDetector, _finite_observation
 
 
-class KSWIN(BaseDriftDetector):
+class KSWIN(BackendSupport, BaseDriftDetector):
     """
     KSWIN (Kolmogorov-Smirnov WINdowing) drift detector.
 
@@ -22,6 +25,7 @@ class KSWIN(BaseDriftDetector):
     ``stat_size`` samples become the new window.
 
     Args:
+        backend: Select Python, require Rust, or use Rust when installed (auto).
         alpha: Significance level for the KS test. Lower values require
             stronger evidence to detect drift. Default is 0.005.
         window_size: Size of the sliding window. Default is 100.
@@ -56,6 +60,7 @@ class KSWIN(BaseDriftDetector):
         window_size: int = 100,
         stat_size: int = 30,
         seed: int | None = None,
+        backend: Backend = "auto",
     ) -> None:
         window_size = coerce_integer_count(window_size, label="window_size", minimum=1)
         stat_size = coerce_integer_count(stat_size, label="stat_size", minimum=1)
@@ -68,9 +73,18 @@ class KSWIN(BaseDriftDetector):
         self.window_size = window_size
         self.stat_size = stat_size
         self.seed = seed
+        self._init_backend(backend)
 
-        self._rng = Rng(seed)
+        self._rng = Rng(seed, backend=backend)
         self._reset_state()
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        super().__setstate__(state)
+        if "backend" not in state:
+            # Older KSWIN checkpoints used a Python-only root stream.
+            rng = Rng(self._rng.key[0], backend=self.backend)
+            rng.state = self._rng.state
+            self._rng = rng
 
     def _reset_state(self) -> None:
         """Initialize or reset internal state."""
@@ -108,7 +122,7 @@ class KSWIN(BaseDriftDetector):
             x: The observed value.
 
         Returns:
-            self: Returns self for method chaining.
+            Whether the current observation signalled drift.
         """
         x = _finite_observation(x)
         self._drift_detected = False
@@ -129,16 +143,13 @@ class KSWIN(BaseDriftDetector):
 
         # Historical samples (random sample from earlier window)
         n_historical = len(window_values) - self.stat_size
-        sample_indices = (
-            self._rng.choice(
-                n_historical, size=min(self.stat_size, n_historical), replace=False
-            ).tolist()
-            if n_historical > 0
-            else []
-        )
+        sample_indices = self._rng.choice(
+            n_historical, size=self.stat_size, replace=False
+        ).tolist()
         historical = [window_values[i] for i in sample_indices]
 
-        statistic, p_value = _ks_two_sample(recent, historical)
+        test = _ks_two_sample if self._rust is None else self._rust.ks_two_sample
+        statistic, p_value = test(recent, historical)
         self._statistic = statistic
         self._p_value = p_value
 
