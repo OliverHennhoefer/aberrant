@@ -410,23 +410,19 @@ class MIDAS:
         use_relational: bool,
         seed: int,
     ) -> Self: ...
-    def learn_edge(
-        self, edge: bytes, src: bytes, dst: bytes, rollover: bool
-    ) -> None: ...
+    def learn_edge(self, src: int, dst: int, rollover: bool) -> None: ...
     def score_edge(
         self,
-        edge: bytes,
-        src: bytes,
-        dst: bytes,
+        src: int,
+        dst: int,
         rollover: bool,
         index: float,
         elapsed: float,
     ) -> float: ...
     def score_long_gap(
         self,
-        edge: bytes,
-        src: bytes,
-        dst: bytes,
+        src: int,
+        dst: int,
         rollover: bool,
         inverse: float,
         log_index: float,

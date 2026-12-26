@@ -262,12 +262,6 @@ class MIDAS(EdgeModel):
             + int(dst).to_bytes(8, byteorder="little", signed=True)
         )
 
-    def _payloads(self, src: int, dst: int) -> tuple[bytes, bytes, bytes]:
-        edge = self._edge_payload(src, dst)
-        if not self.use_relational:
-            return edge, b"", b""
-        return edge, self._source_payload(src), self._destination_payload(dst)
-
     def _rollover_sketches(self) -> None:
         if self.use_relational:
             self._edge_current.decay(self.time_decay_factor)
@@ -339,7 +333,7 @@ class MIDAS(EdgeModel):
 
     def _learn_edge(self, src: int, dst: int, rollover: bool) -> None:
         if self._rust is not None:
-            self._rust.learn_edge(*self._payloads(src, dst), rollover)
+            self._rust.learn_edge(src, dst, rollover)
             return
         if rollover:
             self._rollover_sketches()
@@ -376,15 +370,14 @@ class MIDAS(EdgeModel):
         rollover = self._rollover(bucket)
         time_index = self._time_index(bucket)
         if self._rust is not None:
-            payloads = self._payloads(src, dst)
             if time_index > 1e150:
                 return float(
                     self._rust.score_long_gap(
-                        *payloads, rollover, 1 / time_index, math.log(time_index)
+                        src, dst, rollover, 1 / time_index, math.log(time_index)
                     )
                 )
             return float(
-                self._rust.score_edge(*payloads, rollover, time_index, time_index - 1)
+                self._rust.score_edge(src, dst, rollover, time_index, time_index - 1)
             )
         scores = [
             self._candidate_score(

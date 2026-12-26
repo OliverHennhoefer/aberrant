@@ -64,6 +64,14 @@ impl Submatrix {
         }
     }
 
+    fn copy_from(&mut self, other: &Self) {
+        self.total = other.total;
+        self.rows.clear();
+        self.rows.extend_from_slice(&other.rows);
+        self.cols.clear();
+        self.cols.extend_from_slice(&other.cols);
+    }
+
     fn decay(&mut self, factor: f64) {
         self.total *= factor;
         for (_, weight) in self.rows.iter_mut().chain(&mut self.cols) {
@@ -212,6 +220,11 @@ impl AnoEdgeL {
             .matrices
             .chunks_exact(self.matrices.len() / self.hashes.len());
         let mut best = f64::INFINITY;
+        let mut candidate = Submatrix {
+            total: 0.0,
+            rows: Vec::new(),
+            cols: Vec::new(),
+        };
         for ((sketch, group), &hash) in planes.zip(groups).zip(&self.hashes) {
             let row = bucket(src, hash, self.rows);
             let col = bucket(dst, hash, self.cols);
@@ -220,7 +233,7 @@ impl AnoEdgeL {
             };
             let mut score = 0.0;
             for learned in group {
-                let mut candidate = learned.clone();
+                candidate.copy_from(learned);
                 if factor < 1.0 {
                     candidate.decay(factor);
                 }
