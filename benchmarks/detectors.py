@@ -306,8 +306,44 @@ def _model(model_id: str, params: dict[str, Any], backend: str) -> Any:
     return model
 
 
+def _variants(model_id: str) -> list[tuple[str, dict[str, object]]]:
+    """Exercise different memory and normalization policies separately."""
+    variants = [
+        (model_id, SERIES_PARAMS.get(model_id, BASELINE_PARAMS.get(model_id, {})))
+    ]
+    if model_id == "score_ensemble":
+        variants.append(
+            (
+                f"{model_id}@zscore",
+                {**BASELINE_PARAMS[model_id], "normalize": "zscore"},
+            )
+        )
+    if model_id in {"online_ecod", "online_copod"}:
+        variants.extend(
+            [
+                (f"{model_id}@window", {"memory": "window", "window_size": 256}),
+                (
+                    f"{model_id}@hybrid",
+                    {
+                        "memory": "hybrid",
+                        "window_size": 256,
+                        "half_life": 400.0,
+                        "aggregation": "pyod",
+                        "tail": "pareto",
+                    },
+                ),
+            ]
+        )
+    if model_id in TABULAR_PARAMS:
+        variants = [
+            (model_id, TABULAR_PARAMS[model_id]),
+            (f"{model_id}@defaults", {}),
+        ]
+    return variants
+
+
 def catalog_cases(suites: set[str], backend: str = "auto") -> list[Case]:
-    """One case per catalog detector, at its defaults."""
+    """Create deterministic cases for all catalog detectors in the given suites."""
     cases = []
     for model_id in MODEL_CATALOG:
         if model_id in SKIPPED:
@@ -326,22 +362,7 @@ def catalog_cases(suites: set[str], backend: str = "auto") -> list[Case]:
             continue
         if suite not in suites:
             continue
-        variants = [
-            (model_id, SERIES_PARAMS.get(model_id, BASELINE_PARAMS.get(model_id, {})))
-        ]
-        if model_id == "score_ensemble":
-            variants.append(
-                (
-                    f"{model_id}@zscore",
-                    {**BASELINE_PARAMS[model_id], "normalize": "zscore"},
-                )
-            )
-        if model_id in TABULAR_PARAMS:
-            variants = [
-                (model_id, TABULAR_PARAMS[model_id]),
-                (f"{model_id}@defaults", {}),
-            ]
-        for name, overrides in variants:
+        for name, overrides in _variants(model_id):
             params = dict(overrides)
             if "seed" in _signature(model_id).parameters:
                 params["seed"] = SEED

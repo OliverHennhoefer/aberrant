@@ -5,6 +5,7 @@
     reason = "use the reference's order of operations, including overflow"
 )]
 pub mod covariance;
+pub mod tails;
 
 use crate::distance::array_sum;
 use std::cmp::Ordering;

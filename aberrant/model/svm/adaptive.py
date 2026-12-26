@@ -2,17 +2,19 @@ from collections import deque
 
 import numpy as np
 
+from aberrant._utils.backend import Backend, reduction_block
 from aberrant._utils.rng import Rng
 from aberrant._utils.validation import (
     FeatureSchema,
     PreparedFeatures,
     coerce_integer_count,
 )
+from aberrant.base._backend import BackendSupport
 from aberrant.base.model import BaseModel
 from aberrant.base.readiness import Readiness
 
 
-class AdaptiveOneClassSVM(BaseModel):
+class AdaptiveOneClassSVM(BackendSupport, BaseModel):
     """
     Experimental incremental one-class kernel model with adaptive gamma.
 
@@ -37,6 +39,7 @@ class AdaptiveOneClassSVM(BaseModel):
             insertion.
         seed: Seed for the model-local subsampling generator used by gamma
             estimation.
+        backend: Select Python, require Rust, or use Rust when installed (auto).
     """
 
     def __init__(
@@ -50,6 +53,7 @@ class AdaptiveOneClassSVM(BaseModel):
         sv_budget: int = 100,
         tolerance: float = 1e-6,
         seed: int | None = None,
+        backend: Backend = "auto",
     ) -> None:
         if not (0.0 < nu <= 1.0):
             raise ValueError("nu must be in (0, 1]")
@@ -74,6 +78,7 @@ class AdaptiveOneClassSVM(BaseModel):
         self.initial_gamma = initial_gamma
         self.gamma_bounds = gamma_bounds
         self.seed = seed
+        self._init_backend(backend)
         self.gamma = float(initial_gamma)
         self.gamma_min, self.gamma_max = gamma_bounds
         self.adaptation_rate = adaptation_rate
@@ -99,7 +104,7 @@ class AdaptiveOneClassSVM(BaseModel):
         self._feature_m2: np.ndarray | None = None
         self._stats_count = 0
 
-        self.rng = Rng(seed)
+        self.rng = Rng(seed, backend=backend)
 
     def _prepare_raw_features(self, x: dict[str, float]) -> PreparedFeatures:
         """Validate and vectorize a raw feature dictionary without committing it."""
@@ -122,12 +127,16 @@ class AdaptiveOneClassSVM(BaseModel):
 
         self._stats_count += 1
         count = self._stats_count
-        delta = x - self._feature_mean
-        self._feature_mean += delta / count
-        delta2 = x - self._feature_mean
-        self._feature_m2 += delta * delta2
+        if self._rust is not None:
+            std = np.empty_like(self._feature_m2)
+            self._rust.svm_update(x, self._feature_mean, self._feature_m2, count, std)
+        else:
+            delta = x - self._feature_mean
+            self._feature_mean += delta / count
+            delta2 = x - self._feature_mean
+            self._feature_m2 += delta * delta2
 
-        std = self._feature_std()
+            std = self._feature_std()
         self.feature_stats = {
             feature: (float(self._feature_mean[index]), float(std[index]))
             for index, feature in enumerate(names)
@@ -138,6 +147,10 @@ class AdaptiveOneClassSVM(BaseModel):
         """Return population standard deviations with stable zero-variance scale."""
         if self._feature_m2 is None:
             raise RuntimeError("Feature statistics are not initialized")
+        if self._rust is not None:
+            result = np.empty_like(self._feature_m2)
+            self._rust.svm_scales(self._feature_m2, self._stats_count, result)
+            return result
         if self._stats_count <= 1:
             return np.ones_like(self._feature_m2)
 
@@ -153,9 +166,15 @@ class AdaptiveOneClassSVM(BaseModel):
 
     def _compute_kernel_row(self, x: np.ndarray, std: np.ndarray) -> np.ndarray:
         """Compute kernel values between a raw query and all raw support vectors."""
-        differences = self._standardize(x, std) - self._standardize(
-            self._support_matrix, std
-        )
+        if self._rust is not None:
+            differences = np.empty_like(self._support_matrix)
+            self._rust.svm_differences(
+                self._support_matrix, x, self._feature_mean, std, differences
+            )
+        else:
+            differences = self._standardize(x, std) - self._standardize(
+                self._support_matrix, std
+            )
         # vecdot takes the same dot product of every row as np.dot of each.
         distances: np.ndarray = np.vecdot(differences, differences)
         kernel_values: np.ndarray = np.exp(-self.gamma * distances)
@@ -166,6 +185,24 @@ class AdaptiveOneClassSVM(BaseModel):
         n_sv = len(self.support_vectors)
         if n_sv == 0:
             self.K_sv = None
+            return
+
+        if self._rust is not None:
+            standardized = np.empty_like(self._support_matrix)
+            squared_norms = np.empty(n_sv, dtype=np.float64)
+            self._rust.svm_support(
+                self._support_matrix,
+                self._feature_mean,
+                std,
+                standardized,
+                squared_norms,
+                reduction_block(),
+            )
+            # Preserve NumPy's matrix product and exponential, including
+            # rounding before the product. A changed margin can change the budget.
+            products = 2.0 * standardized @ standardized.T
+            self._rust.svm_exponents(products, squared_norms, self.gamma)
+            self.K_sv = np.exp(products)
             return
 
         standardized = self._standardize(self._support_matrix, std)
@@ -185,7 +222,11 @@ class AdaptiveOneClassSVM(BaseModel):
             return
 
         decision_values = self.K_sv @ np.asarray(self.alpha, dtype=np.float64)
-        self.rho = float(np.median(decision_values))
+        self.rho = (
+            float(np.median(decision_values))
+            if self._rust is None
+            else self._rust.svm_rho(decision_values)
+        )
 
     def _estimate_optimal_gamma(self, std: np.ndarray) -> float:
         """Estimate gamma from pairwise distances in the recent raw-data buffer."""
@@ -195,16 +236,22 @@ class AdaptiveOneClassSVM(BaseModel):
 
         n_samples = min(50, buffer_len)
         indices = self.rng.choice(buffer_len, size=n_samples, replace=False)
-        sampled_data = self._standardize(
-            np.array([self.data_buffer[int(i)] for i in indices]), std
-        )
+        if self._rust is not None:
+            # At least ten samples. The last nine rows contribute 8 + ... + 0 pairs.
+            raw = np.array([self.data_buffer[int(i)] for i in indices])
+            differences = np.empty((9 * n_samples - 45, raw.shape[1]), dtype=np.float64)
+            self._rust.svm_pairs(raw, self._feature_mean, std, differences)
+        else:
+            sampled_data = self._standardize(
+                np.array([self.data_buffer[int(i)] for i in indices]), std
+            )
 
-        # Each sample pairs with the next nine, in row-major order. The norm of
-        # each difference is the square root of its dot product with itself,
-        # as np.linalg.norm computes it for a vector.
-        first, second = np.triu_indices(n_samples, k=1)
-        near = second - first < 10
-        differences = sampled_data[first[near]] - sampled_data[second[near]]
+            # Each sample pairs with the next nine, in row-major order. The norm of
+            # each difference is the square root of its dot product with itself,
+            # as np.linalg.norm computes it for a vector.
+            first, second = np.triu_indices(n_samples, k=1)
+            near = second - first < 10
+            differences = sampled_data[first[near]] - sampled_data[second[near]]
         distances = np.sqrt(np.vecdot(differences, differences))
         distances = distances[distances > 1e-10]
 
@@ -243,16 +290,22 @@ class AdaptiveOneClassSVM(BaseModel):
         self.birth_sample.append(self.n_samples)
 
         if len(self.support_vectors) > self.sv_budget:
-            max_alpha = max(self.alpha)
-            max_age = self.n_samples - min(self.birth_sample)
-            scores = []
-            for alpha_value, birth in zip(self.alpha, self.birth_sample, strict=True):
-                age = self.n_samples - birth
-                normalized_alpha = alpha_value / (max_alpha + 1e-8)
-                normalized_age = age / (max_age + 1e-8)
-                scores.append(0.4 * (1.0 - normalized_alpha) + 0.6 * normalized_age)
+            if self._rust is not None:
+                ages = [self.n_samples - birth for birth in self.birth_sample]
+                remove_index = self._rust.svm_eviction(self.alpha, ages)
+            else:
+                max_alpha = max(self.alpha)
+                max_age = self.n_samples - min(self.birth_sample)
+                scores = []
+                for alpha_value, birth in zip(
+                    self.alpha, self.birth_sample, strict=True
+                ):
+                    age = self.n_samples - birth
+                    normalized_alpha = alpha_value / (max_alpha + 1e-8)
+                    normalized_age = age / (max_age + 1e-8)
+                    scores.append(0.4 * (1.0 - normalized_alpha) + 0.6 * normalized_age)
 
-            remove_index = int(np.argmax(scores))
+                remove_index = int(np.argmax(scores))
             del self.support_vectors[remove_index]
             del self.alpha[remove_index]
             del self.birth_sample[remove_index]

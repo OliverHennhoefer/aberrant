@@ -67,7 +67,7 @@ pip install aberrant
 | `eval` | scikit-learn metrics for model evaluation |
 | `dl` | the PyTorch-backed `Autoencoder` |
 | `faiss` | the FAISS backend of `KNN` (`backend="faiss"`) |
-| `rust` | optional Rust implementations for forest, distance, sketch and graph detectors, moving statistics, ensemble normalization, `RandomModel`, `ThresholdModel` and batch scoring with `NullModel` |
+| `rust` | optional Rust implementations for forest, distance, sketch and graph detectors, statistics, adaptive SVM, ensemble normalization, `RandomModel`, `ThresholdModel` and batch scoring with `NullModel` |
 | `all` | `eval`, `dl` and `faiss` together |
 
 For example:

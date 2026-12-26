@@ -8,6 +8,8 @@ mod covariance;
 mod detectors;
 mod graph;
 mod stats;
+mod svm;
+mod tails;
 
 use pyo3::pymodule;
 
@@ -43,6 +45,8 @@ mod aberrant_rs {
         crate::detectors::register(module)?;
         crate::stats::register(module)?;
         crate::covariance::register(module)?;
+        crate::tails::register(module)?;
+        crate::svm::register(module)?;
         crate::graph::register(module)
     }
 

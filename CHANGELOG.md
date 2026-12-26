@@ -9,6 +9,10 @@ Semantic Versioning.
 
 ### Added
 
+- Optional Rust tail ranks, digest compression, skew signs and aggregation
+  for `OnlineECOD` and `OnlineCOPOD`. `AdaptiveOneClassSVM` can use Rust for
+  running statistics, kernel inputs, support-vector selection and seeded
+  sampling during gamma adaptation.
 - Optional Rust windows for `MovingZScore`, `MovingMAD` and `ScoreEnsemble`,
   and Rust centering and scaling for `MovingCovariance`,
   `MovingCorrelationCoefficient` and `MovingMahalanobisDistance`.
