@@ -508,6 +508,26 @@ def _calibrators(backend: str, values: list[float]) -> Iterator[Case]:
         )
 
 
+def _extreme(backend: str, values: list[float]) -> Iterator[Case]:
+    for method in ("spot", "dspot"):
+        for window in (100, 1024):
+            yield Case(
+                "extreme",
+                f"{method}@{window}",
+                lambda method=method, window=window: _calibration_step(
+                    _component(
+                        calibration.ScoreCalibrator,
+                        backend,
+                        method,
+                        alpha=0.001,
+                        window_size=window,
+                        level=0.98,
+                    ),
+                    values,
+                ),
+            )
+
+
 def cases(backend: str, events: int) -> Iterator[Case]:
     rng = np.random.default_rng(42)
     values = (
@@ -527,6 +547,7 @@ def cases(backend: str, events: int) -> Iterator[Case]:
     yield from _kalman(backend, values)
     yield from _nested(backend, values)
     yield from _calibrators(backend, values)
+    yield from _extreme(backend, values)
 
 
 def _trace(results: list[Any]) -> str:
