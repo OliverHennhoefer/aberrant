@@ -68,7 +68,8 @@ class PrequentialEvaluator(EvaluationBackend):
         measure_time: Measure separate scoring and learning call durations.
         backend: Select Python, require Rust, or automatically choose the
             available implementation of event handling and ranking metrics.
-            The model keeps its own backend.
+            An existing model keeps its own backend. A detector configuration
+            inherits this default for all automatic choices.
 
     Calls to update, iter_evaluate and evaluate continue the same model and
     evaluator state. Create a new evaluator for each independent comparison.
@@ -119,7 +120,9 @@ class PrequentialEvaluator(EvaluationBackend):
         self._ranking = RankingMetrics(enabled=metrics, window_size=metric_window_size)
         self._metrics_enabled = metrics
         self.model: ModelProtocol = (
-            resolved.build() if resolved is not None else cast(ModelProtocol, model)
+            resolved.build(backend=backend)
+            if resolved is not None
+            else cast(ModelProtocol, model)
         )
         self._warm_up = warm_up
         self._learn_filter = learn_filter

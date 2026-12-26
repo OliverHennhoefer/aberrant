@@ -19,6 +19,8 @@ configuration format and ownership boundary.
 
 ::: aberrant.catalog.create_model
 
+::: aberrant.catalog.create_forecaster
+
 ::: aberrant.catalog.create_transformer
 
 ::: aberrant.catalog.detector_capabilities
