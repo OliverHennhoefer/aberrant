@@ -21,26 +21,36 @@ fn evaluation_event<'py>(x: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, Py
 }
 
 #[pyfunction]
-fn ranking_metrics(pairs: Vec<(u8, f64)>, block: usize) -> PyResult<evaluate::Ranking> {
-    evaluate::ranking(pairs, block).map_err(PyValueError::new_err)
+fn ranking_metrics(
+    py: Python<'_>,
+    pairs: Vec<(u8, f64)>,
+    block: usize,
+) -> PyResult<evaluate::Ranking> {
+    py.detach(|| evaluate::ranking(pairs, block))
+        .map_err(PyValueError::new_err)
 }
 
-#[pyclass(module = "aberrant_rs")]
+#[pyclass(frozen, module = "aberrant_rs")]
 struct RangeCurves(evaluate::RangeCurves);
 
 #[pymethods]
 impl RangeCurves {
     #[new]
+    #[pyo3(signature = (labels, scores, grid, max_margin = None))]
     fn new(
         py: Python<'_>,
         labels: PyBuffer<f64>,
         scores: PyBuffer<f64>,
         grid: PyBuffer<f64>,
+        max_margin: Option<usize>,
     ) -> PyResult<Self> {
         check(
             labels.dimensions() == 1 && scores.shape() == labels.shape() && grid.dimensions() == 1,
         )?;
-        evaluate::RangeCurves::new(labels.to_vec(py)?, scores.to_vec(py)?, grid.to_vec(py)?)
+        let labels = labels.to_vec(py)?;
+        let scores = scores.to_vec(py)?;
+        let grid = grid.to_vec(py)?;
+        py.detach(|| evaluate::RangeCurves::new(labels, scores, grid, max_margin))
             .map(Self)
             .map_err(PyValueError::new_err)
     }
@@ -52,15 +62,16 @@ impl RangeCurves {
         fpr: PyBuffer<f64>,
         precision: PyBuffer<f64>,
     ) -> PyResult<()> {
-        let [tp, fp, prec] = self.0.curve(margin);
+        let count = self.0.thresholds();
         check(
             !tpr.readonly()
                 && !fpr.readonly()
                 && !precision.readonly()
-                && tpr.shape() == [tp.len()]
-                && fpr.shape() == [fp.len()]
-                && precision.shape() == [prec.len()],
+                && tpr.shape() == [count + 2]
+                && fpr.shape() == tpr.shape()
+                && precision.shape() == [count + 1],
         )?;
+        let [tp, fp, prec] = py.detach(|| self.0.curve(margin));
         tpr.copy_from_slice(py, &tp)?;
         fpr.copy_from_slice(py, &fp)?;
         precision.copy_from_slice(py, &prec)

@@ -55,12 +55,18 @@ class FeatureSchemaGuard(BackendSupport, BaseTransformer):
 
     def learn_one(self, x: dict[str, float]) -> None:
         """Validate an event and commit its schema after successful validation."""
+        if self._schema.is_established:
+            self._schema.preview_values(x)
+            return
         prepared = self._schema.preview(x, rust=self._rust)
         self._schema.commit(prepared)
 
     @contextmanager
     def learning_transaction(self, x: dict[str, float]) -> Iterator[None]:
         """Restore the feature schema if a pipeline update fails."""
+        if self._schema.is_established:
+            yield
+            return
         previous = copy(self._schema)
         try:
             yield

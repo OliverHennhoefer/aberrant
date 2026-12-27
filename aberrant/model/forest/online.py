@@ -400,8 +400,8 @@ class OnlineIsolationForest(BaseModel):
         """Initialize or clear learned state."""
         root = Rng(self.seed)
         self.data_window: deque[np.ndarray] = deque()
-        self.data_size = 0
-        self.normalization_factor = 0.0
+        self._data_size = 0
+        self._normalization_factor = 0.0
         self._schema = FeatureSchema()
         self._n_features: int | None = None
 
@@ -451,13 +451,27 @@ class OnlineIsolationForest(BaseModel):
         return point, values
 
     @property
+    def data_size(self) -> int:
+        """Current retained window count."""
+        if self._rust is not None:
+            return int(self._rust.data_size)
+        return self._data_size
+
+    @property
+    def normalization_factor(self) -> float:
+        """Current path-length normalization factor."""
+        if self._rust is not None:
+            return float(self._rust.normalization_factor)
+        return self._normalization_factor
+
+    @property
     def readiness(self) -> Readiness:
         """Ready once the window holds more events than a leaf, after subsampling."""
         if self._rust is not None:
             ready, observed, required = self._rust.readiness
             return Readiness(ready, observed, required)
         required = _events_to_normalize(self.max_leaf_samples, self.subsample)
-        return Readiness(self.normalization_factor > 0.0, self.data_size, required)
+        return Readiness(self._normalization_factor > 0.0, self._data_size, required)
 
     def __getstate__(self) -> dict[str, Any]:
         """Return parameters, schema and forest in the portable layout."""
@@ -484,8 +498,8 @@ class OnlineIsolationForest(BaseModel):
         window = [row.astype("<f8").tobytes() for row in self.data_window]
         return {
             "dim": self._n_features,
-            "data_size": self.data_size,
-            "normalization_factor": float(self.normalization_factor),
+            "data_size": self._data_size,
+            "normalization_factor": float(self._normalization_factor),
             "window": b"".join(window),
             "trees": [_export_tree(tree) for tree in self.trees],
         }
@@ -494,8 +508,6 @@ class OnlineIsolationForest(BaseModel):
         """Replace learned state with one from ``_export_state``."""
         if self._rust is not None:
             self._rust.import_state(state)
-            self.data_size = int(self._rust.data_size)
-            self.normalization_factor = float(self._rust.normalization_factor)
             self._n_features = state["dim"]
             return
         for key in ("dim", "data_size", "normalization_factor", "window", "trees"):
@@ -538,23 +550,25 @@ class OnlineIsolationForest(BaseModel):
             for tree_state in state["trees"]
         ]
         self._n_features = dim
-        self.data_size = data_size
-        self.normalization_factor = norm
+        self._data_size = data_size
+        self._normalization_factor = norm
         self.data_window = window
         self.trees = trees
 
     def learn_one(self, x: dict[str, float]) -> None:
         """Learn one validated feature mapping."""
-        prepared = self._schema.preview(x)
-        point, values = self._point(prepared)
         if self._rust is not None:
-            self._rust.learn_values(values)
+            if self._schema.is_established:
+                self._rust.learn_values(self._schema.preview_values(x))
+                return
+            prepared = self._schema.preview(x)
+            self._rust.learn_values(prepared.values.tolist())
             if self._n_features is None:
-                self._n_features = len(values)
-            self.data_size = int(self._rust.data_size)
-            self.normalization_factor = float(self._rust.normalization_factor)
+                self._n_features = len(prepared.names)
             self._schema.commit(prepared)
             return
+        prepared = self._schema.preview(x)
+        point, values = self._point(prepared)
         if self._n_features is None:
             self._n_features = point.shape[0]
 
@@ -563,24 +577,24 @@ class OnlineIsolationForest(BaseModel):
         point_bounds = _Bounds.from_point(point)
         for tree in self.trees:
             tree.learn_point(point_bounds, values)
-        self.data_size += 1
+        self._data_size += 1
         self.data_window.append(point)
-        if self.data_size > self.window_size:
+        if self._data_size > self.window_size:
             oldest_values = self.data_window.popleft().tolist()
             for tree in self.trees:
                 tree.unlearn_point(oldest_values)
-            self.data_size -= 1
+            self._data_size -= 1
         else:
             self._refresh_normalization()
         self._schema.commit(prepared)
 
     def score_one(self, x: dict[str, float]) -> float:
         """Score one validated feature mapping without mutating its schema."""
+        if self._rust is not None:
+            return float(self._rust.score_values(self._schema.preview_values(x)))
         prepared = self._schema.preview(x)
         _, values = self._point(prepared)
-        if self._rust is not None:
-            return float(self._rust.score_values(values))
-        if self.normalization_factor <= 0.0:
+        if self._normalization_factor <= 0.0:
             return 0.0
         # Sum left to right so the Rust port adds in the same order.
         total = 0.0
@@ -592,11 +606,11 @@ class OnlineIsolationForest(BaseModel):
                 leaf_size,
             )
         mean_depth = total / len(self.trees)
-        return float(2.0 ** (-mean_depth / self.normalization_factor))
+        return float(2.0 ** (-mean_depth / self._normalization_factor))
 
     def _refresh_normalization(self) -> None:
-        self.normalization_factor = OnlineIsolationTree.get_random_path_length(
+        self._normalization_factor = OnlineIsolationTree.get_random_path_length(
             self.branching_factor,
             self.max_leaf_samples,
-            self.data_size * self.subsample,
+            self._data_size * self.subsample,
         )

@@ -7,7 +7,7 @@
     clippy::needless_pass_by_value,
     reason = "owned buffer arguments at the Python boundary"
 )]
-use crate::buffers::check;
+use crate::buffers::{check, vectors};
 use aberrant_core::transform;
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::PyValueError;
@@ -26,27 +26,53 @@ pub(super) fn event<'py>(x: &Bound<'py, PyAny>) -> Option<Bound<'py, PyDict>> {
     Some(data.clone())
 }
 
+#[inline]
+fn float_or_extract(value: &Bound<'_, PyAny>) -> PyResult<f64> {
+    if let Ok(f) = value.cast_exact::<PyFloat>() {
+        Ok(f.value())
+    } else {
+        value.extract::<f64>()
+    }
+}
+
 #[pyfunction]
 fn minmax_learn(
     x: &Bound<'_, PyAny>,
     mins: &Bound<'_, PyDict>,
     maxes: &Bound<'_, PyDict>,
 ) -> PyResult<bool> {
-    let Some(values) = event(x) else {
+    let Ok(values) = x.cast_exact::<PyDict>() else {
         return Ok(false);
     };
+    let mut pending = Vec::new();
     for (name, v) in values.iter() {
-        let value = v.extract::<f64>()?;
+        if !name.is_exact_instance_of::<PyString>() {
+            return Ok(false);
+        }
+        let Ok(py_val) = v.cast_exact::<PyFloat>() else {
+            return Ok(false);
+        };
+        let value = py_val.value();
+        if !value.is_finite() {
+            return Ok(false);
+        }
         let lo = mins
             .get_item(&name)?
-            .map_or(Ok(f64::INFINITY), |prev| prev.extract::<f64>())?;
+            .map_or(Ok(f64::INFINITY), |prev| float_or_extract(&prev))?;
         let hi = maxes
             .get_item(&name)?
-            .map_or(Ok(f64::NEG_INFINITY), |prev| prev.extract::<f64>())?;
-        if value < lo {
+            .map_or(Ok(f64::NEG_INFINITY), |prev| float_or_extract(&prev))?;
+        let set_lo = value < lo;
+        let set_hi = value > hi;
+        if set_lo || set_hi {
+            pending.push((name, v, set_lo, set_hi));
+        }
+    }
+    for (name, v, set_lo, set_hi) in pending {
+        if set_lo {
             mins.set_item(&name, &v)?;
         }
-        if value > hi {
+        if set_hi {
             maxes.set_item(&name, &v)?;
         }
     }
@@ -61,20 +87,42 @@ fn minmax_transform<'py>(
     range: (f64, f64),
     clip: bool,
 ) -> PyResult<Option<Bound<'py, PyDict>>> {
-    let Some(values) = event(x) else {
+    let Ok(values) = x.cast_exact::<PyDict>() else {
         return Ok(None);
     };
     let out = PyDict::new(x.py());
-    for (name, v) in values.iter() {
-        let value = if mins.is_empty() {
-            range.0
-        } else {
-            let (Some(lo), Some(hi)) = (mins.get_item(&name)?, maxes.get_item(&name)?) else {
+    if mins.is_empty() {
+        for (name, v) in values.iter() {
+            if !name.is_exact_instance_of::<PyString>() {
+                return Ok(None);
+            }
+            let Ok(py_val) = v.cast_exact::<PyFloat>() else {
                 return Ok(None);
             };
-            transform::min_max(v.extract()?, lo.extract()?, hi.extract()?, range, clip)
+            if !py_val.value().is_finite() {
+                return Ok(None);
+            }
+            out.set_item(name, range.0)?;
+        }
+        return Ok(Some(out));
+    }
+    for (name, v) in values.iter() {
+        if !name.is_exact_instance_of::<PyString>() {
+            return Ok(None);
+        }
+        let Ok(py_val) = v.cast_exact::<PyFloat>() else {
+            return Ok(None);
         };
-        out.set_item(name, value)?;
+        let value = py_val.value();
+        if !value.is_finite() {
+            return Ok(None);
+        }
+        let (Some(lo), Some(hi)) = (mins.get_item(&name)?, maxes.get_item(&name)?) else {
+            return Ok(None);
+        };
+        let lo = float_or_extract(&lo)?;
+        let hi = float_or_extract(&hi)?;
+        out.set_item(name, transform::min_max(value, lo, hi, range, clip))?;
     }
     Ok(Some(out))
 }
@@ -87,11 +135,21 @@ fn standard_learn(
     m2: &Bound<'_, PyDict>,
     with_std: bool,
 ) -> PyResult<bool> {
-    let Some(values) = event(x) else {
+    let Ok(values) = x.cast_exact::<PyDict>() else {
         return Ok(false);
     };
     let mut pending = Vec::with_capacity(values.len());
-    for (key, value) in values.iter() {
+    for (key, v) in values.iter() {
+        if !key.is_exact_instance_of::<PyString>() {
+            return Ok(false);
+        }
+        let Ok(py_val) = v.cast_exact::<PyFloat>() else {
+            return Ok(false);
+        };
+        let value = py_val.value();
+        if !value.is_finite() {
+            return Ok(false);
+        }
         let count = if let Some(n) = counts.get_item(&key)? {
             let Ok(n) = n.extract::<u64>() else {
                 return Ok(false);
@@ -105,13 +163,16 @@ fn standard_learn(
         };
         let old = means
             .get_item(&key)?
-            .map_or(Ok(0.0), |v| v.extract::<f64>())?;
+            .map_or(Ok(0.0), |prev| float_or_extract(&prev))?;
         let squares = if with_std {
-            Some(m2.get_item(&key)?.map_or(Ok(0.), |v| v.extract::<f64>())?)
+            Some(
+                m2.get_item(&key)?
+                    .map_or(Ok(0.), |prev| float_or_extract(&prev))?,
+            )
         } else {
             None
         };
-        let (mean, squares) = transform::moments(value.extract()?, old, count, squares);
+        let (mean, squares) = transform::moments(value, old, count, squares);
         pending.push((key, count, mean, squares));
     }
     for (key, count, mean, squares) in pending {
@@ -132,32 +193,54 @@ fn standard_transform<'py>(
     m2: &Bound<'py, PyDict>,
     with_std: bool,
 ) -> PyResult<Option<Bound<'py, PyDict>>> {
-    let Some(values) = event(x) else {
+    let Ok(values) = x.cast_exact::<PyDict>() else {
         return Ok(None);
     };
     let out = PyDict::new(x.py());
-    for (key, v) in values.iter() {
-        if counts.is_empty() {
+    if counts.is_empty() {
+        for (key, v) in values.iter() {
+            if !key.is_exact_instance_of::<PyString>() {
+                return Ok(None);
+            }
+            let Ok(py_val) = v.cast_exact::<PyFloat>() else {
+                return Ok(None);
+            };
+            if !py_val.value().is_finite() {
+                return Ok(None);
+            }
             out.set_item(key, 0.0)?;
-            continue;
         }
-        let Some(mean) = means.get_item(&key)? else {
+        return Ok(Some(out));
+    }
+    for (key, v) in values.iter() {
+        if !key.is_exact_instance_of::<PyString>() {
+            return Ok(None);
+        }
+        let Ok(py_val) = v.cast_exact::<PyFloat>() else {
             return Ok(None);
         };
+        let value = py_val.value();
+        if !value.is_finite() {
+            return Ok(None);
+        }
+        let Some(mean_obj) = means.get_item(&key)? else {
+            return Ok(None);
+        };
+        let mean = float_or_extract(&mean_obj)?;
         let var = if with_std {
             let (Some(n), Some(s)) = (counts.get_item(&key)?, m2.get_item(&key)?) else {
                 return Ok(None);
             };
             let count = n.extract::<f64>()?;
             Some(if count > 0.0 {
-                s.extract::<f64>()? / count
+                float_or_extract(&s)? / count
             } else {
                 0.0
             })
         } else {
             None
         };
-        let Some(scaled) = transform::standard(v.extract()?, mean.extract()?, var) else {
+        let Some(scaled) = transform::standard(value, mean, var) else {
             return Ok(None);
         };
         out.set_item(key, scaled)?;
@@ -218,11 +301,7 @@ fn pca_matrix(
     let width = values
         .item_count()
         .saturating_add(usize::from(residual.is_some()));
-    check(
-        values.dimensions() == 1
-            && values.shape() == projected.shape()
-            && out.shape() == [width, width],
-    )?;
+    check(vectors(&values, [&projected]) && out.shape() == [width, width])?;
     let matrix = transform::rank_one(&values.to_vec(py)?, projected.to_vec(py)?, decay, residual)
         .map_err(PyValueError::new_err)?;
     out.copy_from_slice(py, &matrix)

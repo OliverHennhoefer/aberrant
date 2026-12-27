@@ -30,6 +30,10 @@ def seeded_rng(seed: object, backend: Backend = "python") -> Rng:
     return Rng(coerce_integer_count(seed, label="seed", minimum=0), backend=backend)
 
 
+class _CheckedUpdate(dict[str, Any]):
+    """Update mapping whose numeric arrays were already checked finite in Rust."""
+
+
 class ScaledRegressor(BackendSupport, BaseRegressor, abc.ABC):
     """An online regressor of standardized covariates and target.
 
@@ -193,6 +197,8 @@ class ScaledRegressor(BackendSupport, BaseRegressor, abc.ABC):
         return bool(np.isfinite(value).all())
 
     def _checked(self, update: dict[str, Any]) -> dict[str, Any]:
+        if isinstance(update, _CheckedUpdate):
+            return update
         for value in update.values():
             if isinstance(value, np.ndarray) and value.dtype.kind == "f":
                 finite = self._finite_array(value)

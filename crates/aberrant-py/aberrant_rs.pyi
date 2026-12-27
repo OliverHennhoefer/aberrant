@@ -14,6 +14,7 @@ __all__ = [
     "ranking_metrics",
     "PeakWindow",
     "grimshaw_grid",
+    "BayesTracker",
     "bayes_quantile",
     "bayes_update",
     "CalibrationWindow",
@@ -671,16 +672,16 @@ def query_difference(
 @final
 class TailWindow:
     def __new__(cls, rows: list[list[float]]) -> Self: ...
-    def learn(self, values: Sequence[float], old: Sequence[float] | None) -> None: ...
+    def learn(self, values: Buffer, old: Buffer | None) -> None: ...
     def row(self, feature: int) -> list[float]: ...
-    def masses(self, x: Sequence[float]) -> tuple[list[float], list[float]]: ...
+    def masses(self, x: Buffer, left_out: Buffer, right_out: Buffer) -> None: ...
 
 @final
 class DigestIndex:
     def __new__(cls, features: list[tuple[Buffer, ...]]) -> Self: ...
     def masses(
-        self, x: Sequence[float], block: int
-    ) -> tuple[list[float], list[float]]: ...
+        self, x: Buffer, left_out: Buffer, right_out: Buffer, block: int
+    ) -> None: ...
 
 def compress_tail(
     columns: tuple[Buffer, ...], total: float, growth: float, output: Buffer
@@ -691,10 +692,16 @@ def tail_moments(
     delta: Buffer,
     cubes: Buffer,
     preview: bool,
+    signs: Buffer | None = None,
 ) -> list[float] | None: ...
 def aggregate_tails(
-    left: Buffer, right: Buffer, signs: Buffer, mode: str, block: int
-) -> tuple[float, list[float]]: ...
+    left: Buffer,
+    right: Buffer,
+    signs: Buffer,
+    mode: str,
+    block: int,
+    terms: Buffer | None = None,
+) -> float: ...
 def svm_update(
     x: Buffer, mean: Buffer, m2: Buffer, count: float, std: Buffer
 ) -> None: ...
@@ -1087,6 +1094,44 @@ def bayes_update(
 ): ...
 
 @final
+class BayesTracker:
+    def __new__(
+        cls,
+        runs: list[
+            tuple[
+                int,
+                float,
+                tuple[float, float, float],
+                tuple[float, float, float, float],
+                tuple[float, float, float],
+            ]
+        ],
+    ) -> Self: ...
+    def __len__(self) -> int: ...
+    def observe(
+        self,
+        base: tuple[float, float, float, float],
+        x: float,
+        hazard: float,
+        limit: int,
+        minimum: float,
+    ) -> bool: ...
+    def quantile(self, p: float, guess: float | None = None) -> float | None: ...
+    def survival(self, max_age: int) -> list[float]: ...
+    def weights_by_length(self, cap: int) -> list[tuple[int, float]]: ...
+    def export(
+        self,
+    ) -> list[
+        tuple[
+            int,
+            float,
+            tuple[float, float, float],
+            tuple[float, float, float, float],
+            tuple[float, float, float],
+        ]
+    ]: ...
+
+@final
 class PeakWindow:
     def __new__(
         cls, size: int, depth: int, level: float, min_scores: int, min_peaks: int
@@ -1109,7 +1154,13 @@ def ranking_metrics(
 
 @final
 class RangeCurves:
-    def __new__(cls, labels: Buffer, scores: Buffer, grid: Buffer) -> Self: ...
+    def __new__(
+        cls,
+        labels: Buffer,
+        scores: Buffer,
+        grid: Buffer,
+        max_margin: int | None = None,
+    ) -> Self: ...
     def curve(
         self, margin: int, tpr: Buffer, fpr: Buffer, precision: Buffer
     ) -> None: ...

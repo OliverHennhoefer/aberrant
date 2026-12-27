@@ -6,13 +6,12 @@
 //! normalization. Every arithmetic sum is left to right so scores match Python
 //! bit for bit on the same platform.
 
-use std::collections::VecDeque;
 use std::fmt;
 
+use super::{RingWindow, average_path_length};
 use crate::rng::Rng;
 
 const LEAF: u32 = u32::MAX;
-const EULER_MASCHERONI: f64 = 0.577_215_664_901_532_9;
 
 /// Errors returned by [`MondrianIsolationForest`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,17 +48,6 @@ impl fmt::Display for MondrianError {
 }
 
 impl std::error::Error for MondrianError {}
-
-fn average_path_length(n: u64) -> f64 {
-    if n <= 1 {
-        return 0.0;
-    }
-    if n == 2 {
-        return 1.0;
-    }
-    let m = (n - 1) as f64;
-    2.0 * (m.ln() + EULER_MASCHERONI) - 2.0 * m / (n as f64)
-}
 
 #[derive(Debug, Clone, Copy)]
 struct Node {
@@ -657,7 +645,7 @@ pub struct MondrianIsolationForest {
     dim: Option<usize>,
     n_samples: u64,
     trees: Vec<Tree>,
-    window: VecDeque<Vec<f64>>,
+    window: RingWindow,
     scratch: Scratch,
 }
 
@@ -701,7 +689,7 @@ impl MondrianIsolationForest {
             dim: None,
             n_samples: 0,
             trees: Vec::new(),
-            window: VecDeque::with_capacity(window_size.unwrap_or(0)),
+            window: RingWindow::new(window_size.unwrap_or(0)),
             scratch: Scratch::default(),
         })
     }
@@ -806,16 +794,11 @@ impl MondrianIsolationForest {
         }
         self.n_samples += 1;
         if let Some(window_size) = self.window_size {
-            if self.window.len() == window_size {
-                self.window.pop_front();
-            }
-            self.window.push_back(point.to_vec());
+            self.window.push(point);
             if self.trees[0].n_samples >= 2 * (window_size as u64) {
                 for tree in &mut self.trees {
                     tree.clear_nodes();
-                }
-                for buffered in &self.window {
-                    for tree in &mut self.trees {
+                    for buffered in self.window.iter() {
                         tree.insert(buffered, &mut self.scratch);
                     }
                 }
@@ -860,7 +843,7 @@ impl MondrianIsolationForest {
             dim: self.dim,
             rng: self.rng.state(),
             n_samples: self.n_samples,
-            window: self.window.iter().flatten().copied().collect(),
+            window: self.window.export_rows(),
             trees: self.trees.iter().map(Tree::export).collect(),
         }
     }
@@ -878,7 +861,7 @@ impl MondrianIsolationForest {
                 if state.n_samples != 0 || !state.trees.is_empty() || !state.window.is_empty() {
                     return Err(invalid("learned state without a feature width"));
                 }
-                (Vec::new(), VecDeque::new())
+                (Vec::new(), RingWindow::new(self.window_size.unwrap_or(0)))
             }
             Some(0) => return Err(invalid("points without features")),
             Some(dim) => {
@@ -890,7 +873,7 @@ impl MondrianIsolationForest {
                         if !state.window.is_empty() {
                             return Err(invalid("window points given without window_size"));
                         }
-                        VecDeque::new()
+                        RingWindow::new(0)
                     }
                     Some(limit) => {
                         if state.window.len() % dim != 0 {
@@ -903,7 +886,7 @@ impl MondrianIsolationForest {
                         if rows > limit {
                             return Err(invalid("window exceeds window_size"));
                         }
-                        state.window.chunks(dim).map(<[f64]>::to_vec).collect()
+                        RingWindow::from_flat(limit, dim, state.window.clone())
                     }
                 };
                 let sub = self.subspace_size.min(dim);

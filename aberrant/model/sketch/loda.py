@@ -154,14 +154,22 @@ class LODA(BaseModel):
 
     def __getstate__(self) -> dict[str, Any]:
         """Return parameters and portable state usable by either backend."""
+        if self._rust is not None and self.time_key is None:
+            seen = int(self._rust.n_samples_seen)
+            clock = {
+                "arrival_index": seen,
+                "max_time": seen if seen else float("-inf"),
+            }
+        else:
+            clock = {
+                "arrival_index": self._boundary.clock.arrival_index,
+                "max_time": self._boundary.clock.max_time,
+            }
         return versioned_state(
             {
                 "params": self.get_params(),
                 "schema": self._boundary.schema.names,
-                "clock": {
-                    "arrival_index": self._boundary.clock.arrival_index,
-                    "max_time": self._boundary.clock.max_time,
-                },
+                "clock": clock,
                 "loda": self._export_state(),
             }
         )
@@ -485,6 +493,9 @@ class LODA(BaseModel):
         """Update detector state with one sample."""
         if self._rust is not None:
             if self._boundary.schema.is_established:
+                if self.time_key is None:
+                    self._rust.learn_values(self._boundary.schema.preview_values(x))
+                    return
                 timestamp, values = self._boundary.preview_values(x)
                 self._rust.learn_values(values)
                 self._boundary.clock.commit(timestamp)
@@ -513,8 +524,11 @@ class LODA(BaseModel):
     def score_one(self, x: dict[str, float]) -> float:
         """Compute anomaly score for one sample."""
         if self._rust is not None:
-            _, values = self._boundary.preview_values(x)
-            if not self._boundary.schema.is_established or not self._rust.ready:
+            if self.time_key is None:
+                values = self._boundary.schema.preview_values(x)
+            else:
+                _, values = self._boundary.preview_values(x)
+            if not self._boundary.schema.is_established:
                 return 0.0
             if SCORE_IS_STATE.get():
                 probabilities = np.frombuffer(
@@ -544,11 +558,12 @@ class LODA(BaseModel):
         """
         if self._rust is not None:
             if self._boundary.schema.is_established:
-                _, values = self._boundary.preview_values(x)
+                if self.time_key is None:
+                    values = self._boundary.schema.preview_values(x)
+                else:
+                    _, values = self._boundary.preview_values(x)
                 names = self._boundary.schema.names
                 assert names is not None
-                if not self._rust.ready:
-                    return dict.fromkeys(names, 0.0)
                 shares_list = self._rust.attribute_values(values)
                 return dict(zip(names, shares_list, strict=True))
             event = self._boundary.preview(x)

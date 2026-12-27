@@ -96,6 +96,9 @@ class ScoreCalibrator:
             return "python"
         if getattr(self.method, "_native", True) is None:
             return "python"
+        scores = getattr(self.method, "scores", None)
+        if scores is not None and getattr(scores, "_native", True) is None:
+            return "python"
         return "rust"
 
     @property

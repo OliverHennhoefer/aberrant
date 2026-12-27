@@ -51,15 +51,20 @@ impl fmt::Display for OnlineError {
 
 impl std::error::Error for OnlineError {}
 
-fn events_to_normalize(max_leaf_samples: usize, subsample: f64) -> usize {
-    let mut count = (max_leaf_samples as f64 / subsample).floor() as usize + 1;
-    while (count as f64) * subsample <= (max_leaf_samples as f64) {
-        count += 1;
+fn events_to_normalize(max_leaf_samples: usize, subsample: f64) -> Option<usize> {
+    let limit = max_leaf_samples as f64;
+    let ratio = (limit / subsample).floor();
+    if !ratio.is_finite() || ratio >= usize::MAX as f64 {
+        return None;
     }
-    while count > 1 && ((count - 1) as f64) * subsample > (max_leaf_samples as f64) {
+    let mut count = (ratio as usize).checked_add(1)?;
+    while (count as f64) * subsample <= limit {
+        count = count.checked_add(1)?;
+    }
+    while count > 1 && ((count - 1) as f64) * subsample > limit {
         count -= 1;
     }
-    count
+    Some(count)
 }
 
 fn random_path_length(branching_factor: usize, max_leaf_samples: usize, num_samples: f64) -> f64 {
@@ -735,6 +740,11 @@ impl Tree {
                 _ => Err(invalid("sample_membership must hold 0 or 1")),
             })
             .collect::<Result<_, _>>()?;
+        if tree.sample_membership.iter().filter(|&&m| m).count() != state.data_size {
+            return Err(invalid(
+                "sample_membership count differs from tree data_size",
+            ));
+        }
 
         let n = state.kind.len();
         if state.node_size.len() != n
@@ -767,6 +777,74 @@ impl Tree {
         Ok(tree)
     }
 
+    fn take_bounds(
+        state: &TreeState,
+        pos: &mut usize,
+        dim: usize,
+    ) -> Result<(Vec<f64>, Vec<f64>), OnlineError> {
+        let invalid = OnlineError::InvalidState;
+        let end = pos
+            .checked_add(dim)
+            .ok_or(invalid("bounds array index overflow"))?;
+        if end > state.bounds_min.len() || end > state.bounds_max.len() {
+            return Err(invalid("bounds array is too short"));
+        }
+        let min = state.bounds_min[*pos..end].to_vec();
+        let max = state.bounds_max[*pos..end].to_vec();
+        if min.iter().zip(&max).any(|(lo, hi)| lo > hi) {
+            return Err(invalid("bounds_min exceeds bounds_max"));
+        }
+        *pos = end;
+        Ok((min, max))
+    }
+
+    fn check_branch_sizes(&self) -> Result<(), OnlineError> {
+        let invalid = OnlineError::InvalidState;
+        for node in &self.nodes {
+            if let Node::Branch {
+                data_size,
+                children,
+                ..
+            } = node
+            {
+                let mut sum = 0usize;
+                for &child in children {
+                    sum = sum
+                        .checked_add(self.nodes[child as usize].data_size())
+                        .ok_or(invalid("branch child size sum overflow"))?;
+                }
+                // unlearn_point decrements a branch before descending and returns
+                // without decrementing when an evicted point routes into an
+                // EmptyLeaf created from synthetic samples during split_leaf, so
+                // valid branches satisfy sum(children.data_size) >= branch.data_size.
+                if sum < *data_size {
+                    return Err(invalid("branch data_size exceeds sum of children"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn take_split_values(
+        state: &TreeState,
+        pos: &mut usize,
+        n_splits: usize,
+    ) -> Result<Vec<f64>, OnlineError> {
+        let invalid = OnlineError::InvalidState;
+        let end = pos
+            .checked_add(n_splits)
+            .ok_or(invalid("split_values index overflow"))?;
+        if end > state.split_values.len() {
+            return Err(invalid("split_values array is too short"));
+        }
+        let sv = state.split_values[*pos..end].to_vec();
+        if !sv.is_sorted() {
+            return Err(invalid("branch split_values must be sorted"));
+        }
+        *pos = end;
+        Ok(sv)
+    }
+
     fn import_nodes(
         &mut self,
         dim: usize,
@@ -774,25 +852,16 @@ impl Tree {
         state: &TreeState,
     ) -> Result<(), OnlineError> {
         let invalid = OnlineError::InvalidState;
-        let take_bounds = |pos: &mut usize| -> Result<(Vec<f64>, Vec<f64>), OnlineError> {
-            if *pos + dim > state.bounds_min.len() || *pos + dim > state.bounds_max.len() {
-                return Err(invalid("bounds array is too short"));
-            }
-            let min = state.bounds_min[*pos..*pos + dim].to_vec();
-            let max = state.bounds_max[*pos..*pos + dim].to_vec();
-            *pos += dim;
-            Ok((min, max))
-        };
-        let n = state.kind.len();
         let n_splits = branching_factor - 1;
         let mut split_pos = 0usize;
         let mut bounds_pos = 0usize;
         let mut open: Vec<(u32, usize)> = Vec::new();
-        for i in 0..n {
+        for i in 0..state.kind.len() {
             if i > 0 && open.is_empty() {
                 return Err(invalid("extra nodes after the root finished"));
             }
-            let node_idx = u32::try_from(self.nodes.len()).expect("node index fits u32");
+            let node_idx =
+                u32::try_from(self.nodes.len()).map_err(|_| invalid("node index exceeds u32"))?;
             let is_branch = match state.kind[i] {
                 0 => {
                     if state.has_bounds[i] != 0 || state.node_size[i] != 0 {
@@ -805,10 +874,13 @@ impl Tree {
                     false
                 }
                 1 => {
+                    if state.node_size[i] < 1 {
+                        return Err(invalid("leaf data_size must be >= 1"));
+                    }
                     if state.has_bounds[i] != 1 {
                         return Err(invalid("leaf is missing bounds"));
                     }
-                    let (min, max) = take_bounds(&mut bounds_pos)?;
+                    let (min, max) = Self::take_bounds(state, &mut bounds_pos, dim)?;
                     self.nodes.push(Node::Leaf {
                         data_size: state.node_size[i],
                         depth: state.depth[i],
@@ -819,18 +891,17 @@ impl Tree {
                     false
                 }
                 2 => {
+                    if state.node_size[i] < 1 {
+                        return Err(invalid("branch data_size must be >= 1"));
+                    }
                     let f = usize::try_from(state.feature[i])
                         .ok()
                         .filter(|&f| f < dim)
                         .ok_or(invalid("branch feature out of range"))?;
-                    if split_pos + n_splits > state.split_values.len() {
-                        return Err(invalid("split_values array is too short"));
-                    }
-                    let sv = state.split_values[split_pos..split_pos + n_splits].to_vec();
-                    split_pos += n_splits;
+                    let sv = Self::take_split_values(state, &mut split_pos, n_splits)?;
                     let split_bounds = match state.has_bounds[i] {
                         0 => None,
-                        1 => Some(take_bounds(&mut bounds_pos)?),
+                        1 => Some(Self::take_bounds(state, &mut bounds_pos, dim)?),
                         _ => return Err(invalid("has_bounds must be 0 or 1")),
                     };
                     self.nodes.push(Node::Branch {
@@ -869,6 +940,7 @@ impl Tree {
         {
             return Err(invalid("tree structure or arrays have leftover entries"));
         }
+        self.check_branch_sizes()?;
         if self.nodes[self.root.expect("non-empty") as usize].data_size() != state.data_size {
             return Err(invalid("root data_size differs from tree data_size"));
         }
@@ -929,7 +1001,9 @@ impl OnlineIsolationForest {
                 "subsample must be in (0.0, 1.0]",
             ));
         }
-        if window_size < events_to_normalize(max_leaf_samples, subsample) {
+        if events_to_normalize(max_leaf_samples, subsample)
+            .is_none_or(|required| window_size < required)
+        {
             return Err(OnlineError::InvalidParameter(
                 "window_size is too small for the forest to ever score",
             ));
@@ -1021,7 +1095,7 @@ impl OnlineIsolationForest {
         (
             self.ready(),
             self.data_size,
-            events_to_normalize(self.max_leaf_samples, self.subsample),
+            events_to_normalize(self.max_leaf_samples, self.subsample).unwrap_or(usize::MAX),
         )
     }
 
@@ -1146,7 +1220,11 @@ impl OnlineIsolationForest {
             }
             Some(0) => return Err(invalid("points without features")),
             Some(dim) => {
-                if state.window.len() != state.data_size * dim {
+                let expected_window_len = state
+                    .data_size
+                    .checked_mul(dim)
+                    .ok_or(invalid("window length overflows"))?;
+                if state.window.len() != expected_window_len {
                     return Err(invalid("window length differs from data_size * dim"));
                 }
                 if !state.window.iter().all(|v| v.is_finite()) {
@@ -1254,5 +1332,167 @@ mod tests {
                 Err(OnlineError::InvalidState(_))
             ));
         }
+    }
+
+    #[test]
+    fn events_to_normalize_handles_huge_ratios_without_overflow_or_hang() {
+        assert_eq!(events_to_normalize(usize::MAX, 1.0), None);
+        assert_eq!(events_to_normalize(1, 1e-300), None);
+        assert_eq!(events_to_normalize(1, f64::MIN_POSITIVE), None);
+        assert!(matches!(
+            OnlineIsolationForest::new(1, usize::MAX, TreeType::Fixed, 1.0, 10, 2, 0),
+            Err(OnlineError::InvalidParameter(_))
+        ));
+        assert!(matches!(
+            OnlineIsolationForest::new(1, 1, TreeType::Fixed, 1e-300, 10, 2, 0),
+            Err(OnlineError::InvalidParameter(_))
+        ));
+    }
+
+    #[test]
+    fn hardened_import_rejects_invalid_tree_invariants() {
+        let points = stream(12, 60, 3);
+        let mut forest = OnlineIsolationForest::new(2, 3, TreeType::Fixed, 1.0, 30, 3, 9).unwrap();
+        for p in &points {
+            forest.learn(p).unwrap();
+        }
+        let state = forest.export();
+        let make_target =
+            || OnlineIsolationForest::new(2, 3, TreeType::Fixed, 1.0, 30, 3, 9).unwrap();
+
+        // sample_membership ones count differs from tree.data_size.
+        let mut bad_member = state.clone();
+        bad_member.trees[0].sample_membership[0] = 0;
+        assert!(matches!(
+            make_target().import(&bad_member),
+            Err(OnlineError::InvalidState(_))
+        ));
+
+        // Unsorted split_values on a 3-way branch.
+        let mut bad_splits = state.clone();
+        let sv = &mut bad_splits.trees[0].split_values;
+        let pair_start = (0..sv.len() - 1)
+            .step_by(2)
+            .find(|&i| sv[i] < sv[i + 1])
+            .expect("expected distinct split values");
+        sv.swap(pair_start, pair_start + 1);
+        assert!(matches!(
+            make_target().import(&bad_splits),
+            Err(OnlineError::InvalidState(_))
+        ));
+
+        // Inverted leaf bounds.
+        let mut bad_bounds = state.clone();
+        bad_bounds.trees[0].bounds_min[0] = bad_bounds.trees[0].bounds_max[0] + 1.0;
+        assert!(matches!(
+            make_target().import(&bad_bounds),
+            Err(OnlineError::InvalidState(_))
+        ));
+    }
+
+    #[test]
+    fn hardened_import_checks_node_and_branch_sizes() {
+        // Branch data_size larger than sum of children is impossible and rejected.
+        let mut bad_branch_sum = ForestState {
+            dim: Some(1),
+            data_size: 2,
+            normalization_factor: 0.0,
+            window: vec![0.0, 1.0],
+            trees: vec![TreeState {
+                rng: (1, 1),
+                data_size: 2,
+                depth_limit_population: 2.0,
+                next_node_index: 3,
+                sample_membership: vec![1, 1],
+                kind: vec![2, 1, 0],
+                node_size: vec![2, 1, 0],
+                depth: vec![0, 1, 1],
+                node_index: vec![0, 1, 2],
+                feature: vec![0, -1, -1],
+                split_values: vec![0.5],
+                has_bounds: vec![0, 1, 0],
+                bounds_min: vec![0.0],
+                bounds_max: vec![0.0],
+            }],
+        };
+        let mut tiny = OnlineIsolationForest::new(1, 2, TreeType::Fixed, 1.0, 4, 2, 0).unwrap();
+        assert!(matches!(
+            tiny.import(&bad_branch_sum),
+            Err(OnlineError::InvalidState(_))
+        ));
+
+        // Legitimate unlearning gap (branch.data_size < sum(children.data_size)) is accepted.
+        bad_branch_sum.data_size = 1;
+        bad_branch_sum.window = vec![0.0];
+        let gap_tree = &mut bad_branch_sum.trees[0];
+        gap_tree.data_size = 1;
+        gap_tree.sample_membership = vec![1];
+        gap_tree.kind = vec![2, 1, 1];
+        gap_tree.node_size = vec![1, 1, 1];
+        gap_tree.has_bounds = vec![0, 1, 1];
+        gap_tree.bounds_min = vec![0.0, 0.5];
+        gap_tree.bounds_max = vec![0.0, 0.5];
+        assert!(tiny.import(&bad_branch_sum).is_ok());
+
+        // Leaf with data_size == 0 (using a tiny valid single-leaf state).
+        let mut zero_leaf = ForestState {
+            dim: Some(1),
+            data_size: 1,
+            normalization_factor: 0.0,
+            window: vec![0.0],
+            trees: vec![TreeState {
+                rng: (1, 1),
+                data_size: 1,
+                depth_limit_population: 1.0,
+                next_node_index: 1,
+                sample_membership: vec![1],
+                kind: vec![1],
+                node_size: vec![0],
+                depth: vec![0],
+                node_index: vec![0],
+                feature: vec![-1],
+                split_values: vec![],
+                has_bounds: vec![1],
+                bounds_min: vec![0.0],
+                bounds_max: vec![0.0],
+            }],
+        };
+        assert!(matches!(
+            tiny.import(&zero_leaf),
+            Err(OnlineError::InvalidState(_))
+        ));
+
+        // Branch with data_size == 0.
+        zero_leaf.data_size = 0;
+        zero_leaf.window.clear();
+        let bt = &mut zero_leaf.trees[0];
+        bt.data_size = 0;
+        bt.sample_membership.clear();
+        bt.kind = vec![2, 0, 0];
+        bt.node_size = vec![0, 0, 0];
+        bt.depth = vec![0, 1, 1];
+        bt.node_index = vec![0, 1, 2];
+        bt.feature = vec![0, -1, -1];
+        bt.split_values = vec![0.5];
+        bt.has_bounds = vec![0, 0, 0];
+        bt.bounds_min.clear();
+        bt.bounds_max.clear();
+        assert!(matches!(
+            tiny.import(&zero_leaf),
+            Err(OnlineError::InvalidState(_))
+        ));
+
+        // data_size * dim overflow.
+        let overflow_state = ForestState {
+            dim: Some(usize::MAX / 2 + 1),
+            data_size: 2,
+            normalization_factor: 0.0,
+            window: vec![],
+            trees: vec![],
+        };
+        assert!(matches!(
+            tiny.import(&overflow_state),
+            Err(OnlineError::InvalidState(_))
+        ));
     }
 }

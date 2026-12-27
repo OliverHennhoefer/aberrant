@@ -38,25 +38,15 @@ impl<'a, 'py> Limit<'a, 'py> {
         }
     }
 
-    fn exceeded_by(&self, key: &Bound<'py, PyAny>, value: &Bound<'py, PyAny>) -> PyResult<bool> {
+    fn test(
+        &self,
+        key: &Bound<'py, PyAny>,
+        compare: impl FnOnce(&Bound<'py, PyAny>) -> PyResult<bool>,
+    ) -> PyResult<bool> {
         match self {
             Self::None => Ok(false),
-            Self::Scalar(limit) => value.gt(*limit),
-            Self::Mapping(mapping) => match mapping.get_item(key)? {
-                Some(limit) => value.gt(limit),
-                None => Ok(false),
-            },
-        }
-    }
-
-    fn undercut_by(&self, key: &Bound<'py, PyAny>, value: &Bound<'py, PyAny>) -> PyResult<bool> {
-        match self {
-            Self::None => Ok(false),
-            Self::Scalar(limit) => value.lt(*limit),
-            Self::Mapping(mapping) => match mapping.get_item(key)? {
-                Some(limit) => value.lt(limit),
-                None => Ok(false),
-            },
+            Self::Scalar(value) => compare(value),
+            Self::Mapping(mapping) => mapping.get_item(key)?.as_ref().map_or(Ok(false), compare),
         }
     }
 }
@@ -70,7 +60,9 @@ fn threshold_score<'py>(
     let upper = Limit::from_py(ceiling);
     let lower = Limit::from_py(floor);
     for (key, value) in values {
-        if upper.exceeded_by(&key, &value)? || lower.undercut_by(&key, &value)? {
+        if upper.test(&key, |limit| value.gt(limit))?
+            || lower.test(&key, |limit| value.lt(limit))?
+        {
             return Ok(1.0);
         }
     }

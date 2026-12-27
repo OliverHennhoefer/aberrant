@@ -9,6 +9,15 @@ pub mod trees;
 
 use crate::NumericError;
 
+// Validate once before the first write. Iterator zip would otherwise
+// accept a partial row when these kernels are called directly from Rust.
+fn same_width<const N: usize>(row: &[f64], columns: [&[f64]; N]) -> Result<(), NumericError> {
+    if columns.iter().any(|column| column.len() != row.len()) {
+        return Err(NumericError::Invalid("incompatible array shapes"));
+    }
+    Ok(())
+}
+
 /// Symmetrize one square covariance matrix after its shape has been checked.
 fn symmetrize(matrix: &mut [f64], d: usize) {
     for i in 0..d {

@@ -37,7 +37,18 @@ impl Ratios {
         {
             return Err("invalid Kalman ratio parameters");
         }
+        if variance * f == 0.0 {
+            return Err("float division by zero");
+        }
         let fading_enabled = self.squares.iter().any(|&v| v != 0.);
+        if fading_enabled
+            && self
+                .squares
+                .iter()
+                .any(|&old| !old.is_finite() || old < 0.0)
+        {
+            return Err("invalid squared gradient");
+        }
         let standardized = error * error / (variance * f);
         for i in 0..n {
             let mut gradient = -0.5
@@ -45,9 +56,6 @@ impl Ratios {
             let old = self.squares[i];
             let next = if fading_enabled {
                 let bound = 10. * old.sqrt();
-                if bound.is_nan() {
-                    return Err("invalid squared gradient");
-                }
                 gradient = gradient.clamp(-bound, bound);
                 fading * old + (1. - fading) * (gradient * gradient)
             } else {
@@ -219,5 +227,43 @@ mod tests {
             [4.]
         );
         assert_eq!(scales(vec![0.], &[1.], &[1.], 0., 0.1, 0).unwrap(), [0.1]);
+    }
+    #[test]
+    fn ratios_step_rejects_errors_without_partial_mutation() {
+        for (variance, f) in [(0.0, 1.0), (1.0, 0.0), (1e-200, 1e-200)] {
+            let mut ratios = Ratios {
+                logs: vec![0.25, -0.5],
+                squares: vec![1.0, 2.0],
+            };
+            let before = (ratios.logs.clone(), ratios.squares.clone());
+            assert_eq!(
+                ratios.step(
+                    (&[1.0, 1.0], &[1.0, 1.0]),
+                    (0.5, f, variance),
+                    (0.1, 0.9, -5.0, 5.0)
+                ),
+                Err("float division by zero")
+            );
+            assert_eq!((ratios.logs, ratios.squares), before);
+        }
+        for bad_square in [-1.0, f64::NAN, f64::INFINITY] {
+            let mut ratios = Ratios {
+                logs: vec![0.25, -0.5],
+                squares: vec![1.0, bad_square],
+            };
+            let before_logs = ratios.logs.clone();
+            let before_squares: Vec<u64> = ratios.squares.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(
+                ratios.step(
+                    (&[1.0, 1.0], &[1.0, 1.0]),
+                    (0.5, 2.0, 1.0),
+                    (0.1, 0.9, -5.0, 5.0)
+                ),
+                Err("invalid squared gradient")
+            );
+            assert_eq!(ratios.logs, before_logs);
+            let after_squares: Vec<u64> = ratios.squares.iter().map(|v| v.to_bits()).collect();
+            assert_eq!(after_squares, before_squares);
+        }
     }
 }

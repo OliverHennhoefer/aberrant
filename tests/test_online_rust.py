@@ -6,6 +6,7 @@ import copy
 import pickle
 from unittest import mock
 
+import numpy as np
 import pytest
 
 from aberrant._utils import backend
@@ -241,3 +242,118 @@ def test_import_state_rejects_corrupted_state():
             target = OnlineIsolationForest(**params, backend=b)
             with pytest.raises(ValueError):
                 target._import_state(broken)
+
+
+def test_rust_import_state_rejects_hardened_invariants():
+    events = score_sequences.make_stream(seed=308, n_events=60, n_features=3)
+    params = {
+        "n_trees": 2,
+        "max_leaf_samples": 3,
+        "tree_type": "fixed",
+        "window_size": 30,
+        "branching_factor": 3,
+        "seed": 309,
+    }
+    model = OnlineIsolationForest(**params, backend="rust")
+    for event in events:
+        model.learn_one(event)
+    state = model._export_state()
+
+    def mutate(fn):
+        broken = copy.deepcopy(state)
+        fn(broken)
+        return broken
+
+    # Mismatched sample_membership ones count.
+    bad_member = mutate(
+        lambda s: s["trees"][0].update(
+            sample_membership=b"\x00" + s["trees"][0]["sample_membership"][1:]
+        )
+    )
+    # Unsorted split_values.
+    splits = np.frombuffer(state["trees"][0]["split_values"], dtype="<f8").copy()
+    pair = next(i for i in range(0, splits.size - 1, 2) if splits[i] < splits[i + 1])
+    splits[pair], splits[pair + 1] = splits[pair + 1], splits[pair]
+    bad_splits = mutate(lambda s: s["trees"][0].update(split_values=splits.tobytes()))
+    # Inverted bounds.
+    bmin = np.frombuffer(state["trees"][0]["bounds_min"], dtype="<f8").copy()
+    bmax = np.frombuffer(state["trees"][0]["bounds_max"], dtype="<f8")
+    bmin[0] = bmax[0] + 1.0
+    bad_bounds = mutate(lambda s: s["trees"][0].update(bounds_min=bmin.tobytes()))
+    # Branch size larger than sum of children is rejected.
+    bad_branch_sum = {
+        "dim": 1,
+        "data_size": 2,
+        "normalization_factor": 0.0,
+        "window": np.array([0.0, 1.0], dtype="<f8").tobytes(),
+        "trees": [
+            {
+                "rng": (1, 1),
+                "data_size": 2,
+                "depth_limit_population": 2.0,
+                "next_node_index": 3,
+                "sample_membership": b"\x01\x01",
+                "kind": b"\x02\x01\x00",
+                "node_size": np.array([2, 1, 0], dtype="<i8").tobytes(),
+                "depth": np.array([0, 1, 1], dtype="<i8").tobytes(),
+                "node_index": np.array([0, 1, 2], dtype="<i8").tobytes(),
+                "feature": np.array([0, -1, -1], dtype="<i8").tobytes(),
+                "split_values": np.array([0.5], dtype="<f8").tobytes(),
+                "has_bounds": b"\x00\x01\x00",
+                "bounds_min": np.array([0.0], dtype="<f8").tobytes(),
+                "bounds_max": np.array([0.0], dtype="<f8").tobytes(),
+            }
+        ],
+    }
+    # Legitimate unlearning gap (branch.data_size < sum(children.data_size)).
+    gap_branch = copy.deepcopy(bad_branch_sum)
+    gap_branch["data_size"] = 1
+    gap_branch["window"] = np.array([0.0], dtype="<f8").tobytes()
+    gap_branch["trees"][0].update(
+        data_size=1,
+        sample_membership=b"\x01",
+        kind=b"\x02\x01\x01",
+        node_size=np.array([1, 1, 1], dtype="<i8").tobytes(),
+        has_bounds=b"\x00\x01\x01",
+        bounds_min=np.array([0.0, 0.5], dtype="<f8").tobytes(),
+        bounds_max=np.array([0.0, 0.5], dtype="<f8").tobytes(),
+    )
+    # Leaf with data_size == 0.
+    zero_leaf = {
+        "dim": 1,
+        "data_size": 1,
+        "normalization_factor": 0.0,
+        "window": np.array([0.0], dtype="<f8").tobytes(),
+        "trees": [
+            {
+                "rng": (1, 1),
+                "data_size": 1,
+                "depth_limit_population": 1.0,
+                "next_node_index": 1,
+                "sample_membership": b"\x01",
+                "kind": b"\x01",
+                "node_size": np.array([0], dtype="<i8").tobytes(),
+                "depth": np.array([0], dtype="<i8").tobytes(),
+                "node_index": np.array([0], dtype="<i8").tobytes(),
+                "feature": np.array([-1], dtype="<i8").tobytes(),
+                "split_values": b"",
+                "has_bounds": b"\x01",
+                "bounds_min": np.array([0.0], dtype="<f8").tobytes(),
+                "bounds_max": np.array([0.0], dtype="<f8").tobytes(),
+            }
+        ],
+    }
+
+    for broken in (bad_member, bad_splits, bad_bounds):
+        target = OnlineIsolationForest(**params, backend="rust")
+        with pytest.raises(ValueError):
+            target._import_state(broken)
+
+    tiny = OnlineIsolationForest(
+        n_trees=1, max_leaf_samples=2, tree_type="fixed", window_size=4, backend="rust"
+    )
+    with pytest.raises(ValueError):
+        tiny._import_state(bad_branch_sum)
+    tiny._import_state(gap_branch)
+    with pytest.raises(ValueError):
+        tiny._import_state(zero_leaf)

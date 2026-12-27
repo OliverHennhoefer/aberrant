@@ -2,13 +2,14 @@
 //! both tails. Query rows retain the digest's zero padding because its
 //! length determines the order of the pairwise reduction.
 
-use crate::reduction::array_sum;
+use crate::reduction::{array_sum, map_sum};
 
 /// One sorted reference column per feature. The caller retains arrival
 /// order for expiration, moment refreshes and portable checkpoints.
 #[derive(Debug)]
 pub struct WindowRanks {
     rows: Vec<Vec<f64>>,
+    removals: Vec<usize>,
 }
 
 impl WindowRanks {
@@ -24,7 +25,8 @@ impl WindowRanks {
         {
             return Err("invalid sorted window");
         }
-        Ok(Self { rows })
+        let removals = Vec::with_capacity(rows.len());
+        Ok(Self { rows, removals })
     }
 
     /// The occupied values in each column.
@@ -42,21 +44,54 @@ impl WindowRanks {
             return Err("invalid window sample");
         }
         if let Some(leaving) = old {
-            if leaving.len() != values.len()
-                || self
-                    .rows
-                    .iter()
-                    .zip(leaving)
-                    .any(|(row, v)| row.get(row.partition_point(|x| x < v)) != Some(v))
-            {
+            if leaving.len() != values.len() {
                 return Err("expired sample missing from window");
             }
-        }
-        for (i, (row, &value)) in self.rows.iter_mut().zip(values).enumerate() {
-            if let Some(leaving) = old {
-                row.remove(row.partition_point(|&x| x < leaving[i]));
+            self.removals.clear();
+            for (row, v) in self.rows.iter().zip(leaving) {
+                let removal = row.partition_point(|x| x < v);
+                if row.get(removal) != Some(v) {
+                    return Err("expired sample missing from window");
+                }
+                self.removals.push(removal);
             }
-            row.insert(row.partition_point(|&x| x < value), value);
+            for ((row, &removal), &value) in self.rows.iter_mut().zip(&self.removals).zip(values) {
+                let insertion = row.partition_point(|&x| x < value);
+                if insertion <= removal {
+                    row.copy_within(insertion..removal, insertion + 1);
+                    row[insertion] = value;
+                } else {
+                    row.copy_within(removal + 1..insertion, removal);
+                    row[insertion - 1] = value;
+                }
+            }
+        } else {
+            for (row, &value) in self.rows.iter_mut().zip(values) {
+                row.insert(row.partition_point(|&x| x < value), value);
+            }
+        }
+        Ok(())
+    }
+
+    /// Write counts at most and at least the candidate, including ties.
+    ///
+    /// # Errors
+    /// The query and output slices must have one value per column.
+    pub fn masses_into(
+        &self,
+        x: &[f64],
+        left: &mut [f64],
+        right: &mut [f64],
+    ) -> Result<(), &'static str> {
+        let n = self.rows.len();
+        if x.len() != n || left.len() != n || right.len() != n {
+            return Err("incompatible tail query");
+        }
+        for (((row, &value), l), r) in self.rows.iter().zip(x).zip(left).zip(right) {
+            let below = row.partition_point(|&v| v < value);
+            let at_most = below + row[below..].partition_point(|&v| v <= value);
+            *l = at_most as f64;
+            *r = (row.len() - below) as f64;
         }
         Ok(())
     }
@@ -66,19 +101,14 @@ impl WindowRanks {
     /// # Errors
     /// The query must have one value per column.
     pub fn masses(&self, x: &[f64]) -> Result<(Vec<f64>, Vec<f64>), &'static str> {
-        if x.len() != self.rows.len() {
+        let n = self.rows.len();
+        if x.len() != n {
             return Err("incompatible tail query");
         }
-        Ok(self
-            .rows
-            .iter()
-            .zip(x)
-            .map(|(row, &value)| {
-                let at_most = row.partition_point(|&v| v <= value);
-                let below = row.partition_point(|&v| v < value);
-                (at_most as f64, (row.len() - below) as f64)
-            })
-            .unzip())
+        let mut left = vec![0.0; n];
+        let mut right = vec![0.0; n];
+        self.masses_into(x, &mut left, &mut right)?;
+        Ok((left, right))
     }
 }
 
@@ -248,6 +278,102 @@ impl Interval {
     }
 }
 
+fn sum_pair_row(items: &[Interval], start: usize, end: usize, x: f64) -> (f64, f64) {
+    if start >= items.len() {
+        return (0.0, 0.0);
+    }
+    let n = end - start;
+    if n < 8 {
+        let mut left = 0.0;
+        let mut right = 0.0;
+        for item in items.iter().take(end).skip(start) {
+            let (l, r) = item.masses(x);
+            left += l;
+            right += r;
+        }
+        return (left, right);
+    }
+    pairwise_pair(items, start, end, x)
+}
+
+fn pairwise_pair(items: &[Interval], start: usize, end: usize, x: f64) -> (f64, f64) {
+    if start >= items.len() {
+        return (0.0, 0.0);
+    }
+    let n = end - start;
+    if n > 128 {
+        let mid = start + ((n / 2) & !7);
+        let (l0, r0) = pairwise_pair(items, start, mid, x);
+        let (l1, r1) = pairwise_pair(items, mid, end, x);
+        return (l0 + l1, r0 + r1);
+    }
+    let mut partial_l = [-0.0; 8];
+    let mut partial_r = [-0.0; 8];
+    let full_end = start + (n & !7);
+    let mut idx = start;
+    while idx < full_end && idx + 8 <= items.len() {
+        for lane in 0..8 {
+            let (l, r) = items[idx + lane].masses(x);
+            partial_l[lane] += l;
+            partial_r[lane] += r;
+        }
+        idx += 8;
+    }
+    if idx < full_end {
+        for lane in 0..8 {
+            if let Some(item) = items.get(idx + lane) {
+                let (l, r) = item.masses(x);
+                partial_l[lane] += l;
+                partial_r[lane] += r;
+            } else {
+                partial_l[lane] += 0.0;
+                partial_r[lane] += 0.0;
+            }
+        }
+        idx += 8;
+    }
+    if idx < full_end {
+        for lane in 0..8 {
+            partial_l[lane] += 0.0;
+            partial_r[lane] += 0.0;
+        }
+    }
+    let mut left = (partial_l[0] + partial_l[1]) + (partial_l[2] + partial_l[3]);
+    left += (partial_l[4] + partial_l[5]) + (partial_l[6] + partial_l[7]);
+    let mut right = (partial_r[0] + partial_r[1]) + (partial_r[2] + partial_r[3]);
+    right += (partial_r[4] + partial_r[5]) + (partial_r[6] + partial_r[7]);
+    for item in items.iter().take(end).skip(full_end) {
+        let (l, r) = item.masses(x);
+        left += l;
+        right += r;
+    }
+    if end > full_end.max(items.len()) {
+        left += 0.0;
+        right += 0.0;
+    }
+    (left, right)
+}
+
+fn padded_pair_sum(items: &[Interval], width: usize, x: f64, block: usize) -> (f64, f64) {
+    if width == 0 {
+        return (0.0, 0.0);
+    }
+    if block != 0 && block < width {
+        let mut left = 0.0;
+        let mut right = 0.0;
+        let mut start = 0;
+        while start < width {
+            let end = (start + block).min(width);
+            let (l, r) = sum_pair_row(items, start, end, x);
+            left += l;
+            right += r;
+            start = end;
+        }
+        return (left, right);
+    }
+    sum_pair_row(items, 0, width, x)
+}
+
 /// Precomputed endpoint atoms and interior intervals for a sketch query.
 #[derive(Debug)]
 pub struct DigestIndex {
@@ -272,30 +398,54 @@ impl DigestIndex {
         Self { features, width }
     }
 
+    /// Number of indexed features.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.features.len()
+    }
+
+    /// Whether the index has no features.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.features.is_empty()
+    }
+
+    /// Write tail masses of the compressed portion into caller buffers,
+    /// before the pending buffer and common weight normalization.
+    ///
+    /// # Errors
+    /// Reject a query or output slices with a mismatched feature count.
+    pub fn masses_into(
+        &self,
+        x: &[f64],
+        left: &mut [f64],
+        right: &mut [f64],
+        block: usize,
+    ) -> Result<(), &'static str> {
+        let n = self.features.len();
+        if x.len() != n || left.len() != n || right.len() != n {
+            return Err("incompatible tail query");
+        }
+        for (((items, &value), l), r) in self.features.iter().zip(x).zip(left).zip(right) {
+            (*l, *r) = padded_pair_sum(items, self.width, value, block);
+        }
+        Ok(())
+    }
+
     /// Tail masses of the compressed portion, before the pending buffer
     /// and common weight normalization.
     ///
     /// # Errors
     /// Reject a query with a mismatched feature count.
     pub fn masses(&self, x: &[f64], block: usize) -> Result<(Vec<f64>, Vec<f64>), &'static str> {
-        if self.features.len() != x.len() {
+        let n = self.features.len();
+        if n != x.len() {
             return Err("incompatible tail query");
         }
-        let mut left = vec![0.0; self.width];
-        let mut right = vec![0.0; self.width];
-        Ok(self
-            .features
-            .iter()
-            .zip(x)
-            .map(|(items, &value)| {
-                for (i, &item) in items.iter().enumerate() {
-                    (left[i], right[i]) = item.masses(value);
-                }
-                left[items.len()..].fill(0.0);
-                right[items.len()..].fill(0.0);
-                (array_sum(&left, block), array_sum(&right, block))
-            })
-            .unzip())
+        let mut left = vec![0.0; n];
+        let mut right = vec![0.0; n];
+        self.masses_into(x, &mut left, &mut right, block)?;
+        Ok((left, right))
     }
 }
 
@@ -347,49 +497,117 @@ pub enum Aggregation {
     Copod,
 }
 
+fn reduce_terms(n: usize, block: usize, term: impl Fn(usize) -> f64) -> f64 {
+    if n < 8 {
+        return (0..n).map(term).sum();
+    }
+    if n <= 128 {
+        let mut buf = [0.0; 128];
+        for (i, slot) in buf[..n].iter_mut().enumerate() {
+            *slot = term(i);
+        }
+        return array_sum(&buf[..n], block);
+    }
+    let buf: Vec<f64> = (0..n).map(term).collect();
+    array_sum(&buf, block)
+}
+
+/// Aggregate negative log tails, optionally writing individual feature terms.
+///
+/// # Errors
+/// Both tails, the skew signs, and any output slice must have the same feature count.
+pub fn aggregate_into(
+    left: &[f64],
+    right: &[f64],
+    signs: &[f64],
+    mode: Aggregation,
+    block: usize,
+    terms: Option<&mut [f64]>,
+) -> Result<f64, &'static str> {
+    let n = left.len();
+    if n != right.len() || n != signs.len() || terms.as_ref().is_some_and(|out| out.len() != n) {
+        return Err("incompatible tail vectors");
+    }
+    let term_at = |i: usize| {
+        let nl = -left[i];
+        let nr = -right[i];
+        let sign = signs[i];
+        let skewed = if sign < 0.0 {
+            nl
+        } else if mode == Aggregation::Paper || sign > 0.0 {
+            nr
+        } else {
+            nl + nr
+        };
+        let maximum = |a: f64, b: f64| if a.is_nan() || a > b { a } else { b };
+        match mode {
+            Aggregation::Paper => skewed,
+            Aggregation::Ecod => maximum(skewed, maximum(nl, nr)),
+            Aggregation::Copod => maximum(skewed, 0.5 * (nl + nr)),
+        }
+    };
+    if mode != Aggregation::Paper {
+        if let Some(out) = terms {
+            for (i, slot) in out.iter_mut().enumerate() {
+                *slot = term_at(i);
+            }
+            return Ok(array_sum(out, block));
+        }
+        return Ok(reduce_terms(n, block, term_at));
+    }
+    let left_total = map_sum(left, block, |x| -x);
+    let right_total = map_sum(right, block, |x| -x);
+    let skew_total = reduce_terms(n, block, term_at);
+    let mut best = (0, left_total);
+    for (candidate, total) in [(1, right_total), (2, skew_total)] {
+        if !best.1.is_nan() && (total.is_nan() || total > best.1) {
+            best = (candidate, total);
+        }
+    }
+    if let Some(out) = terms {
+        match best.0 {
+            0 => {
+                for (slot, &l) in out.iter_mut().zip(left) {
+                    *slot = -l;
+                }
+            }
+            1 => {
+                for (slot, &r) in out.iter_mut().zip(right) {
+                    *slot = -r;
+                }
+            }
+            _ => {
+                for (i, slot) in out.iter_mut().enumerate() {
+                    *slot = term_at(i);
+                }
+            }
+        }
+    }
+    Ok(best.1)
+}
+
 /// Aggregate negative log tails and return the individual feature terms.
 ///
 /// # Errors
 /// Both tails and the skew signs must have the same feature count.
+#[allow(
+    clippy::needless_pass_by_value,
+    reason = "preserve existing public signature while delegating to aggregate_into"
+)]
 pub fn aggregate(
-    mut left: Vec<f64>,
-    mut right: Vec<f64>,
+    left: Vec<f64>,
+    right: Vec<f64>,
     signs: &[f64],
     mode: Aggregation,
     block: usize,
 ) -> Result<(f64, Vec<f64>), &'static str> {
-    if left.len() != right.len() || left.len() != signs.len() {
+    let n = left.len();
+    if n != right.len() || n != signs.len() {
         return Err("incompatible tail vectors");
     }
-    let mut terms = Vec::with_capacity(left.len());
-    for ((l, r), &sign) in left.iter_mut().zip(&mut right).zip(signs) {
-        *l = -*l;
-        *r = -*r;
-        let skewed = if sign < 0.0 {
-            *l
-        } else if mode == Aggregation::Paper || sign > 0.0 {
-            *r
-        } else {
-            *l + *r
-        };
-        let maximum = |a: f64, b: f64| if a.is_nan() || a > b { a } else { b };
-        terms.push(match mode {
-            Aggregation::Paper => skewed,
-            Aggregation::Ecod => maximum(skewed, maximum(*l, *r)),
-            Aggregation::Copod => maximum(skewed, 0.5 * (*l + *r)),
-        });
-    }
-    if mode != Aggregation::Paper {
-        return Ok((array_sum(&terms, block), terms));
-    }
-    let mut best = (array_sum(&left, block), left);
-    for candidate in [right, terms] {
-        let total = array_sum(&candidate, block);
-        if !best.0.is_nan() && (total.is_nan() || total > best.0) {
-            best = (total, candidate);
-        }
-    }
-    Ok(best)
+    let mut terms = vec![0.0; n];
+    let score = aggregate_into(&left, &right, signs, mode, block, Some(&mut terms))?;
+    Ok((score, terms))
 }
 
 #[cfg(test)]
@@ -403,8 +621,17 @@ mod tests {
             (vec![3., 2.], vec![2., 1.])
         );
         assert!(window.learn(&[0., 3.], Some(&[0., 4.])).is_err());
+        assert_eq!(window.rows(), &[vec![0., 1., 1.], vec![2., 3., 5.]]);
         window.learn(&[2., 3.], Some(&[0., 5.])).unwrap();
         assert_eq!(window.rows(), &[vec![1., 1., 2.], vec![2., 3., 3.]]);
+        window.learn(&[0., 6.], Some(&[2., 2.])).unwrap();
+        assert_eq!(window.rows(), &[vec![0., 1., 1.], vec![3., 3., 6.]]);
+        let mut left = [0.0; 2];
+        let mut right = [0.0; 2];
+        window
+            .masses_into(&[1., 3.], &mut left, &mut right)
+            .unwrap();
+        assert_eq!((left, right), ([3., 2.], [2., 3.]));
     }
 
     #[test]
@@ -413,6 +640,33 @@ mod tests {
         assert_eq!(index.masses(&[0.], 0).unwrap(), (vec![1.], vec![4.]));
         assert_eq!(index.masses(&[1.], 0).unwrap(), (vec![2.], vec![2.]));
         assert_eq!(index.masses(&[2.], 0).unwrap(), (vec![4.], vec![1.]));
+    }
+
+    #[test]
+    fn padded_pair_sum_matches_array_sum() {
+        let large = 2_f64.powi(54);
+        let pattern = [large, 1., 1., -large, 1., 1., 1.];
+        for width in [0, 1, 7, 8, 9, 128, 129, 257] {
+            for len in [0, 1, 7, 8, 15, width].into_iter().filter(|&l| l <= width) {
+                let items: Vec<Interval> = (0..len)
+                    .map(|i| {
+                        let w = pattern[i % pattern.len()].abs();
+                        Interval::from(Centroid::from([0., w, 0., 0., w, 0., 0.]))
+                    })
+                    .collect();
+                let mut padded_l = vec![0.0; width];
+                let mut padded_r = vec![0.0; width];
+                for (i, item) in items.iter().enumerate() {
+                    (padded_l[i], padded_r[i]) = item.masses(0.0);
+                }
+                for block in [0, 16, 64] {
+                    let expected = (array_sum(&padded_l, block), array_sum(&padded_r, block));
+                    let actual = padded_pair_sum(&items, width, 0.0, block);
+                    assert_eq!(actual.0.to_bits(), expected.0.to_bits());
+                    assert_eq!(actual.1.to_bits(), expected.1.to_bits());
+                }
+            }
+        }
     }
 
     #[test]
@@ -426,5 +680,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!((score, terms), (3., vec![2., 1.]));
+        let score_only = aggregate_into(
+            &[-2., -1.],
+            &[-1., -2.],
+            &[0., 0.],
+            Aggregation::Paper,
+            0,
+            None,
+        )
+        .unwrap();
+        assert_eq!(score_only, 3.);
     }
 }

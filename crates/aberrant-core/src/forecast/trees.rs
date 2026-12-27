@@ -31,13 +31,39 @@ pub fn record(
         return Err(NumericError::Invalid("invalid histogram"));
     }
     let mass = weight * target;
+    let bins_f = bins as f64;
     for i in 0..rows {
         let v = x[i];
-        let position = (v - low[i]) / width[i] * bins as f64;
+        let position = (v - low[i]) / width[i] * bins_f;
         if position.is_nan() {
             return Err(NumericError::Invalid("invalid bin position"));
         }
-        if position < 0. || position > bins as f64 {
+        if (position < 0. || position > bins_f) && !(outside[i] + weight).is_finite() {
+            return Err(NumericError::Overflow(
+                "Regression arithmetic exceeds the float range",
+            ));
+        }
+        let bin = (position.floor() as usize).min(bins - 1);
+        let increments = [
+            weight,
+            mass,
+            mass * target,
+            weight * v,
+            weight * v * v,
+            mass * v,
+        ];
+        for (plane, increment) in stats.chunks_exact(stride).zip(increments) {
+            if !(plane[i * bins + bin] + increment).is_finite() {
+                return Err(NumericError::Overflow(
+                    "Regression arithmetic exceeds the float range",
+                ));
+            }
+        }
+    }
+    for i in 0..rows {
+        let v = x[i];
+        let position = (v - low[i]) / width[i] * bins_f;
+        if position < 0. || position > bins_f {
             outside[i] += weight;
         }
         let bin = (position.floor() as usize).min(bins - 1);
@@ -50,13 +76,7 @@ pub fn record(
             mass * v,
         ];
         for (plane, increment) in stats.chunks_exact_mut(stride).zip(increments) {
-            let slot = &mut plane[i * bins + bin];
-            *slot += increment;
-            if !slot.is_finite() {
-                return Err(NumericError::Overflow(
-                    "Regression arithmetic exceeds the float range",
-                ));
-            }
+            plane[i * bins + bin] += increment;
         }
     }
     Ok(())
@@ -191,5 +211,55 @@ mod tests {
             .unwrap();
         assert_eq!((selected.row, selected.bin), (0, 0));
         assert_eq!(selected.right, [1., 1., 1.]);
+    }
+
+    #[test]
+    fn record_rejects_invalid_position_or_overflow_without_partial_mutation() {
+        // Row 0 is valid and outside the grid; row 1 has a NaN bin position.
+        let mut stats = vec![1.0; 12];
+        let mut outside = [2.0, 3.0];
+        let err = record(
+            &mut stats,
+            &mut outside,
+            (&[-1.0, 0.0], &[0.0, 0.0], &[1.0, 0.0]),
+            2,
+            1.0,
+            2.0,
+        );
+        assert_eq!(err, Err(NumericError::Invalid("invalid bin position")));
+        assert_eq!(stats, vec![1.0; 12]);
+        assert_eq!(outside, [2.0, 3.0]);
+
+        // Row 0 is valid and outside the grid; row 1 overflows stats.
+        let mut stats = vec![0.0; 12];
+        stats[2] = f64::MAX; // plane 0, row 1, bin 0
+        let mut outside = [2.0, 3.0];
+        let before_stats = stats.clone();
+        let err = record(
+            &mut stats,
+            &mut outside,
+            (&[-1.0, 0.1], &[0.0, 0.0], &[1.0, 1.0]),
+            2,
+            f64::MAX,
+            0.0,
+        );
+        assert!(matches!(err, Err(NumericError::Overflow(_))));
+        assert_eq!(stats, before_stats);
+        assert_eq!(outside, [2.0, 3.0]);
+
+        // Row 0 is valid and outside the grid; row 1 overflows outside counter.
+        let mut stats = vec![0.0; 12];
+        let mut outside = [2.0, f64::MAX];
+        let err = record(
+            &mut stats,
+            &mut outside,
+            (&[-1.0, -1.0], &[0.0, 0.0], &[1.0, 1.0]),
+            2,
+            f64::MAX,
+            0.0,
+        );
+        assert!(matches!(err, Err(NumericError::Overflow(_))));
+        assert_eq!(stats, vec![0.0; 12]);
+        assert_eq!(outside, [2.0, f64::MAX]);
     }
 }

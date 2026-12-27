@@ -57,19 +57,27 @@ impl Observations {
 /// Arrival-order Welford moments for the empirical prior. The Python
 /// caller handles empty windows and singletons using their original rule.
 #[must_use]
-pub fn moments(scores: &[f64]) -> Option<(f64, f64)> {
-    if scores.len() < 2 {
+pub fn moments_iter(scores: impl ExactSizeIterator<Item = f64>) -> Option<(f64, f64)> {
+    let count = scores.len();
+    if count < 2 {
         return None;
     }
     let mut mean = 0.;
     let mut sum = 0.;
-    for (i, &score) in scores.iter().enumerate() {
+    for (i, score) in scores.enumerate() {
         let delta = score - mean;
         mean += delta / (i + 1) as f64;
         sum += delta * (score - mean);
     }
-    let variance = sum / (scores.len() - 1) as f64;
+    let variance = sum / (count - 1) as f64;
     (mean.is_finite() && variance.is_finite()).then_some((mean, variance.max(1e-12)))
+}
+
+/// Arrival-order Welford moments for the empirical prior. The Python
+/// caller handles empty windows and singletons using their original rule.
+#[must_use]
+pub fn moments(scores: &[f64]) -> Option<(f64, f64)> {
+    moments_iter(scores.iter().copied())
 }
 
 /// One candidate run, identified by its position in the previous list.
@@ -232,11 +240,15 @@ impl Weighted {
         for (_, age) in self.items() {
             let value = coefficient * decay.get(age).ok_or("missing decay value")?;
             let next = mass + value;
-            correction += if mass.abs() >= value.abs() {
-                (mass - next) + value
+            if next.is_finite() {
+                correction += if mass.abs() >= value.abs() {
+                    (mass - next) + value
+                } else {
+                    (value - next) + mass
+                };
             } else {
-                (value - next) + mass
-            };
+                correction = 0.0;
+            }
             mass = next;
         }
         let prior = (1. - (mass + correction)).max(0.);
@@ -269,7 +281,12 @@ impl Weighted {
             }
         }
         Ok(if span > 0. && prior > 0. {
-            low + span * ((target - cumulative) / prior).clamp(0., 1.)
+            #[allow(
+                clippy::manual_clamp,
+                reason = "a NaN residual fraction must become zero"
+            )]
+            let fraction = ((target - cumulative) / prior).max(0.).min(1.);
+            low + span * fraction
         } else {
             high
         })
@@ -306,10 +323,41 @@ mod tests {
     #[test]
     fn tail_moments_and_uniform_prior() {
         assert_eq!(moments(&[0., 2., 4.]), Some((2., 4.)));
+        assert_eq!(moments_iter([0., 2., 4.].into_iter()), Some((2., 4.)));
         let mut history = Weighted::new(4).unwrap();
         history.push(1.).unwrap();
         history.push(3.).unwrap();
         assert_eq!(history.belief(&[1., 0.5], 0., 1., 3., 0.5).unwrap(), 2.);
         assert!(history.belief(&[1.], 0., 1., 3., 0.5).is_err());
+    }
+
+    #[test]
+    fn belief_overflow_and_nan_fallback_match_python() {
+        let mut history = Weighted::new(2).unwrap();
+        history.push(1.).unwrap();
+        history.push(3.).unwrap();
+        // Negative overflow resets Neumaier correction to 0.0 instead of NaN,
+        // keeping prior = +inf (without the guard prior would be 0.0 and return 3.0).
+        assert_eq!(history.belief(&[1., 1.], -1e308, 1., 3., 0.5).unwrap(), 1.);
+        // Positive overflow keeps mass = +inf (not NaN) and prior = 0.0.
+        assert_eq!(history.belief(&[1., 1.], 1e308, 1., 3., 0.5).unwrap(), 1.);
+        // A NaN residual fraction maps to 0.0 (returning `low`), not NaN.
+        assert_eq!(history.belief(&[1., 1.], 0., 1., 3., f64::NAN).unwrap(), 1.);
+        // Negative overflow gives prior = +inf; at score=3.0, cumulative + term = +inf >= +inf,
+        // and ((inf - (-1e308)) / inf).min(1.) = NaN.min(1.) = 1.0 -> `high` (matching Python).
+        assert_eq!(
+            history
+                .belief(&[1., 1.], -1e308, 1., 3., f64::INFINITY)
+                .unwrap(),
+            3.
+        );
+        // Positive infinity coefficient gives prior = 0.0 and cumulative = +inf at
+        // the first score, so cumulative + term >= +inf returns 1.0 (matching Python).
+        assert_eq!(
+            history
+                .belief(&[1., 1.], f64::INFINITY, 1., 3., f64::INFINITY)
+                .unwrap(),
+            1.
+        );
     }
 }
