@@ -16,6 +16,7 @@ pub mod forest;
 pub mod graph;
 mod reduction;
 pub mod rng;
+mod score_cache;
 pub mod sequence;
 pub mod sketch;
 pub mod stats;

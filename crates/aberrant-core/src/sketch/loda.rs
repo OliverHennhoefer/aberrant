@@ -7,6 +7,7 @@
 
 use crate::reduction::{indexed_sum, map_sum};
 use crate::rng::Rng;
+use crate::score_cache::ScoreCache;
 use std::fmt;
 
 const CONSTANT_RANGE: f64 = 1e-12;
@@ -101,6 +102,7 @@ pub struct Loda {
     projection_matrix: Vec<f64>,
     /// Sparse non-zero entries per projection for fast O(sqrt(d)) projection.
     sparse_rows: Vec<SparseRow>,
+    scored: ScoreCache<usize>,
     /// Warm-up projected samples stored row-major (`rows * n_projections`).
     warmup_buffer: Vec<f64>,
     /// Bin edges `(n_projections, n_bins + 1)`.
@@ -168,6 +170,7 @@ impl Loda {
             dim: None,
             projection_matrix: Vec::new(),
             sparse_rows: Vec::new(),
+            scored: ScoreCache::default(),
             warmup_buffer: Vec::new(),
             bin_edges: Vec::new(),
             bin_counts: Vec::new(),
@@ -235,6 +238,7 @@ impl Loda {
     pub fn reset(&mut self, seed: u64) {
         self.rng = Rng::new(seed);
         self.dim = None;
+        self.scored = ScoreCache::default();
         self.projection_matrix.clear();
         self.sparse_rows.clear();
         self.warmup_buffer.clear();
@@ -265,17 +269,16 @@ impl Loda {
 
     fn rebuild_sparse_rows(&mut self, dim: usize) {
         self.sparse_rows.clear();
-        self.sparse_rows.reserve(self.n_projections);
-        for p in 0..self.n_projections {
-            let row = &self.projection_matrix[p * dim..(p + 1) * dim];
-            let mut entries = Vec::new();
-            for (feat, &w) in row.iter().enumerate() {
-                if w != 0.0 {
-                    entries.push((feat, w));
-                }
-            }
-            self.sparse_rows.push(SparseRow { entries });
-        }
+        self.sparse_rows
+            .extend(self.projection_matrix.chunks_exact(dim).map(|row| {
+                let entries = row
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .filter(|&(_, w)| w != 0.0)
+                    .collect();
+                SparseRow { entries }
+            }));
     }
 
     fn initialize_projection_matrix(&mut self, dim: usize) {
@@ -305,7 +308,7 @@ impl Loda {
     fn bin_index(&self, projection: usize, value: f64) -> usize {
         let start = projection * (self.n_bins + 1);
         let inner = &self.bin_edges[start + 1..start + self.n_bins];
-        inner.partition_point(|&edge| edge <= value)
+        projection * self.n_bins + inner.partition_point(|&edge| edge <= value)
     }
 
     fn fit_histograms_from_buffer(&mut self) {
@@ -351,12 +354,20 @@ impl Loda {
         for row in self.warmup_buffer.chunks_exact(np) {
             for (p, &val) in row.iter().enumerate() {
                 let b = self.bin_index(p, val);
-                self.bin_counts[p * nb + b] += 1.0;
+                self.bin_counts[b] += 1.0;
             }
         }
         self.bin_totals = vec![n_rows as f64; np];
         self.warmup_buffer = Vec::new();
         self.ready = true;
+    }
+
+    fn bins(&self, values: &[f64]) -> Vec<usize> {
+        self.sparse_rows
+            .iter()
+            .enumerate()
+            .map(|(p, row)| self.bin_index(p, row.project(values)))
+            .collect()
     }
 
     fn update_histograms(&mut self, values: &[f64]) {
@@ -369,11 +380,13 @@ impl Loda {
                 *t *= decay;
             }
         }
-        let nb = self.n_bins;
-        for (p, row) in self.sparse_rows.iter().enumerate() {
-            let b = self.bin_index(p, row.project(values));
-            self.bin_counts[p * nb + b] += 1.0;
-            self.bin_totals[p] += 1.0;
+        let bins = self
+            .scored
+            .take(values)
+            .unwrap_or_else(|| self.bins(values));
+        for (b, total) in bins.into_iter().zip(&mut self.bin_totals) {
+            self.bin_counts[b] += 1.0;
+            *total += 1.0;
         }
     }
 
@@ -403,20 +416,23 @@ impl Loda {
     ///
     /// Returns [`LodaError`] if `values` is empty, non-finite, or mismatched in width.
     pub fn score(&self, values: &[f64]) -> Result<f64, LodaError> {
-        self.validate_values(values)?;
-        if !self.ready {
-            return Ok(0.0);
-        }
-        let pseudo = self.pseudocount;
-        let nb = self.n_bins;
-        let pseudo_bins = pseudo * nb as f64;
-        let total = indexed_sum(self.sparse_rows.len(), 0, |p| {
-            let b = self.bin_index(p, self.sparse_rows[p].project(values));
-            let count = self.bin_counts[p * nb + b];
-            let prob = (count + pseudo) / (self.bin_totals[p] + pseudo_bins);
-            -prob.ln()
-        });
+        let bins = self.scoring_bins(values)?;
+        let total = indexed_sum(bins.len(), 0, |p| -self.probability(p, bins[p]).ln());
         Ok(total / self.n_projections as f64)
+    }
+
+    fn scoring_bins(&self, values: &[f64]) -> Result<std::borrow::Cow<'_, [usize]>, LodaError> {
+        self.validate_values(values)?;
+        Ok(if self.ready {
+            self.scored.get(values, || self.bins(values))
+        } else {
+            std::borrow::Cow::Borrowed(&[])
+        })
+    }
+
+    fn probability(&self, p: usize, bin: usize) -> f64 {
+        (self.bin_counts[bin] + self.pseudocount)
+            / (self.bin_totals[p] + self.pseudocount * self.n_bins as f64)
     }
 
     /// Per-projection bin probabilities, empty before fitting. The host can
@@ -428,18 +444,8 @@ impl Loda {
         &self,
         values: &[f64],
     ) -> Result<impl ExactSizeIterator<Item = f64>, LodaError> {
-        self.validate_values(values)?;
-        let rows = if self.ready {
-            &self.sparse_rows[..]
-        } else {
-            &[]
-        };
-        let pseudo_bins = self.pseudocount * self.n_bins as f64;
-        Ok(rows.iter().enumerate().map(move |(p, row)| {
-            let b = self.bin_index(p, row.project(values));
-            let count = self.bin_counts[p * self.n_bins + b];
-            (count + self.pseudocount) / (self.bin_totals[p] + pseudo_bins)
-        }))
+        let bins = self.scoring_bins(values)?;
+        Ok((0..bins.len()).map(move |p| self.probability(p, bins[p])))
     }
 
     /// Compute per-feature attribution shares above the mean histogram entropy.
@@ -448,17 +454,14 @@ impl Loda {
     ///
     /// Returns [`LodaError`] if `values` is empty, non-finite, or mismatched in width.
     pub fn attribute(&self, values: &[f64]) -> Result<Vec<f64>, LodaError> {
-        self.validate_values(values)?;
+        let probabilities = self.bin_probabilities(values)?;
         let dim = values.len();
-        if !self.ready || self.dim.is_none() {
-            return Ok(vec![0.0; dim]);
-        }
         let nb = self.n_bins;
         let pseudo = self.pseudocount;
         let pseudo_bins = pseudo * (nb as f64);
         let mut shares = vec![0.0f64; dim];
 
-        for (p, row) in self.sparse_rows.iter().enumerate() {
+        for (p, (row, probability)) in self.sparse_rows.iter().zip(probabilities).enumerate() {
             let denom = self.bin_totals[p] + pseudo_bins;
             let counts = &self.bin_counts[p * nb..(p + 1) * nb];
             let entropy = map_sum(counts, 0, |c| {
@@ -466,9 +469,7 @@ impl Loda {
                 -m * m.ln()
             });
 
-            let b = self.bin_index(p, row.project(values));
-            let term = -((counts[b] + pseudo) / denom).ln();
-            let excess = term - entropy;
+            let excess = -probability.ln() - entropy;
             let active = row.entries.len() as f64;
             if active > 0.0 {
                 let per_feat = excess / active;
@@ -523,15 +524,7 @@ impl Loda {
                 {
                     return Err(invalid("uninitialized LODA cannot hold learned data"));
                 }
-                self.dim = None;
-                self.projection_matrix.clear();
-                self.sparse_rows.clear();
-                self.warmup_buffer.clear();
-                self.bin_edges.clear();
-                self.bin_counts.clear();
-                self.bin_totals.clear();
-                self.ready = false;
-                self.samples_seen = 0;
+                self.reset(0);
                 self.rng.set_state(state.rng.0, state.rng.1);
                 return Ok(());
             }
@@ -570,6 +563,7 @@ impl Loda {
                     }
                 }
 
+                self.scored = ScoreCache::default();
                 self.dim = Some(d);
                 self.projection_matrix.clone_from(&state.projection_matrix);
                 self.rebuild_sparse_rows(d);
@@ -609,6 +603,11 @@ mod tests {
         ] {
             assert!(model.bin_probabilities(&[x]).unwrap().eq([expected]));
         }
+        // The first query moves into the right bin when new edges arrive.
+        state.bin_edges[1] = 0.5;
+        model.import(&state).unwrap();
+        model.learn(&[f64::from_bits(1_f64.to_bits() - 1)]).unwrap();
+        assert_eq!(model.bin_counts, [0., 3.]);
     }
 
     #[test]
