@@ -134,6 +134,9 @@ Semantic Versioning.
   tree's index. Seeds must be integers in `[0, 2**64)` or `None`; KSWIN no
   longer accepts other hashable seeds. `Autoencoder` still seeds PyTorch's
   generator.
+- Stop Rust XStream scoring once deeper levels cannot improve a chain's
+  score. Reuse evicted projection slots, compute each RSHash counter
+  offset once and reuse MIDAS bins when learning a scored edge.
 - Forest models with a Rust backend (`ASDIsolationForest`,
   `MondrianIsolationForest`, `OnlineIsolationForest`, `RHF`,
   `RandomCutForest`, and `XStream`) sum spans, extension weights, kurtosis
