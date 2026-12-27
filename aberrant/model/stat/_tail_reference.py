@@ -42,6 +42,12 @@ _MAX_INFLATION = 1e100
 _FLOAT_RESOLUTION = float(np.finfo(np.float64).resolution)
 
 
+def _as_f64(array: np.ndarray) -> np.ndarray:
+    if array.dtype == np.float64 and array.flags.c_contiguous:
+        return array
+    return np.ascontiguousarray(array, dtype=np.float64)
+
+
 def augmented_skew_signs(
     weight: float | np.ndarray,
     mean: np.ndarray,
@@ -50,6 +56,7 @@ def augmented_skew_signs(
     x: np.ndarray,
     *,
     rust: ModuleType | None = None,
+    out: np.ndarray | None = None,
 ) -> np.ndarray:
     """Return each feature's skewness sign after adding ``x`` with weight one.
 
@@ -61,9 +68,10 @@ def augmented_skew_signs(
     delta = x - mean
     if rust is not None and not isinstance(weight, np.ndarray):
         # NumPy's vector power and a scalar cube can differ at a skew tie.
-        return np.asarray(
-            rust.tail_moments(weight, (mean, m2, m3), delta, delta**3, True)
-        )
+        if out is None:
+            out = np.empty(mean.shape, dtype=np.float64)
+        rust.tail_moments(weight, (mean, m2, m3), delta, delta**3, True, out)
+        return out
     new_mean = mean + delta / total
     new_m2 = m2 + delta * delta * weight / total
     new_m3 = (
@@ -194,15 +202,39 @@ class _BaseReference:
         self.tail_quantile = tail_quantile
         self._backend = backend
         self._rust = resolve_backend(backend)
+        self._init_scratch()
+
+    def _init_scratch(self) -> None:
+        if self._rust is not None:
+            self._buf_left: np.ndarray | None = np.empty(
+                self.n_features, dtype=np.float64
+            )
+            self._buf_right: np.ndarray | None = np.empty(
+                self.n_features, dtype=np.float64
+            )
+            self._buf_signs: np.ndarray | None = np.empty(
+                self.n_features, dtype=np.float64
+            )
+            self._buf_terms: np.ndarray | None = np.empty(
+                self.n_features, dtype=np.float64
+            )
+        else:
+            self._buf_left = None
+            self._buf_right = None
+            self._buf_signs = None
+            self._buf_terms = None
 
     def __getstate__(self) -> dict[str, Any]:
-        state = vars(self).copy()
-        state.pop("_rust", None)
-        return state
+        return {
+            key: value
+            for key, value in vars(self).items()
+            if key != "_rust" and not key.startswith("_buf_")
+        }
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         vars(self).update(state)
         self._rust = resolve_backend(getattr(self, "_backend", "auto"))
+        self._init_scratch()
 
     @property
     def size(self) -> float:
@@ -232,8 +264,20 @@ class _BaseReference:
         # Summing decayed weights through different paths can put the queried
         # mass a few ulps above the running total. A probability cannot exceed
         # one, and its negative log must remain a non-negative contribution.
-        log_left = np.log((np.minimum(at_most, total) + 1.0) / (total + 1.0))
-        log_right = np.log((np.minimum(at_least, total) + 1.0) / (total + 1.0))
+        if self._rust is not None:
+            denom = total + 1.0
+            np.minimum(at_most, total, out=at_most)
+            at_most += 1.0
+            at_most /= denom
+            np.log(at_most, out=at_most)
+            np.minimum(at_least, total, out=at_least)
+            at_least += 1.0
+            at_least /= denom
+            np.log(at_least, out=at_least)
+            log_left, log_right = at_most, at_least
+        else:
+            log_left = np.log((np.minimum(at_most, total) + 1.0) / (total + 1.0))
+            log_right = np.log((np.minimum(at_least, total) + 1.0) / (total + 1.0))
         if self.tail_quantile is not None:
             self._apply_pareto(x, total, log_left, log_right)
         return log_left, log_right
@@ -330,7 +374,7 @@ class _WindowReference(_BaseReference):
         n = self._count
         if n < self.window_size:
             if self._ranks is not None:
-                self._ranks.learn(x.tolist(), None)
+                self._ranks.learn(_as_f64(x), None)
             else:
                 positions = np.add.reduce(
                     self._sorted[:, :n] < x[:, np.newaxis], axis=1
@@ -348,7 +392,7 @@ class _WindowReference(_BaseReference):
 
         evicted: np.ndarray = self._arrivals[self._head].copy()
         if self._ranks is not None:
-            self._ranks.learn(x.tolist(), evicted.tolist())
+            self._ranks.learn(_as_f64(x), evicted)
         else:
             self._replace(evicted, x)
         self._arrivals[self._head] = x
@@ -389,13 +433,20 @@ class _WindowReference(_BaseReference):
 
     def skew_signs(self, x: np.ndarray) -> np.ndarray:
         return augmented_skew_signs(
-            float(self._count), self._mean, self._m2, self._m3, x, rust=self._rust
+            float(self._count),
+            self._mean,
+            self._m2,
+            self._m3,
+            x,
+            rust=self._rust,
+            out=self._buf_signs,
         )
 
     def _masses(self, x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         if self._ranks is not None:
-            left, right = self._ranks.masses(x.tolist())
-            return np.asarray(left), np.asarray(right)
+            assert self._buf_left is not None and self._buf_right is not None
+            self._ranks.masses(_as_f64(x), self._buf_left, self._buf_right)
+            return self._buf_left, self._buf_right
         window = self._sorted[:, : self._count]
         column = x[:, np.newaxis]
         at_most = np.add.reduce(window <= column, axis=1).astype(np.float64)
@@ -512,7 +563,13 @@ class _SketchReference(_BaseReference):
 
     def skew_signs(self, x: np.ndarray) -> np.ndarray:
         return augmented_skew_signs(
-            self._moment_weight, self._mean, self._m2, self._m3, x, rust=self._rust
+            self._moment_weight,
+            self._mean,
+            self._m2,
+            self._m3,
+            x,
+            rust=self._rust,
+            out=self._buf_signs,
         )
 
     def _renormalize(self, decay: float) -> None:
@@ -606,8 +663,11 @@ class _SketchReference(_BaseReference):
 
     def _digest_masses(self, x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         if self._rust is not None:
-            left, right = self._query_index.masses(x.tolist(), reduction_block())
-            return np.asarray(left), np.asarray(right)
+            assert self._buf_left is not None and self._buf_right is not None
+            self._query_index.masses(
+                _as_f64(x), self._buf_left, self._buf_right, reduction_block()
+            )
+            return self._buf_left, self._buf_right
         column = x[:, np.newaxis]
         lows = self._query_lows
         highs = self._query_highs
@@ -641,12 +701,21 @@ class _SketchReference(_BaseReference):
     def _masses(self, x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         at_most, at_least = self._digest_masses(x)
         buffered = self._buffered
+        scale = self._inflation
+        if self._rust is not None:
+            if buffered:
+                values = self._buffer[:buffered]
+                weights = self._buffer_weights[:buffered]
+                at_most += weights @ (values <= x)
+                at_least += weights @ (values >= x)
+            at_most /= scale
+            at_least /= scale
+            return at_most, at_least
         if buffered:
             values = self._buffer[:buffered]
             weights = self._buffer_weights[:buffered]
             at_most = at_most + weights @ (values <= x)
             at_least = at_least + weights @ (values >= x)
-        scale = self._inflation
         return at_most / scale, at_least / scale
 
     def _tail_items(self, feature: int) -> tuple[np.ndarray, np.ndarray]:
