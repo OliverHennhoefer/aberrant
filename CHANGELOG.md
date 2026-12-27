@@ -111,6 +111,9 @@ Semantic Versioning.
 - With `k=1`, `LocalOutlierFactor` now finds the nearest remaining point
   after both cached neighbors leave the window. Previously the next score
   could change after a checkpoint round trip.
+- Reduce the cost of scaling matrix profiles in Rust. DAMP computes
+  rolling deviations without storing two prefix sums per observation
+  and packs FFT products before transferring them to Rust.
 - `AnoEdgeL`, `ISCONNA` and `MIDAS` convert NumPy scalar decay factors to
   Python floats so score previews use the same precision as the sketch
   updates on both backends.

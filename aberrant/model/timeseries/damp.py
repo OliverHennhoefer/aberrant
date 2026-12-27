@@ -291,9 +291,12 @@ class DAMP(BackendSupport, BaseModel):
             )
             if query_std is not None:
                 # The FFT affects both the reported score and early abandonment.
-                products = np.fft.ifft(np.fft.fft(centered) * np.fft.fft(padded)).real[
-                    m - 1 : n
-                ]
+                # Pack the strided real values before the Rust buffer copy.
+                products = (
+                    np.fft.ifft(np.fft.fft(centered) * np.fft.fft(padded))
+                    .real[m - 1 : n]
+                    .copy()
+                )
                 minimum = self._rust.mass_minimum(products, deviations, query_std, m)
                 if minimum is not None:
                     return float(minimum)
