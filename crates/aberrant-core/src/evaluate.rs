@@ -18,42 +18,50 @@ pub fn ranking(mut pairs: Vec<(u8, f64)>, block: usize) -> Result<Ranking, &'sta
     if pairs.is_empty() {
         return Ok((None, None, None));
     }
-    if pairs
-        .iter()
-        .any(|&(label, score)| label > 1 || !score.is_finite())
-    {
-        return Err("ranking requires binary labels and finite scores");
+    let mut has_positive = false;
+    for &(label, score) in &pairs {
+        if label > 1 || !score.is_finite() {
+            return Err("ranking requires binary labels and finite scores");
+        }
+        has_positive |= label == 1;
+    }
+    if !has_positive {
+        return Ok((None, None, Some(0.)));
     }
     pairs.sort_unstable_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal));
-    let mut counts = Vec::new();
+    let n = pairs.len();
     let mut positives = 0;
-    for (i, &(label, score)) in pairs.iter().enumerate() {
-        positives += usize::from(label);
-        if i + 1 == pairs.len() || score > pairs[i + 1].1 {
-            counts.push((positives, i + 1 - positives));
-        }
-    }
-    let prevalence = Some(positives as f64 / pairs.len() as f64);
-    if positives == 0 {
-        return Ok((None, None, prevalence));
-    }
+    let mut previous = pairs[0].1;
+    // Finish each tie group at the next lower score. Consuming the pairs
+    // lets the counts reuse their allocation.
+    let mut counts: Vec<_> = pairs
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, (label, score))| {
+            let result = (score < previous).then_some((positives, i - positives));
+            previous = score;
+            positives += usize::from(label);
+            result
+        })
+        .collect();
+    counts.push((positives, n - positives));
+    let prevalence = Some(positives as f64 / n as f64);
     let mut contributions = Vec::with_capacity(counts.len());
-    let mut previous = 0.;
     let total = positives as f64;
-    for &(tp, fp) in &counts {
-        let recall = tp as f64 / total;
+    // Precision-recall curves have decreasing recall. Emit each step
+    // directly in reduction order, down to the implicit zero at the end.
+    let ap_step = |previous_tp: usize, (tp, fp): (usize, usize)| {
         let precision = tp as f64 / (tp + fp) as f64;
-        contributions.push((previous - recall) * precision);
-        previous = recall;
-    }
-    // Precision-recall curves have decreasing recall.
-    contributions.reverse();
+        (previous_tp as f64 / total - tp as f64 / total) * precision
+    };
+    contributions.extend(counts.windows(2).rev().map(|w| ap_step(w[0].0, w[1])));
+    contributions.push(ap_step(0, counts[0]));
     let ap = Some((-array_sum(&contributions, block)).max(0.));
-    if positives == pairs.len() {
+    if positives == n {
         return Ok((ap, None, prevalence));
     }
     contributions.clear();
-    let negatives = (pairs.len() - positives) as f64;
+    let negatives = (n - positives) as f64;
     let (mut last_x, mut last_y) = (0., 0.);
     for (i, &(tp, fp)) in counts.iter().enumerate() {
         if i > 0 && i + 1 < counts.len() {
@@ -72,84 +80,101 @@ pub fn ranking(mut pairs: Vec<(u8, f64)>, block: usize) -> Result<Ranking, &'sta
     Ok((ap, Some(array_sum(&contributions, block)), prevalence))
 }
 
-/// Precomputed ordering and threshold counters over either all `n` events or
-/// only the merged anomaly region widened by `max_margin / 2`.
-#[derive(Clone, Debug)]
-enum CurveIndex {
-    Full {
-        order: Vec<usize>,
-        found: Vec<usize>,
-    },
-    Compact {
-        max_margin: usize,
-        labels: Vec<f64>,
-        ranges: Vec<(usize, usize)>,
-        order: Vec<usize>,
-        reached: Vec<usize>,
-        found: Vec<usize>,
-    },
+// An event in a gap may have its two closest ranges on the same side.
+fn range_distances(ranges: &[(usize, usize)], i: usize) -> [usize; 2] {
+    let split = ranges.partition_point(|&(_, end)| end < i);
+    if ranges.get(split).is_some_and(|&(start, _)| start <= i) {
+        return [0, 0];
+    }
+    let mut first = usize::MAX;
+    let mut second = usize::MAX;
+    for &(left, right) in &ranges[split.saturating_sub(2)..(split + 2).min(ranges.len())] {
+        let d = left.saturating_sub(i) + i.saturating_sub(right);
+        second = second.min(first.max(d));
+        first = first.min(d);
+    }
+    [first, second]
 }
 
-#[derive(Clone, Copy)]
-struct CurveSlice<'a> {
-    labels: &'a [f64],
-    ranges: &'a [(usize, usize)],
-    order: &'a [usize],
-    reached: &'a [usize],
-    found: &'a [usize],
+#[derive(Clone, Debug)]
+struct CurveIndex {
+    half: usize,
+    // Smallest half-width at which every retained event earns one unit.
+    full_credit: usize,
+    distances: Vec<[usize; 2]>,
+    // Predicted events, true positives and retained events at each threshold.
+    counts: Vec<[usize; 3]>,
+}
+
+impl CurveIndex {
+    fn new(ranges: &[(usize, usize)], scores: &[f64], grid: &[f64], half: usize) -> Self {
+        // Only events in the widest region can earn credit. Others still
+        // count towards the number of predictions at each threshold.
+        let mut counts = vec![[0; 3]; grid.len()];
+        let mut tally = |span: &[f64], column: usize| {
+            for &score in span {
+                let rank = grid.partition_point(|&t| t > score);
+                if let Some(bucket) = counts.get_mut(rank) {
+                    bucket[column] += 1;
+                }
+            }
+        };
+        let mut order = Vec::new();
+        let mut end = 0;
+        for &(left, right) in ranges {
+            let start = end.max(left.saturating_sub(half));
+            tally(&scores[end..start], 0);
+            end = (right + half + 1).min(scores.len());
+            if half == 0 {
+                // All retained events are positives. Their order is irrelevant.
+                tally(&scores[start..end], 1);
+            } else {
+                order.extend(start..end);
+            }
+        }
+        tally(&scores[end..], 0);
+        // A numeric stable sort keeps both signs of zero in time order.
+        order.sort_by(|&a, &b| scores[b].partial_cmp(&scores[a]).unwrap_or(Ordering::Equal));
+        let mut distances = Vec::with_capacity(order.len());
+        let (mut skipped, mut found, mut full_credit) = (0, 0, 0);
+        for (&threshold, bucket) in grid.iter().zip(&mut counts) {
+            skipped += bucket[0];
+            found += bucket[1];
+            while let Some(&i) = order.get(distances.len()) {
+                if scores[i] < threshold {
+                    break;
+                }
+                let pair = range_distances(ranges, i);
+                found += usize::from(pair[0] == 0);
+                full_credit = full_credit.max(pair[1]);
+                distances.push(pair);
+            }
+            let reached = if half == 0 { found } else { distances.len() };
+            *bucket = [skipped + reached, found, reached];
+        }
+        let half = if order.len() == scores.len() {
+            scores.len()
+        } else {
+            half
+        };
+        Self {
+            half,
+            full_credit,
+            distances,
+            counts,
+        }
+    }
 }
 
 /// Common ordering, thresholds and range endpoints across all margins.
 #[derive(Clone, Debug)]
 pub struct RangeCurves {
-    labels: Vec<f64>,
     scores: Vec<f64>,
     grid: Vec<f64>,
     ranges: Vec<(usize, usize)>,
-    predicted: Vec<usize>,
     index: CurveIndex,
-}
-
-fn merged_region(ranges: &[(usize, usize)], half: usize, n: usize) -> Vec<(usize, usize)> {
-    let mut near = Vec::new();
-    let mut start = ranges[0].0.saturating_sub(half);
-    let mut end = ranges[0].1.saturating_add(half).min(n - 1);
-    for &(left, right) in &ranges[1..] {
-        let next_start = left.saturating_sub(half);
-        let next_end = right.saturating_add(half).min(n - 1);
-        if next_start <= end.saturating_add(1) {
-            end = end.max(next_end);
-        } else {
-            near.push((start, end));
-            start = next_start;
-            end = next_end;
-        }
-    }
-    near.push((start, end));
-    near
-}
-
-fn sort_and_threshold(
-    scores: &[f64],
-    labels: &[f64],
-    grid: &[f64],
-) -> (Vec<usize>, Vec<usize>, Vec<usize>) {
-    let mut order: Vec<_> = (0..scores.len()).collect();
-    // Scores are finite. A stable numeric sort leaves -0.0 and +0.0
-    // in arrival order when accumulating fractional credit.
-    order.sort_by(|&a, &b| scores[b].partial_cmp(&scores[a]).unwrap_or(Ordering::Equal));
-    let mut reached_by_grid = Vec::with_capacity(grid.len());
-    let mut found = Vec::with_capacity(grid.len());
-    let (mut reached, mut positives) = (0, 0);
-    for &threshold in grid {
-        while reached < order.len() && scores[order[reached]] >= threshold {
-            positives += usize::from(labels[order[reached]] > 0.);
-            reached += 1;
-        }
-        reached_by_grid.push(reached);
-        found.push(positives);
-    }
-    (order, reached_by_grid, found)
+    // First half-width that merges all ranges and covers both endpoints.
+    cover: usize,
 }
 
 impl RangeCurves {
@@ -179,7 +204,7 @@ impl RangeCurves {
         let n = scores.len();
         let mut ranges = Vec::new();
         let mut start = None;
-        for (i, &label) in labels.iter().enumerate() {
+        for (i, label) in labels.into_iter().enumerate() {
             if label > 0. {
                 start.get_or_insert(i);
             } else if let Some(first) = start.take() {
@@ -189,72 +214,29 @@ impl RangeCurves {
         if let Some(first) = start {
             ranges.push((first, n - 1));
         }
-        // `grid` is nonincreasing, so `idx` is the first threshold `<= s`,
-        // meaning `s` counts toward `idx` and every later threshold.
-        let mut counts = vec![0usize; grid.len()];
-        for &s in &scores {
-            let idx = grid.partition_point(|&t| t > s);
-            if idx < counts.len() {
-                counts[idx] += 1;
-            }
+        let half = max_margin.map_or(n, |m| (m / 2).min(n));
+        let index = CurveIndex::new(&ranges, &scores, &grid, half);
+        if index.counts[0][0] == 0 {
+            return Err("threshold exceeds all scores");
         }
-        let mut predicted = Vec::with_capacity(grid.len());
-        let mut reached = 0;
-        for count in counts {
-            reached += count;
-            if reached == 0 {
-                return Err("threshold exceeds all scores");
-            }
-            predicted.push(reached);
-        }
-        if reached != n {
+        if index.counts[grid.len() - 1][0] != n {
             return Err("threshold grid must cover the whole series");
         }
-        let index = if let Some(m) = max_margin {
-            let half_max = (m / 2).min(n);
-            let near = merged_region(&ranges, half_max, n);
-            let region_len: usize = near.iter().map(|&(a, b)| b - a + 1).sum();
-            if region_len < n {
-                let mut region_scores = Vec::with_capacity(region_len);
-                let mut region_labels = Vec::with_capacity(region_len);
-                let mut region_ranges = Vec::with_capacity(ranges.len());
-                let mut offset = 0;
-                let mut range_idx = 0;
-                for &(a, b) in &near {
-                    region_scores.extend_from_slice(&scores[a..=b]);
-                    region_labels.extend_from_slice(&labels[a..=b]);
-                    while range_idx < ranges.len() && ranges[range_idx].1 <= b {
-                        let (left, right) = ranges[range_idx];
-                        region_ranges.push((offset + (left - a), offset + (right - a)));
-                        range_idx += 1;
-                    }
-                    offset += b - a + 1;
-                }
-                let (order, reached, found) =
-                    sort_and_threshold(&region_scores, &region_labels, &grid);
-                CurveIndex::Compact {
-                    max_margin: m,
-                    labels: region_labels,
-                    ranges: region_ranges,
-                    order,
-                    reached,
-                    found,
-                }
-            } else {
-                let (order, _, found) = sort_and_threshold(&scores, &labels, &grid);
-                CurveIndex::Full { order, found }
-            }
-        } else {
-            let (order, _, found) = sort_and_threshold(&scores, &labels, &grid);
-            CurveIndex::Full { order, found }
-        };
+        // Expanded endpoints must coincide or overlap. Adjacent runs
+        // still count as separate segments in the reference.
+        let cover = ranges
+            .windows(2)
+            .map(|w| (w[1].0 - w[0].1).div_ceil(2))
+            .fold(
+                ranges[0].0.max(n - 1 - ranges[ranges.len() - 1].1),
+                usize::max,
+            );
         Ok(Self {
-            labels,
             scores,
             grid,
             ranges,
-            predicted,
             index,
+            cover,
         })
     }
 
@@ -264,140 +246,96 @@ impl RangeCurves {
         self.grid.len()
     }
 
-    /// Maximum score in each widened segment. Adjacent segments stay
-    /// separate when their inclusive endpoints do not intersect.
-    fn peaks(&self, half: usize) -> Vec<f64> {
-        let widen = |(left, right): (usize, usize)| {
-            (
-                left.saturating_sub(half),
-                right.saturating_add(half).min(self.scores.len() - 1),
-            )
-        };
-        let maximum = |start: usize, end: usize| {
-            self.scores[start..=end]
+    // A segment is found as soon as its highest score meets a threshold.
+    // Count that first hit once, then accumulate in descending grid order.
+    fn hits(&self, half: usize) -> Vec<usize> {
+        // Each grid threshold admits at least one prediction.
+        if half >= self.cover {
+            return vec![1; self.grid.len()];
+        }
+        let mut hits = vec![0; self.grid.len()];
+        let mut start = self.ranges[0].0.saturating_sub(half);
+        let mut end = (self.ranges[0].1 + half).min(self.scores.len() - 1);
+        let mut record = |start: usize, end: usize| {
+            let peak = self.scores[start..=end]
                 .iter()
-                .copied()
-                .fold(f64::NEG_INFINITY, f64::max)
+                .fold(
+                    f64::NEG_INFINITY,
+                    |best, &s| if s > best { s } else { best },
+                );
+            hits[self.grid.partition_point(|&threshold| threshold > peak)] += 1;
         };
-        let mut peaks = Vec::new();
-        // Construction requires at least one positive label.
-        let (mut start, mut end) = widen(self.ranges[0]);
-        for &range in &self.ranges[1..] {
-            let (left, right) = widen(range);
-            if left > end {
-                peaks.push(maximum(start, end));
-                start = left;
+        for &(left, right) in &self.ranges[1..] {
+            let next = left.saturating_sub(half);
+            if next > end {
+                record(start, end);
+                start = next;
             }
-            end = right;
+            end = (right + half).min(self.scores.len() - 1);
         }
-        peaks.push(maximum(start, end));
-        peaks.sort_unstable_by(f64::total_cmp);
-        peaks
-    }
-
-    fn evaluate_curve(
-        &self,
-        slice: CurveSlice<'_>,
-        margin: usize,
-        half: usize,
-        peaks: &[f64],
-    ) -> [Vec<f64>; 3] {
-        let n = self.scores.len();
-        let mut soft = slice.labels.to_vec();
-        if half > 0 {
-            let weights: Vec<_> = (1..=half)
-                .map(|d| (1. - d as f64 / margin as f64).sqrt())
-                .collect();
-            for &(left, right) in slice.ranges {
-                for (v, w) in soft[right + 1..].iter_mut().zip(&weights) {
-                    *v += w;
-                }
-                for (v, w) in soft[..left].iter_mut().rev().zip(&weights) {
-                    *v += w;
-                }
-            }
+        record(start, end);
+        for i in 1..hits.len() {
+            hits[i] += hits[i - 1];
         }
-        let positives = slice.found[slice.found.len() - 1] as f64;
-        let mut tpr = Vec::with_capacity(self.grid.len() + 2);
-        let mut fpr = Vec::with_capacity(self.grid.len() + 2);
-        let mut precision = Vec::with_capacity(self.grid.len() + 1);
-        tpr.push(0.);
-        fpr.push(0.);
-        precision.push(1.);
-        let (mut position, mut credit) = (0, 0.);
-        for (i, &threshold) in self.grid.iter().enumerate() {
-            let count = self.predicted[i];
-            let limit = slice.reached[i];
-            while position < limit {
-                credit += soft[slice.order[position]].min(1.);
-                position += 1;
-            }
-            let mass = positives.midpoint(positives + credit - slice.found[i] as f64);
-            let hits = peaks.len() - peaks.partition_point(|&v| v < threshold);
-            let existence = hits as f64 / peaks.len() as f64;
-            tpr.push((credit / mass).min(1.) * existence);
-            fpr.push((count as f64 - credit) / (n as f64 - mass));
-            precision.push(credit / count as f64);
-        }
-        tpr.push(1.);
-        fpr.push(1.);
-        [tpr, fpr, precision]
+        hits
     }
 
     /// Generate true and false positive rates and precision for one margin.
     /// The caller integrates the arrays with its own BLAS operations.
     #[must_use]
     pub fn curve(&self, margin: usize) -> [Vec<f64>; 3] {
-        let half = (margin / 2).min(self.scores.len());
-        let peaks = self.peaks(half);
-        match &self.index {
-            CurveIndex::Full { order, found } => self.evaluate_curve(
-                CurveSlice {
-                    labels: &self.labels,
-                    ranges: &self.ranges,
-                    order,
-                    reached: &self.predicted,
-                    found,
-                },
-                margin,
-                half,
-                &peaks,
-            ),
-            CurveIndex::Compact {
-                max_margin,
-                labels,
-                ranges,
-                order,
-                reached,
-                found,
-            } if margin <= *max_margin => self.evaluate_curve(
-                CurveSlice {
-                    labels,
-                    ranges,
-                    order,
-                    reached,
-                    found,
-                },
-                margin,
-                half,
-                &peaks,
-            ),
-            CurveIndex::Compact { .. } => {
-                let (order, _, found) = sort_and_threshold(&self.scores, &self.labels, &self.grid);
-                self.evaluate_curve(
-                    CurveSlice {
-                        labels: &self.labels,
-                        ranges: &self.ranges,
-                        order: &order,
-                        reached: &self.predicted,
-                        found: &found,
-                    },
-                    margin,
-                    half,
-                    &peaks,
-                )
-            }
+        let n = self.scores.len();
+        let half = (margin / 2).min(n);
+        let expanded;
+        let index = if half > self.index.half {
+            expanded = CurveIndex::new(&self.ranges, &self.scores, &self.grid, half);
+            &expanded
+        } else {
+            &self.index
+        };
+        let saturated = half >= index.full_credit;
+        let width = if saturated { 0 } else { half };
+        let mut weights = vec![0.; width + 2];
+        weights[0] = 1.;
+        for (i, w) in weights[1..=width].iter_mut().enumerate() {
+            *w = (1. - (i + 1) as f64 / margin as f64).sqrt();
         }
+        let hits = self.hits(half);
+        let segments = hits[hits.len() - 1] as f64;
+        let positives = index.counts[self.grid.len() - 1][1] as f64;
+        let mut tpr = vec![0.; hits.len() + 2];
+        let mut fpr = vec![0.; hits.len() + 2];
+        let mut precision = vec![0.; hits.len() + 1];
+        precision[0] = 1.;
+        let (mut position, mut credit) = (0, 0.);
+        // Repeatedly adding 1.0 reaches the prefix count exactly, up to
+        // 2^53 where the next unit rounds back to the same value.
+        for (i, (&[count, found, end], &found_segments)) in
+            index.counts.iter().zip(&hits).enumerate()
+        {
+            if saturated {
+                credit = (end as f64).min((1_u64 << 53) as f64);
+            } else {
+                for &[first, second] in &index.distances[position..end] {
+                    // Two nonzero weights sum to at least 2 * sqrt(1/2).
+                    let d = if second <= half {
+                        0
+                    } else {
+                        first.min(half + 1)
+                    };
+                    credit += weights[d];
+                }
+                position = end;
+            }
+            let mass = positives.midpoint(positives + credit - found as f64);
+            let existence = found_segments as f64 / segments;
+            tpr[i + 1] = (credit / mass).min(1.) * existence;
+            fpr[i + 1] = (count as f64 - credit) / (n as f64 - mass);
+            precision[i + 1] = credit / count as f64;
+        }
+        tpr[hits.len() + 1] = 1.;
+        fpr[hits.len() + 1] = 1.;
+        [tpr, fpr, precision]
     }
 }
 
@@ -416,15 +354,22 @@ mod tests {
         );
         assert_eq!(ranking(vec![(0, 2.)], 0).unwrap(), (None, None, Some(0.)));
         assert!(ranking(vec![(2, 2.)], 0).is_err());
+        assert!(ranking(vec![(0, 1.), (0, f64::NAN)], 0).is_err());
+        let signed_ties = vec![(1, -0.), (0, 0.), (1, 1.), (0, 2.)];
+        assert_eq!(
+            ranking(signed_ties, 1).unwrap(),
+            (Some(0.5), Some(0.375), Some(0.5))
+        );
     }
     #[test]
     fn stable_score_ties_include_both_zero_signs() {
         let curves =
             RangeCurves::new(vec![0., 1., 0., 0.], vec![-0., 0., -0., 0.], vec![0.], None).unwrap();
-        let CurveIndex::Full { order, .. } = curves.index else {
-            panic!("expected full curve index");
-        };
-        assert_eq!(order, [0, 1, 2, 3]);
+        let far = usize::MAX;
+        assert_eq!(
+            curves.index.distances,
+            [[1, far], [0, 0], [1, far], [2, far]]
+        );
     }
 
     #[test]
@@ -432,13 +377,13 @@ mod tests {
         let state = RangeCurves::new(
             vec![0., 0., 1., 0., 1.],
             vec![9., 2., 1., 3., 2.],
-            vec![3., 2., 1.],
+            vec![9., 3., 2., 1.],
             None,
         )
         .unwrap();
-        assert_eq!(state.peaks(0), [1., 2.]);
-        assert_eq!(state.peaks(1), [3.]);
-        assert_eq!(state.peaks(2), [9.]);
+        assert_eq!(state.hits(0), [0, 0, 1, 2]);
+        assert_eq!(state.hits(1), [0, 1, 1, 1]);
+        assert_eq!(state.hits(2), [1, 1, 1, 1]);
     }
 
     #[test]
@@ -450,12 +395,26 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(state.peaks(0), [1., 1., 2.]);
-        assert_eq!(state.peaks(1), [1., 2.]);
-        assert_eq!(state.peaks(2), [2.]);
+        assert_eq!(state.hits(0), [1, 3, 3]);
+        assert_eq!(state.hits(1), [1, 2, 2]);
+        assert_eq!(state.hits(2), [1, 1, 1]);
         assert_eq!(state.curve(0)[2], [1., 1., 0.75, 0.5]);
         assert_eq!(state.curve(0), state.curve(1));
     }
+    #[test]
+    fn coverage_requires_both_edges_and_overlap() {
+        let curves = RangeCurves::new(
+            vec![0., 0., 1., 0., 0., 1., 0., 0., 0.],
+            vec![0., 0., 1., 0., 0., 1., 0., 0., 2.],
+            vec![2., 1., 0.],
+            Some(0),
+        )
+        .unwrap();
+        assert_eq!(curves.hits(1), [0, 2, 2]);
+        assert_eq!(curves.hits(2), [0, 1, 1]);
+        assert_eq!(curves.hits(3), [1, 1, 1]);
+    }
+
     #[test]
     fn sparse_region_matches_full_and_falls_back_beyond_max_margin() {
         let n = 60;
@@ -468,17 +427,17 @@ mod tests {
         let full = RangeCurves::new(labels.clone(), scores.clone(), grid.clone(), None).unwrap();
         let sparse =
             RangeCurves::new(labels.clone(), scores.clone(), grid.clone(), Some(8)).unwrap();
-        assert!(matches!(sparse.index, CurveIndex::Compact { .. }));
+        assert!(sparse.index.distances.len() < sparse.scores.len());
         for margin in 0..=20 {
             assert_eq!(sparse.curve(margin), full.curve(margin));
         }
         let zero = RangeCurves::new(labels.clone(), scores.clone(), grid.clone(), Some(0)).unwrap();
-        assert!(matches!(zero.index, CurveIndex::Compact { .. }));
+        assert_eq!(zero.index.distances.len(), 0);
         for margin in [0, 1, 5] {
             assert_eq!(zero.curve(margin), full.curve(margin));
         }
         let dense = RangeCurves::new(labels, scores, grid, Some(200)).unwrap();
-        assert!(matches!(dense.index, CurveIndex::Full { .. }));
+        assert_eq!(dense.index.distances.len(), dense.scores.len());
         assert_eq!(dense.curve(250), full.curve(250));
     }
     #[test]
@@ -498,12 +457,20 @@ mod tests {
             let full =
                 RangeCurves::new(labels.clone(), scores.clone(), grid.clone(), None).unwrap();
             let compact = RangeCurves::new(labels, scores.clone(), grid.clone(), Some(4)).unwrap();
-            assert!(matches!(compact.index, CurveIndex::Compact { .. }));
+            assert!(compact.index.distances.len() < compact.scores.len());
             for margin in 0..=8 {
                 assert_eq!(compact.curve(margin), full.curve(margin));
             }
         }
     }
+    #[test]
+    fn closest_ranges_can_be_on_the_same_side() {
+        let ranges = [(1, 2), (4, 5), (18, 19), (21, 22)];
+        assert_eq!(range_distances(&ranges, 7), [2, 5]);
+        assert_eq!(range_distances(&ranges, 16), [2, 5]);
+        assert_eq!(range_distances(&ranges, 11), [6, 7]);
+    }
+
     #[test]
     fn signed_zero_ties_and_threshold_errors() {
         let labels = vec![0., 1., 0., 0., 0., 0., 0., 1., 0., 0.];

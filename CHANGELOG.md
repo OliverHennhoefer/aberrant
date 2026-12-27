@@ -102,6 +102,8 @@ Semantic Versioning.
   evictions.
 - Reduce Rust checkpoint size for Mondrian, Online Isolation Forest,
   Random Cut Forest and RHF by sharing field names across trees.
+- Reuse the Rust ranking input for counts at tied scores. VUS curves
+  share threshold counts and distances to nearby ranges across margins.
 - Keep learning filters and labeled rankings in `PrequentialEvaluator`
   consistent across backends when detector scores are tied.
 - Single normal draws now use the scalar Box–Muller reference on both
