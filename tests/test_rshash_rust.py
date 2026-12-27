@@ -297,3 +297,42 @@ def test_numpy_buffer_size_preserves_scores_and_state():
     native = RSHash(backend="rust", **params)
     reference = RSHash(backend="python", **params)
     score_sequences.assert_reduction_parity(native, reference)
+
+
+def test_rust_import_state_rejects_hardened_invariants() -> None:
+    model = RSHash(
+        n_members=4,
+        n_hashes=2,
+        sketch_width=16,
+        subspace_size=2,
+        warm_up=4,
+        seed=7,
+        backend="rust",
+    )
+    uninit = model._export_state()
+    for key, payload in (
+        ("subspace_shifts", np.array([0.0], dtype="<f8").tobytes()),
+        ("hash_a", np.array([1], dtype="<i8").tobytes()),
+        ("hash_b", np.array([0], dtype="<i8").tobytes()),
+    ):
+        with pytest.raises(ValueError):
+            model._import_state({**uninit, key: payload})
+
+    for event in _events(seed=10, n_events=8, n_features=3):
+        model.learn_one(event)
+    good = model._export_state()
+
+    with pytest.raises(ValueError):
+        model._import_state({**good, "resolved_subspace_size": 1})
+
+    hash_a = np.frombuffer(good["hash_a"], dtype="<i8").copy()
+    for bad_val in (0, -1, 2_147_483_647):
+        hash_a[0] = bad_val
+        with pytest.raises(ValueError):
+            model._import_state({**good, "hash_a": hash_a.tobytes()})
+
+    hash_b = np.frombuffer(good["hash_b"], dtype="<i8").copy()
+    for bad_val in (-1, 2_147_483_647):
+        hash_b[0] = bad_val
+        with pytest.raises(ValueError):
+            model._import_state({**good, "hash_b": hash_b.tobytes()})
