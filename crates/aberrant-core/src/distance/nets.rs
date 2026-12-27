@@ -424,6 +424,127 @@ impl CellDelta {
     }
 }
 
+fn coord_delta_within(diff: &[u64], span: &CellDelta) -> bool {
+    match span {
+        CellDelta::All => true,
+        CellDelta::U64(s) => cmp_limbs_u64(diff, *s) != std::cmp::Ordering::Greater,
+        CellDelta::Big(s) => cmp_limbs(diff, s) != std::cmp::Ordering::Greater,
+    }
+}
+
+fn is_neighbor_i64(a: &[i64], b: &[i64], span: &CellDelta) -> bool {
+    match span {
+        CellDelta::All => true,
+        CellDelta::U64(s) => a.iter().zip(b.iter()).all(|(&x, &y)| x.abs_diff(y) <= *s),
+        CellDelta::Big(s) => a.iter().zip(b.iter()).all(|(&x, &y)| {
+            let diff = x.abs_diff(y);
+            let limbs = if diff == 0 { &[][..] } else { &[diff][..] };
+            cmp_limbs(limbs, s) != std::cmp::Ordering::Greater
+        }),
+    }
+}
+
+fn is_neighbor_coords_i64(coords: &[CellCoord], small: &[i64], span: &CellDelta) -> bool {
+    if matches!(span, CellDelta::All) {
+        return true;
+    }
+    coords.iter().zip(small.iter()).all(|(a, &b)| {
+        let diff = a.abs_diff_limbs(&CellCoord::I64(b));
+        coord_delta_within(&diff, span)
+    })
+}
+
+fn is_neighbor_coords(a: &[CellCoord], b: &[CellCoord], span: &CellDelta) -> bool {
+    if matches!(span, CellDelta::All) {
+        return true;
+    }
+    a.iter().zip(b.iter()).all(|(x, y)| {
+        let diff = x.abs_diff_limbs(y);
+        coord_delta_within(&diff, span)
+    })
+}
+
+/// Fill `scratch` with exact `i64` cell coordinates, or return the first
+/// overflowing axis and its [`CellCoord::Big`] value.
+fn fill_cell_coords(
+    values: &[f64],
+    m_r: u64,
+    e_r: i32,
+    scratch: &mut Vec<i64>,
+) -> Result<(), (usize, CellCoord)> {
+    scratch.clear();
+    for (idx, &v) in values.iter().enumerate() {
+        match exact_cell_floor(v, m_r, e_r) {
+            CellCoord::I64(c) => scratch.push(c),
+            big @ CellCoord::Big { .. } => return Err((idx, big)),
+        }
+    }
+    Ok(())
+}
+
+fn finish_big_cell(
+    prefix: &[i64],
+    overflow_idx: usize,
+    big: CellCoord,
+    values: &[f64],
+    m_r: u64,
+    e_r: i32,
+) -> Box<[CellCoord]> {
+    let mut coords = Vec::with_capacity(values.len());
+    for &c in prefix {
+        coords.push(CellCoord::I64(c));
+    }
+    coords.push(big);
+    for &v in &values[overflow_idx + 1..] {
+        coords.push(exact_cell_floor(v, m_r, e_r));
+    }
+    coords.into_boxed_slice()
+}
+
+fn offset_big_coords(base: &[CellCoord], offset: &[i64]) -> CellKey {
+    let mut coords = Vec::with_capacity(base.len());
+    let mut all_small = true;
+    for (b, &d) in base.iter().zip(offset.iter()) {
+        let next = b.add_i64(d);
+        if !matches!(next, CellCoord::I64(_)) {
+            all_small = false;
+        }
+        coords.push(next);
+    }
+    if all_small {
+        let small: Vec<i64> = coords
+            .into_iter()
+            .map(|c| match c {
+                CellCoord::I64(v) => v,
+                CellCoord::Big { .. } => unreachable!(),
+            })
+            .collect();
+        CellKey::I64(small.into_boxed_slice())
+    } else {
+        CellKey::Big(coords.into_boxed_slice())
+    }
+}
+
+fn accumulate_members(
+    members: &CellMembers,
+    values: &[f64],
+    dim: usize,
+    limit: f64,
+    close: f64,
+    k: usize,
+    neighbors: &mut usize,
+) -> bool {
+    for row in members.live_slice().chunks_exact(dim) {
+        if within_radius(row, values, limit, close) {
+            *neighbors += 1;
+            if *neighbors >= k {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Compact cell key: `I64` for all normal finite inputs, `Big` only when at
 /// least one coordinate falls outside `i64`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -435,28 +556,9 @@ enum CellKey {
 impl CellKey {
     fn from_point(values: &[f64], m_r: u64, e_r: i32) -> Self {
         let mut small = Vec::with_capacity(values.len());
-        let mut overflow_at: Option<(usize, CellCoord)> = None;
-        for (idx, &v) in values.iter().enumerate() {
-            match exact_cell_floor(v, m_r, e_r) {
-                CellCoord::I64(c) => small.push(c),
-                big @ CellCoord::Big { .. } => {
-                    overflow_at = Some((idx, big));
-                    break;
-                }
-            }
-        }
-        if let Some((idx, big)) = overflow_at {
-            let mut coords = Vec::with_capacity(values.len());
-            for c in small {
-                coords.push(CellCoord::I64(c));
-            }
-            coords.push(big);
-            for &v in &values[idx + 1..] {
-                coords.push(exact_cell_floor(v, m_r, e_r));
-            }
-            Self::Big(coords.into_boxed_slice())
-        } else {
-            Self::I64(small.into_boxed_slice())
+        match fill_cell_coords(values, m_r, e_r, &mut small) {
+            Ok(()) => Self::I64(small.into_boxed_slice()),
+            Err((idx, big)) => Self::Big(finish_big_cell(&small, idx, big, values, m_r, e_r)),
         }
     }
 
@@ -464,95 +566,6 @@ impl CellKey {
         match self {
             Self::I64(s) => s.len(),
             Self::Big(s) => s.len(),
-        }
-    }
-
-    fn is_neighbor(&self, other: &Self, span: &CellDelta) -> bool {
-        match (span, self, other) {
-            (CellDelta::All, _, _) => true,
-            (CellDelta::U64(s), Self::I64(a), Self::I64(b)) => {
-                a.iter().zip(b.iter()).all(|(&x, &y)| x.abs_diff(y) <= *s)
-            }
-            (CellDelta::U64(s), _, _) => {
-                let d = self.dim();
-                for i in 0..d {
-                    let diff = self.coord(i).abs_diff_limbs(&other.coord(i));
-                    if cmp_limbs_u64(&diff, *s) == std::cmp::Ordering::Greater {
-                        return false;
-                    }
-                }
-                true
-            }
-            (CellDelta::Big(s), _, _) => {
-                let d = self.dim();
-                for i in 0..d {
-                    let diff = self.coord(i).abs_diff_limbs(&other.coord(i));
-                    if cmp_limbs(&diff, s) == std::cmp::Ordering::Greater {
-                        return false;
-                    }
-                }
-                true
-            }
-        }
-    }
-
-    fn coord(&self, idx: usize) -> CellCoord {
-        match self {
-            Self::I64(s) => CellCoord::I64(s[idx]),
-            Self::Big(s) => s[idx].clone(),
-        }
-    }
-
-    fn offset_by(&self, offset: &[i64]) -> Self {
-        match self {
-            Self::I64(base) => {
-                let mut small = Vec::with_capacity(base.len());
-                let mut overflow_at: Option<(usize, CellCoord)> = None;
-                for (i, (&b, &d)) in base.iter().zip(offset.iter()).enumerate() {
-                    if let Some(sum) = b.checked_add(d) {
-                        small.push(sum);
-                    } else {
-                        overflow_at = Some((i, CellCoord::I64(b).add_i64(d)));
-                        break;
-                    }
-                }
-                if let Some((idx, big)) = overflow_at {
-                    let mut coords = Vec::with_capacity(base.len());
-                    for c in small {
-                        coords.push(CellCoord::I64(c));
-                    }
-                    coords.push(big);
-                    for i in (idx + 1)..base.len() {
-                        coords.push(CellCoord::I64(base[i]).add_i64(offset[i]));
-                    }
-                    Self::Big(coords.into_boxed_slice())
-                } else {
-                    Self::I64(small.into_boxed_slice())
-                }
-            }
-            Self::Big(base) => {
-                let mut coords = Vec::with_capacity(base.len());
-                let mut all_small = true;
-                for (b, &d) in base.iter().zip(offset.iter()) {
-                    let next = b.add_i64(d);
-                    if !matches!(next, CellCoord::I64(_)) {
-                        all_small = false;
-                    }
-                    coords.push(next);
-                }
-                if all_small {
-                    let small: Vec<i64> = coords
-                        .into_iter()
-                        .map(|c| match c {
-                            CellCoord::I64(v) => v,
-                            CellCoord::Big { .. } => unreachable!(),
-                        })
-                        .collect();
-                    Self::I64(small.into_boxed_slice())
-                } else {
-                    Self::Big(coords.into_boxed_slice())
-                }
-            }
         }
     }
 }
@@ -622,12 +635,18 @@ pub struct CellNeighborhoodDetector {
     /// FIFO queue of `(cell_key, point)` for O(1) eviction and deterministic export.
     window_cells: VecDeque<CellKey>,
     window_points: VecDeque<f64>,
-    /// Occupied cells -> flat member points.
-    cell_members: HashMap<CellKey, CellMembers>,
+    /// Occupied cells whose coordinates all fit in `i64`.
+    small_cells: HashMap<Box<[i64]>, CellMembers>,
+    /// Occupied cells with at least one coordinate outside `i64`.
+    big_cells: HashMap<Box<[CellCoord]>, CellMembers>,
     /// Single-entry neighbor cache for an existing cell (cleared on cell birth/death).
     neighbor_cache: Option<(CellKey, Vec<CellKey>)>,
     /// Dimension and radius are fixed until reset, which clears the table.
-    neighbor_offsets: Option<Vec<Vec<i64>>>,
+    /// Flat row-major buffer of length `n_offsets * dim`.
+    neighbor_offsets: Option<Vec<i64>>,
+    /// Reusable coordinate scratch buffers for zero-alloc slice probing.
+    coord_scratch: Vec<i64>,
+    probe_scratch: Vec<i64>,
 }
 
 impl CellNeighborhoodDetector {
@@ -704,9 +723,12 @@ impl CellNeighborhoodDetector {
             samples_seen: 0,
             window_cells: VecDeque::new(),
             window_points: VecDeque::new(),
-            cell_members: HashMap::new(),
+            small_cells: HashMap::new(),
+            big_cells: HashMap::new(),
             neighbor_cache: None,
             neighbor_offsets: None,
+            coord_scratch: Vec::new(),
+            probe_scratch: Vec::new(),
         })
     }
 
@@ -773,9 +795,30 @@ impl CellNeighborhoodDetector {
         self.samples_seen = 0;
         self.window_cells.clear();
         self.window_points.clear();
-        self.cell_members.clear();
+        self.small_cells.clear();
+        self.big_cells.clear();
         self.neighbor_cache = None;
         self.neighbor_offsets = None;
+        self.coord_scratch.clear();
+        self.probe_scratch.clear();
+    }
+
+    fn total_cells(&self) -> usize {
+        self.small_cells.len() + self.big_cells.len()
+    }
+
+    fn contains_cell(&self, cell: &CellKey) -> bool {
+        match cell {
+            CellKey::I64(key) => self.small_cells.contains_key(key.as_ref()),
+            CellKey::Big(key) => self.big_cells.contains_key(key.as_ref()),
+        }
+    }
+
+    fn get_members(&self, cell: &CellKey) -> Option<&CellMembers> {
+        match cell {
+            CellKey::I64(key) => self.small_cells.get(key.as_ref()),
+            CellKey::Big(key) => self.big_cells.get(key.as_ref()),
+        }
     }
 
     fn validate_values(&self, values: &[f64]) -> Result<(), NetsError> {
@@ -806,33 +849,82 @@ impl CellNeighborhoodDetector {
         let dim = values.len();
         if self.dim.is_none() {
             self.dim = Some(dim);
+            self.coord_scratch.reserve(dim);
+            self.probe_scratch.reserve(dim);
         }
 
-        let cell = CellKey::from_point(values, self.radius_m, self.radius_e);
-        if !self.cell_members.contains_key(&cell) {
-            self.neighbor_cache = None;
+        match fill_cell_coords(
+            values,
+            self.radius_m,
+            self.radius_e,
+            &mut self.coord_scratch,
+        ) {
+            Ok(()) => {
+                let key_slice = self.coord_scratch.as_slice();
+                if let Some(members) = self.small_cells.get_mut(key_slice) {
+                    members.append(values);
+                } else {
+                    self.neighbor_cache = None;
+                    let mut members = CellMembers::new(dim);
+                    members.append(values);
+                    self.small_cells.insert(key_slice.into(), members);
+                }
+                self.window_cells.push_back(CellKey::I64(key_slice.into()));
+            }
+            Err((idx, big)) => {
+                let cell = finish_big_cell(
+                    &self.coord_scratch,
+                    idx,
+                    big,
+                    values,
+                    self.radius_m,
+                    self.radius_e,
+                );
+                if let Some(members) = self.big_cells.get_mut(cell.as_ref()) {
+                    members.append(values);
+                } else {
+                    self.neighbor_cache = None;
+                    let mut members = CellMembers::new(dim);
+                    members.append(values);
+                    self.big_cells.insert(cell.clone(), members);
+                }
+                self.window_cells.push_back(CellKey::Big(cell));
+            }
         }
-        self.window_cells.push_back(cell.clone());
         self.window_points.extend(values.iter().copied());
-        self.cell_members
-            .entry(cell)
-            .or_insert_with(|| CellMembers::new(dim))
-            .append(values);
 
         if self.window_cells.len() > self.window_size {
             if let Some(old_cell) = self.window_cells.pop_front() {
                 for _ in 0..dim {
                     self.window_points.pop_front();
                 }
-                let remove_cell = if let Some(members) = self.cell_members.get_mut(&old_cell) {
-                    members.pop_oldest();
-                    members.is_empty()
-                } else {
-                    false
-                };
-                if remove_cell {
-                    self.cell_members.remove(&old_cell);
-                    self.neighbor_cache = None;
+                match old_cell {
+                    CellKey::I64(key) => {
+                        let remove_cell =
+                            if let Some(members) = self.small_cells.get_mut(key.as_ref()) {
+                                members.pop_oldest();
+                                members.is_empty()
+                            } else {
+                                false
+                            };
+                        if remove_cell {
+                            self.small_cells.remove(key.as_ref());
+                            self.neighbor_cache = None;
+                        }
+                    }
+                    CellKey::Big(key) => {
+                        let remove_cell =
+                            if let Some(members) = self.big_cells.get_mut(key.as_ref()) {
+                                members.pop_oldest();
+                                members.is_empty()
+                            } else {
+                                false
+                            };
+                        if remove_cell {
+                            self.big_cells.remove(key.as_ref());
+                            self.neighbor_cache = None;
+                        }
+                    }
                 }
             }
         }
@@ -840,13 +932,13 @@ impl CellNeighborhoodDetector {
         Ok(())
     }
 
-    fn build_offsets(dim: usize, span: i64) -> Vec<Vec<i64>> {
+    fn build_offsets(dim: usize, span: i64) -> Vec<i64> {
         let side = (2 * span + 1) as usize;
         let total = side.pow(dim as u32);
-        let mut out = Vec::with_capacity(total);
+        let mut out = Vec::with_capacity(total * dim);
         let mut current = vec![-span; dim];
         loop {
-            out.push(current.clone());
+            out.extend_from_slice(&current);
             let mut axis = dim;
             while axis > 0 {
                 axis -= 1;
@@ -872,27 +964,111 @@ impl CellNeighborhoodDetector {
         };
         let side = span.checked_mul(2)?.checked_add(1)?;
         let count = side.checked_pow(dim.try_into().ok()?)?;
-        let limit = self.cell_members.len().min(MAX_NEIGHBOR_OFFSETS);
+        let limit = self.total_cells().min(MAX_NEIGHBOR_OFFSETS);
         (count <= limit as u64).then_some(span as i64)
+    }
+
+    fn ensure_offsets(&mut self, dim: usize) -> bool {
+        if let Some(span) = self.offset_span(dim) {
+            self.neighbor_offsets
+                .get_or_insert_with(|| Self::build_offsets(dim, span));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn probe_i64_offset(
+        base: &[i64],
+        offset: &[i64],
+        probe: &mut Vec<i64>,
+    ) -> Result<(), Box<[CellCoord]>> {
+        probe.clear();
+        for (i, (&b, &d)) in base.iter().zip(offset.iter()).enumerate() {
+            if let Some(sum) = b.checked_add(d) {
+                probe.push(sum);
+            } else {
+                let mut coords = Vec::with_capacity(base.len());
+                for &c in &*probe {
+                    coords.push(CellCoord::I64(c));
+                }
+                coords.push(CellCoord::I64(b).add_i64(d));
+                for j in (i + 1)..base.len() {
+                    coords.push(CellCoord::I64(base[j]).add_i64(offset[j]));
+                }
+                return Err(coords.into_boxed_slice());
+            }
+        }
+        Ok(())
     }
 
     fn candidate_cells(&mut self, cell: &CellKey) -> Vec<CellKey> {
         let dim = cell.dim();
-        if let Some(span) = self.offset_span(dim) {
+        if self.ensure_offsets(dim) {
             let offsets = self
                 .neighbor_offsets
-                .get_or_insert_with(|| Self::build_offsets(dim, span));
-            offsets
-                .iter()
-                .map(|offset| cell.offset_by(offset))
-                .filter(|candidate| self.cell_members.contains_key(candidate))
-                .collect()
+                .as_deref()
+                .expect("offsets initialized");
+            let mut out = Vec::new();
+            match cell {
+                CellKey::I64(base) => {
+                    for offset in offsets.chunks_exact(dim) {
+                        match Self::probe_i64_offset(base, offset, &mut self.probe_scratch) {
+                            Ok(()) => {
+                                let probe = self.probe_scratch.as_slice();
+                                if self.small_cells.contains_key(probe) {
+                                    out.push(CellKey::I64(probe.into()));
+                                }
+                            }
+                            Err(coords) => {
+                                if !self.big_cells.is_empty()
+                                    && self.big_cells.contains_key(coords.as_ref())
+                                {
+                                    out.push(CellKey::Big(coords));
+                                }
+                            }
+                        }
+                    }
+                }
+                CellKey::Big(base) => {
+                    for offset in offsets.chunks_exact(dim) {
+                        let candidate = offset_big_coords(base, offset);
+                        if self.contains_cell(&candidate) {
+                            out.push(candidate);
+                        }
+                    }
+                }
+            }
+            out
         } else {
-            self.cell_members
-                .keys()
-                .filter(|other| other.is_neighbor(cell, &self.max_cell_delta))
-                .cloned()
-                .collect()
+            let mut out = Vec::new();
+            match cell {
+                CellKey::I64(base) => {
+                    for key in self.small_cells.keys() {
+                        if is_neighbor_i64(key, base, &self.max_cell_delta) {
+                            out.push(CellKey::I64(key.clone()));
+                        }
+                    }
+                    for key in self.big_cells.keys() {
+                        if is_neighbor_coords_i64(key, base, &self.max_cell_delta) {
+                            out.push(CellKey::Big(key.clone()));
+                        }
+                    }
+                }
+                CellKey::Big(base) => {
+                    for key in self.small_cells.keys() {
+                        if is_neighbor_coords_i64(base, key, &self.max_cell_delta) {
+                            out.push(CellKey::I64(key.clone()));
+                        }
+                    }
+                    for key in self.big_cells.keys() {
+                        if is_neighbor_coords(key, base, &self.max_cell_delta) {
+                            out.push(CellKey::Big(key.clone()));
+                        }
+                    }
+                }
+            }
+            out
         }
     }
 
@@ -902,15 +1078,152 @@ impl CellNeighborhoodDetector {
         let close = 4.0 * (dim + 2) as f64 * f64::EPSILON * limit.abs() + 1e-300;
         let mut neighbors = 0;
         for cell in cells {
-            let Some(members) = self.cell_members.get(cell) else {
+            let Some(members) = self.get_members(cell) else {
                 continue;
             };
-            for row in members.live_slice().chunks_exact(dim) {
-                if within_radius(row, values, limit, close) {
-                    neighbors += 1;
-                    if neighbors >= self.k {
+            if accumulate_members(members, values, dim, limit, close, self.k, &mut neighbors) {
+                return 0.0;
+            }
+        }
+        1.0 - (neighbors as f64) / (self.k as f64)
+    }
+
+    fn score_uncached_i64(&mut self, values: &[f64]) -> f64 {
+        let dim = values.len();
+        let limit = self.distance_limit_sq;
+        let close = 4.0 * (dim + 2) as f64 * f64::EPSILON * limit.abs() + 1e-300;
+        let mut neighbors = 0;
+        if self.ensure_offsets(dim) {
+            let offsets = self
+                .neighbor_offsets
+                .as_deref()
+                .expect("offsets initialized");
+            for offset in offsets.chunks_exact(dim) {
+                match Self::probe_i64_offset(&self.coord_scratch, offset, &mut self.probe_scratch) {
+                    Ok(()) => {
+                        if let Some(members) = self.small_cells.get(self.probe_scratch.as_slice()) {
+                            if accumulate_members(
+                                members,
+                                values,
+                                dim,
+                                limit,
+                                close,
+                                self.k,
+                                &mut neighbors,
+                            ) {
+                                return 0.0;
+                            }
+                        }
+                    }
+                    Err(coords) => {
+                        if !self.big_cells.is_empty() {
+                            if let Some(members) = self.big_cells.get(coords.as_ref()) {
+                                if accumulate_members(
+                                    members,
+                                    values,
+                                    dim,
+                                    limit,
+                                    close,
+                                    self.k,
+                                    &mut neighbors,
+                                ) {
+                                    return 0.0;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            for (key, members) in &self.small_cells {
+                if is_neighbor_i64(key, &self.coord_scratch, &self.max_cell_delta)
+                    && accumulate_members(
+                        members,
+                        values,
+                        dim,
+                        limit,
+                        close,
+                        self.k,
+                        &mut neighbors,
+                    )
+                {
+                    return 0.0;
+                }
+            }
+            for (key, members) in &self.big_cells {
+                if is_neighbor_coords_i64(key, &self.coord_scratch, &self.max_cell_delta)
+                    && accumulate_members(
+                        members,
+                        values,
+                        dim,
+                        limit,
+                        close,
+                        self.k,
+                        &mut neighbors,
+                    )
+                {
+                    return 0.0;
+                }
+            }
+        }
+        1.0 - (neighbors as f64) / (self.k as f64)
+    }
+
+    fn score_uncached_big(&mut self, values: &[f64], query: &[CellCoord]) -> f64 {
+        let dim = values.len();
+        let limit = self.distance_limit_sq;
+        let close = 4.0 * (dim + 2) as f64 * f64::EPSILON * limit.abs() + 1e-300;
+        let mut neighbors = 0;
+        if self.ensure_offsets(dim) {
+            let offsets = self
+                .neighbor_offsets
+                .as_deref()
+                .expect("offsets initialized");
+            for offset in offsets.chunks_exact(dim) {
+                let candidate = offset_big_coords(query, offset);
+                if let Some(members) = self.get_members(&candidate) {
+                    if accumulate_members(
+                        members,
+                        values,
+                        dim,
+                        limit,
+                        close,
+                        self.k,
+                        &mut neighbors,
+                    ) {
                         return 0.0;
                     }
+                }
+            }
+        } else {
+            for (key, members) in &self.small_cells {
+                if is_neighbor_coords_i64(query, key, &self.max_cell_delta)
+                    && accumulate_members(
+                        members,
+                        values,
+                        dim,
+                        limit,
+                        close,
+                        self.k,
+                        &mut neighbors,
+                    )
+                {
+                    return 0.0;
+                }
+            }
+            for (key, members) in &self.big_cells {
+                if is_neighbor_coords(key, query, &self.max_cell_delta)
+                    && accumulate_members(
+                        members,
+                        values,
+                        dim,
+                        limit,
+                        close,
+                        self.k,
+                        &mut neighbors,
+                    )
+                {
+                    return 0.0;
                 }
             }
         }
@@ -930,19 +1243,51 @@ impl CellNeighborhoodDetector {
         if !self.ready() {
             return Ok(0.0);
         }
-        let query = CellKey::from_point(values, self.radius_m, self.radius_e);
-        if let Some((cell, candidates)) = &self.neighbor_cache {
-            if *cell == query {
-                return Ok(self.score_cells(values, candidates));
+        match fill_cell_coords(
+            values,
+            self.radius_m,
+            self.radius_e,
+            &mut self.coord_scratch,
+        ) {
+            Ok(()) => {
+                if let Some((CellKey::I64(cached), candidates)) = &self.neighbor_cache {
+                    if cached.as_ref() == self.coord_scratch.as_slice() {
+                        return Ok(self.score_cells(values, candidates));
+                    }
+                }
+                if !self.small_cells.contains_key(self.coord_scratch.as_slice()) {
+                    return Ok(self.score_uncached_i64(values));
+                }
+                let query = CellKey::I64(self.coord_scratch.as_slice().into());
+                let candidates = self.candidate_cells(&query);
+                let score = self.score_cells(values, &candidates);
+                self.neighbor_cache = Some((query, candidates));
+                Ok(score)
+            }
+            Err((idx, big)) => {
+                let coords = finish_big_cell(
+                    &self.coord_scratch,
+                    idx,
+                    big,
+                    values,
+                    self.radius_m,
+                    self.radius_e,
+                );
+                if let Some((CellKey::Big(cached), candidates)) = &self.neighbor_cache {
+                    if cached.as_ref() == coords.as_ref() {
+                        return Ok(self.score_cells(values, candidates));
+                    }
+                }
+                if !self.big_cells.contains_key(coords.as_ref()) {
+                    return Ok(self.score_uncached_big(values, &coords));
+                }
+                let query = CellKey::Big(coords);
+                let candidates = self.candidate_cells(&query);
+                let score = self.score_cells(values, &candidates);
+                self.neighbor_cache = Some((query, candidates));
+                Ok(score)
             }
         }
-
-        let candidates = self.candidate_cells(&query);
-        let score = self.score_cells(values, &candidates);
-        if self.cell_members.contains_key(&query) {
-            self.neighbor_cache = Some((query, candidates));
-        }
-        Ok(score)
     }
 
     /// Export learned state in FIFO arrival order (oldest first).
@@ -997,16 +1342,28 @@ impl CellNeighborhoodDetector {
         self.dim = dim;
         self.samples_seen = state.samples_seen;
         if let Some(d) = dim {
+            self.coord_scratch.reserve(d);
+            self.probe_scratch.reserve(d);
             self.window_cells.reserve(rows);
             self.window_points.reserve(state.window.len());
             for row in state.window.chunks_exact(d) {
                 let cell = CellKey::from_point(row, self.radius_m, self.radius_e);
-                self.window_cells.push_back(cell.clone());
+                match &cell {
+                    CellKey::I64(key) => {
+                        self.small_cells
+                            .entry(key.clone())
+                            .or_insert_with(|| CellMembers::new(d))
+                            .append(row);
+                    }
+                    CellKey::Big(key) => {
+                        self.big_cells
+                            .entry(key.clone())
+                            .or_insert_with(|| CellMembers::new(d))
+                            .append(row);
+                    }
+                }
+                self.window_cells.push_back(cell);
                 self.window_points.extend(row.iter().copied());
-                self.cell_members
-                    .entry(cell)
-                    .or_insert_with(|| CellMembers::new(d))
-                    .append(row);
             }
         }
         Ok(())

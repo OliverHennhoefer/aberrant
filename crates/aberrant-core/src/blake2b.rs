@@ -93,6 +93,29 @@ impl KeyedHash {
     pub(crate) fn hash(&self, data: &[u8]) -> u64 {
         finish(self.0, 128, data)
     }
+
+    pub(crate) fn hash_chunks<'a>(&self, chunks: impl IntoIterator<Item = &'a [u8]>) -> u64 {
+        let mut h = self.0;
+        let mut count = 128_u128;
+        let mut block = [0_u8; 128];
+        let mut filled = 0_usize;
+        for mut chunk in chunks {
+            while !chunk.is_empty() {
+                if filled == 128 {
+                    count += 128;
+                    blake2b_compress(&mut h, &block, count, false);
+                    filled = 0;
+                }
+                let take = (128 - filled).min(chunk.len());
+                block[filled..filled + take].copy_from_slice(&chunk[..take]);
+                filled += take;
+                chunk = &chunk[take..];
+            }
+        }
+        block[filled..].fill(0);
+        blake2b_compress(&mut h, &block, count + filled as u128, true);
+        h[0]
+    }
 }
 
 fn finish(mut h: [u64; 8], mut count: u128, mut data: &[u8]) -> u64 {
@@ -134,5 +157,34 @@ mod tests {
         assert_eq!(sign.hash(&[1; 128]) as u8, 171);
         assert_eq!(index.hash(&[1; 301]), 2_745_002_962_592_603_352);
         assert_eq!(sign.hash(&[1; 301]) as u8, 104);
+    }
+
+    #[test]
+    fn hash_chunks_matches_hash_across_boundaries() {
+        let payload: Vec<u8> = (0..385_usize).map(|i| (i.wrapping_mul(37)) as u8).collect();
+        for digest_size in [1_u8, 8] {
+            let hasher = KeyedHash::new(99, digest_size);
+            assert_eq!(hasher.hash_chunks(std::iter::empty()), hasher.hash(b""));
+            assert_eq!(hasher.hash_chunks([&[][..], &[][..]]), hasher.hash(b""));
+            for len in [0, 1, 17, 127, 128, 129, 255, 256, 257, 301, 385] {
+                let data = &payload[..len];
+                let expected = hasher.hash(data);
+                assert_eq!(hasher.hash_chunks([data]), expected);
+                assert_eq!(hasher.hash_chunks([&[][..], data, &[][..]]), expected);
+                for step in [1, 7, 16, 64, 127, 128, 129] {
+                    let mut parts: Vec<&[u8]> = Vec::new();
+                    parts.push(&[]);
+                    for chunk in data.chunks(step) {
+                        parts.push(chunk);
+                        parts.push(&[]);
+                    }
+                    assert_eq!(
+                        hasher.hash_chunks(parts),
+                        expected,
+                        "mismatch for digest={digest_size}, len={len}, step={step}"
+                    );
+                }
+            }
+        }
     }
 }

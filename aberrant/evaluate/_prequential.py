@@ -117,7 +117,11 @@ class PrequentialEvaluator(EvaluationBackend):
             raise TypeError("model must satisfy ModelProtocol or be a DetectorConfig")
 
         self._init_backend(backend)
-        self._ranking = RankingMetrics(enabled=metrics, window_size=metric_window_size)
+        self._ranking = RankingMetrics(
+            enabled=metrics,
+            window_size=metric_window_size,
+            use_rust=self._rust is not None,
+        )
         self._metrics_enabled = metrics
         self.model: ModelProtocol = (
             resolved.build(backend=backend)

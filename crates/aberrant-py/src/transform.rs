@@ -7,7 +7,7 @@
     clippy::needless_pass_by_value,
     reason = "owned buffer arguments at the Python boundary"
 )]
-use crate::buffers::check;
+use crate::buffers::{check, vectors};
 use aberrant_core::transform;
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::PyValueError;
@@ -301,11 +301,7 @@ fn pca_matrix(
     let width = values
         .item_count()
         .saturating_add(usize::from(residual.is_some()));
-    check(
-        values.dimensions() == 1
-            && values.shape() == projected.shape()
-            && out.shape() == [width, width],
-    )?;
+    check(vectors(&values, [&projected]) && out.shape() == [width, width])?;
     let matrix = transform::rank_one(&values.to_vec(py)?, projected.to_vec(py)?, decay, residual)
         .map_err(PyValueError::new_err)?;
     out.copy_from_slice(py, &matrix)

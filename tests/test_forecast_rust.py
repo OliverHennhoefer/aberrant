@@ -15,6 +15,7 @@ from aberrant.forecast import (
     interval,
     nonconformity,
 )
+from aberrant.forecast._arithmetic import LeadErrors
 
 
 def _restore(model, monkeypatch):
@@ -223,3 +224,21 @@ def test_native_kernel_validation_and_readonly_atomicity():
     with pytest.raises(ValueError):
         rs.centered_preview([1.0, 2.0], [3.0, 4.0], (5.0, 6.0), before, after, 8)
     np.testing.assert_array_equal(before, np.full((2, 2), -1.0))
+
+
+def test_lead_errors_legacy_unpickling_defaults_to_auto(monkeypatch):
+    pytest.importorskip("aberrant_rs")
+    errors = LeadErrors(3, 0.1, 1e-6, backend="rust")
+    state = errors.__getstate__()
+    del state["_backend"]
+
+    restored = LeadErrors.__new__(LeadErrors)
+    restored.__setstate__(state)
+    assert restored._backend == "auto"
+    assert restored._rust is not None
+
+    monkeypatch.setattr(backend, "rust_module", lambda: None)
+    fallback = LeadErrors.__new__(LeadErrors)
+    fallback.__setstate__(state)
+    assert fallback._backend == "auto"
+    assert fallback._rust is None

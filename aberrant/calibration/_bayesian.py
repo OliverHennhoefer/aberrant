@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import math
+import sys
 from collections.abc import Hashable
 from dataclasses import dataclass
+from typing import Any
 
 from aberrant._utils.backend import Backend, rust_module
 from aberrant.calibration._conformal import SortedScores
@@ -126,6 +128,26 @@ class _Run:
     pred: StudentT
 
 
+def _build_tracker(history: ScoreHistory, runs: list[_Run]) -> Any:
+    if history._native is None:
+        return None
+    rust = rust_module()
+    if rust is None or not all(0 <= r.length <= sys.maxsize for r in runs):
+        return None
+    return rust.BayesTracker(
+        [
+            (
+                r.length,
+                r.w,
+                (r.st.n, r.st.mean, r.st.ss),
+                (r.prior.m, r.prior.k, r.prior.a, r.prior.b),
+                (r.pred.nu, r.pred.mu, r.pred.sigma),
+            )
+            for r in runs
+        ]
+    )
+
+
 class BOCPD:
     """Bayesian online changepoint detection with a NIG model per regime.
 
@@ -144,25 +166,80 @@ class BOCPD:
         self.hazard = 1 / max(lam, 1)
         self.max_runs = max_runs
         self.min_weight = min_weight
-        self.runs: list[_Run] = []
+        self._runs: list[_Run] = []
+        self._native: Any = _build_tracker(history, self._runs)
         self._last_q: float | None = None
 
+    @property
+    def runs(self) -> list[_Run]:
+        if self._native is not None:
+            return [
+                _Run(length, w, _Suff(*st), _Prior(*prior), StudentT(*pred))
+                for length, w, st, prior, pred in self._native.export()
+            ]
+        return self._runs
+
+    @runs.setter
+    def runs(self, value: list[_Run]) -> None:
+        native = _build_tracker(self.history, value)
+        if native is not None:
+            self._native = native
+            self._runs = []
+        else:
+            self._native = None
+            self._runs = value
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = vars(self).copy()
+        state.pop("_native", None)
+        state.pop("_runs", None)
+        state["runs"] = self.runs
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        state = state.copy()
+        runs = state.pop("runs", None)
+        if runs is None:
+            runs = state.pop("_runs", [])
+        else:
+            state.pop("_runs", None)
+        state.pop("_native", None)
+        vars(self).update(state)
+        self._runs = []
+        self._native = None
+        self.runs = runs
+
     def quantile(self, p: float) -> float:
-        if not self.runs:
-            return math.inf
-        q = _mixture(
-            self.history,
-            [r.pred for r in self.runs],
-            [r.w for r in self.runs],
-            p,
-            self._last_q,
-        )
+        if self._native is not None:
+            if not self._native:
+                return math.inf
+            result = self._native.quantile(p, self._last_q)
+            if result is None:
+                runs = self.runs
+                q = t_mixture_quantile(
+                    [r.pred for r in runs], [r.w for r in runs], p, self._last_q
+                )
+            else:
+                q = float(result)
+        else:
+            if not self._runs:
+                return math.inf
+            q = _mixture(
+                self.history,
+                [r.pred for r in self._runs],
+                [r.w for r in self._runs],
+                p,
+                self._last_q,
+            )
         if math.isfinite(q):
             self._last_q = q
         return q
 
     def survival(self, max_age: int) -> list[float]:
         """``P(r_t > a)``: the score ``a`` steps back is in the current regime."""
+        if self._native is not None and max_age > 0:
+            out: list[float] = self._native.survival(max_age)
+            return out
         out = [0.0] * max_age
         for r in self.runs:
             if r.length > 0:
@@ -173,44 +250,28 @@ class BOCPD:
 
     def observe(self, x: float) -> None:
         hazard = self.hazard
-        if not self.runs:
-            self.runs = [self._fresh(x, 1.0)]
-            return
-        runs = self.runs
-        prior = _empirical_prior(self.history)
-        rust = rust_module() if self.history._native is not None else None
-        if rust is not None:
-            # Only the bounded list crosses the extension boundary. Keep
-            # arbitrary-size run lengths and delayed feedback keys in Python.
-            previous = [
-                (
-                    r.w,
-                    (r.st.n, r.st.mean, r.st.ss),
-                    (r.prior.m, r.prior.k, r.prior.a, r.prior.b),
-                    (r.pred.nu, r.pred.mu, r.pred.sigma),
-                )
-                for r in runs
-            ]
-            updated = rust.bayes_update(
-                previous,
+        if self._native is not None:
+            if not self._native:
+                self.runs = [self._fresh(x, 1.0)]
+                return
+            prior = _empirical_prior(self.history)
+            if self._native.observe(
                 (prior.m, prior.k, prior.a, prior.b),
                 x,
                 hazard,
                 self.max_runs,
                 self.min_weight,
-            )
-            if updated is not None:
-                self.runs = [
-                    _Run(
-                        1 if source is None else runs[source].length + 1,
-                        weight,
-                        _Suff(*stats),
-                        prior if source is None else runs[source].prior,
-                        StudentT(*prediction),
-                    )
-                    for source, weight, stats, prediction in updated
-                ]
+            ):
                 return
+            # Preserve arbitrary-precision run lengths and Python fallback semantics.
+            self._runs = self.runs
+            self._native = None
+        else:
+            if not self._runs:
+                self._runs = [self._fresh(x, 1.0)]
+                return
+            prior = _empirical_prior(self.history)
+        runs = self._runs
         log_cp = math.log(hazard) + t_log_pdf(x, _predictive(prior, _Suff()))
         top = log_cp
         # A unit hazard (lambda = 1) forces a changepoint every step.
@@ -241,7 +302,7 @@ class BOCPD:
             del kept[smallest]
         for r in kept:
             r.w /= kept_weight
-        self.runs = kept
+        self._runs = kept
 
     def _fresh(self, x: float, w: float, prior: _Prior | None = None) -> _Run:
         prior = prior or _empirical_prior(self.history)
@@ -329,7 +390,13 @@ class ChangepointCP:
 
     def predict(self, key: Hashable) -> float:
         if self.scores._native is not None:
-            runs = [(min(r.length, self.scores.max_len), r.w) for r in self.model.runs]
+            runs = (
+                self.model._native.weights_by_length(self.scores.max_len)
+                if self.model._native is not None
+                else [
+                    (min(r.length, self.scores.max_len), r.w) for r in self.model.runs
+                ]
+            )
             return float(self.scores._native.changepoint(runs, self.alpha))
         items = self.scores.items
         if not items:
