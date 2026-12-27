@@ -3,11 +3,13 @@
 import math
 import pickle
 import random
+from collections import deque
 
 import pytest
 
 from aberrant._utils import backend
 from aberrant.calibration import CALIBRATORS, ScoreCalibrator, ScoreHistory
+from aberrant.calibration._conformal import SortedScores
 from aberrant.exceptions import ValidationError
 from tests.backend_helpers import switch_backend
 
@@ -167,3 +169,195 @@ def test_direct_history_keeps_integer_range_and_types():
     history.push(2**53)
     assert history.spread(2) == 2**53 + 1
     assert all(type(x) is int for x in history.recent(2))
+
+
+def test_conformal_quantile_beta_above_one_skips_window_copy(monkeypatch):
+    pytest.importorskip("aberrant_rs")
+    empty_rs = ScoreHistory(10, backend="rust")
+    empty_py = ScoreHistory(10, backend="python")
+    for beta in (1.0 + 1e-15, 1.5, 2, math.inf, 1e308, math.nan):
+        assert (
+            empty_rs.conformal_quantile(beta).hex()
+            == empty_py.conformal_quantile(beta).hex()
+        )
+
+    history = ScoreHistory(10, backend="rust")
+    reference = ScoreHistory(10, backend="python")
+    for value in (1.0, 2.0, 3.0):
+        history.push(value)
+        reference.push(value)
+
+    for bad_beta, exc in (
+        (math.nan, ValueError),
+        (math.inf, OverflowError),
+        (1e308, OverflowError),
+    ):
+        with pytest.raises(exc):
+            reference.conformal_quantile(bad_beta)
+        with pytest.raises(exc):
+            history.conformal_quantile(bad_beta)
+
+    def fail_copy(self):
+        raise AssertionError("window_sorted should not be copied for beta > 1.0")
+
+    monkeypatch.setattr(ScoreHistory, "window_sorted", property(fail_copy))
+    for beta in (1.0 + 1e-15, 1.5, 2, math.inf):
+        assert empty_rs.conformal_quantile(beta) == math.inf
+    for beta in (1.0 + 1e-15, 1.5, 2):
+        assert history.conformal_quantile(beta) == math.inf
+
+
+def test_native_thresholds_edge_cases():
+    rs = pytest.importorskip("aberrant_rs")
+    empty = rs.CalibrationWindow(3, 5)
+    assert [
+        x.hex() for x in empty.thresholds([0.1, 1.0, -0.5, -math.inf], 0.0, False)
+    ] == [
+        math.inf.hex(),
+        (-math.inf).hex(),
+        math.inf.hex(),
+        math.inf.hex(),
+    ]
+    assert [
+        x.hex() for x in empty.thresholds([0.1, 1.0, -0.5, -math.inf], 0.0, True)
+    ] == [
+        (0.0).hex(),
+        (-0.0).hex(),
+        (0.0).hex(),
+        (0.0).hex(),
+    ]
+
+    zero = rs.CalibrationWindow(3, 5)
+    zero.push(0.0, 0.0)
+    alphas = [0.1, 0.5, 1.0, -0.5, math.inf]
+    py_zero = ScoreHistory(3, backend="python")
+    py_zero.push(0.0)
+
+    def aggregate_expected(history, cap):
+        out = []
+        for alpha in alphas:
+            q = history.conformal_quantile(1 - alpha)
+            out.append((q if math.isfinite(q) else (cap if q > 0 else -cap)).hex())
+        return out
+
+    assert [x.hex() for x in zero.thresholds(alphas, 0.0, False)] == [
+        py_zero.cap(py_zero.conformal_quantile(1 - a)).hex() for a in alphas
+    ]
+    assert [x.hex() for x in zero.thresholds(alphas, 0.0, True)] == aggregate_expected(
+        py_zero, 0.0
+    )
+
+    window = rs.CalibrationWindow(3, 5)
+    py_window = ScoreHistory(3, backend="python")
+    for score in (1.0, 2.0, 3.0):
+        window.push(score, 3.0)
+        py_window.push(score)
+    assert [x.hex() for x in window.thresholds(alphas, 3.0, False)] == [
+        py_window.cap(py_window.conformal_quantile(1 - a)).hex() for a in alphas
+    ]
+    assert [
+        x.hex() for x in window.thresholds(alphas, 3.0, True)
+    ] == aggregate_expected(py_window, 3.0)
+    for aggregate in (False, True):
+        with pytest.raises(ValueError):
+            window.thresholds([math.nan], 3.0, aggregate)
+        for bad_alpha in (-math.inf, -1e308):
+            with pytest.raises(OverflowError):
+                window.thresholds([bad_alpha], 3.0, aggregate)
+
+
+@pytest.mark.parametrize("method", ["nexcp", "belief", "cpcp"])
+def test_active_backend_checks_method_scores_native(method):
+    pytest.importorskip("aberrant_rs")
+    calibrator = ScoreCalibrator(method, alpha=0.1, window_size=25)
+    assert calibrator.active_backend == "rust"
+    calibrator.method.scores._native = None
+    assert calibrator.active_backend == "python"
+
+
+def test_sorted_scores_legacy_unpickling_and_atomic_replay(monkeypatch):
+    pytest.importorskip("aberrant_rs")
+
+    for extra in ({}, {"_weights": []}):
+        legacy = SortedScores.__new__(SortedScores)
+        legacy.__setstate__(
+            {
+                "max_len": 4,
+                "items": [(1.0, 0)],
+                "_recent": deque([1.0]),
+                "n": 1,
+                **extra,
+            }
+        )
+        assert legacy.backend == "auto"
+        assert legacy._native is None
+        assert legacy._weights == []
+        assert legacy.items == [(1.0, 0)]
+        assert list(legacy._recent) == [1.0]
+
+        round_tripped = pickle.loads(pickle.dumps(legacy))
+        assert round_tripped.backend == "auto"
+        assert round_tripped._native is None
+        assert round_tripped._weights == []
+        assert round_tripped.items == [(1.0, 0)]
+        assert list(round_tripped._recent) == [1.0]
+
+    weighted = SortedScores.__new__(SortedScores)
+    weighted.__setstate__(
+        {
+            "max_len": 4,
+            "_weights": [1.0, 0.5, 0.25, 0.125],
+            "items": [(1.0, 0), (2.0, 1)],
+            "_recent": deque([1.0, 2.0]),
+            "n": 2,
+        }
+    )
+    assert weighted.backend == "auto"
+    assert weighted._native is not None
+    assert weighted._native.recent() == [1.0, 2.0]
+    assert weighted.items == []
+    assert list(weighted._recent) == []
+
+    nonfinite = SortedScores.__new__(SortedScores)
+    nonfinite.__setstate__(
+        {
+            "backend": "auto",
+            "max_len": 4,
+            "_weights": [1.0, 0.5, 0.25, 0.125],
+            "items": [(1.0, 0)],
+            "_recent": deque([1.0, math.nan]),
+            "n": 2,
+        }
+    )
+    assert nonfinite._native is None
+    assert nonfinite.items == [(1.0, 0)]
+    assert math.isnan(list(nonfinite._recent)[1])
+
+    class FailingWindow:
+        def __init__(self, size, weights):
+            self.calls = 0
+
+        def push(self, score):
+            self.calls += 1
+            if self.calls == 2:
+                raise ValueError("boom")
+
+    class FakeModule:
+        WeightedWindow = FailingWindow
+
+    monkeypatch.setattr(backend, "rust_module", lambda: FakeModule)
+    failing = SortedScores.__new__(SortedScores)
+    with pytest.raises(ValueError, match="boom"):
+        failing.__setstate__(
+            {
+                "backend": "auto",
+                "max_len": 4,
+                "_weights": [1.0, 0.5],
+                "items": [(1.0, 0), (2.0, 1)],
+                "_recent": deque([1.0, 2.0]),
+                "n": 2,
+            }
+        )
+    assert failing._native is None
+    assert failing.items == [(1.0, 0), (2.0, 1)]
+    assert list(failing._recent) == [1.0, 2.0]
