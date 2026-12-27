@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import math
 from collections import OrderedDict, deque
 from dataclasses import dataclass
 from typing import Any
@@ -467,9 +468,20 @@ class XStream(BaseModel):
 
     @staticmethod
     def _validate_items(x: dict[str, float]) -> list[tuple[str, float]]:
+        if type(x) is dict and x:
+            items = list(x.items())
+            for key, value in items:
+                if (
+                    type(key) is not str
+                    or type(value) is not float
+                    or not math.isfinite(value)
+                ):
+                    break
+            else:
+                return items
         if not x:
             raise ValidationError("Input dictionary cannot be empty")
-        items: list[tuple[str, float]] = []
+        items = []
         for key, value in x.items():
             if not isinstance(key, str):
                 raise ValidationError("All feature keys must be strings")
@@ -513,11 +525,17 @@ class XStream(BaseModel):
         # Every feature updates the same number of coordinates, and bincount
         # adds the weights in order, as adding each feature's terms in turn does.
         weights = np.repeat(values, len(projections[0][0])) * signs
-        return np.bincount(indices, weights=weights, minlength=self.k)
+        projected = np.bincount(indices, weights=weights, minlength=self.k)
+        if not np.all(np.isfinite(projected)):
+            raise OverflowError("Projected feature sum overflowed")
+        return projected
 
-    def _create_state(self) -> _XStreamState:
-        projected = np.vstack(self._init_buffer)
-        deltamax = np.ptp(projected, axis=0) / 2.0
+    def _create_state(
+        self, projected: tuple[np.ndarray, ...] | None = None
+    ) -> _XStreamState:
+        rows = self._init_buffer if projected is None else projected
+        stacked = np.vstack(rows)
+        deltamax = np.ptp(stacked, axis=0) / 2.0
         deltamax[deltamax <= 0.0] = 1.0
 
         chain_dims = self.rng.integers(
@@ -631,13 +649,25 @@ class XStream(BaseModel):
             chains=np.arange(n_chains),
         )
 
-    def _initialize_model(self) -> None:
-        if len(self._init_buffer) < self.warm_up:
-            return
-        projected = tuple(self._init_buffer)
-        state = self._create_state()
-        for point in projected:
-            self._learn_projected(state, point)
+    def _initialize_model(self, candidate: np.ndarray | None = None) -> None:
+        if candidate is None:
+            if len(self._init_buffer) < self.warm_up:
+                return
+            projected = tuple(self._init_buffer)
+        else:
+            if len(self._init_buffer) < self.warm_up - 1:
+                self._init_buffer.append(candidate)
+                return
+            start = 1 if len(self._init_buffer) == self.warm_up else 0
+            projected = (*tuple(self._init_buffer)[start:], candidate)
+        saved_rng = self.rng.state
+        try:
+            state = self._create_state(projected)
+            for point in projected:
+                self._learn_projected(state, point)
+        except BaseException:
+            self.rng.state = saved_rng
+            raise
         self._state = state
         self._init_buffer.clear()
 
@@ -729,8 +759,7 @@ class XStream(BaseModel):
         y = self._project_one(x)
         state = self._state
         if state is None:
-            self._init_buffer.append(y)
-            self._initialize_model()
+            self._initialize_model(y)
             return
         self._learn_projected(state, y)
 

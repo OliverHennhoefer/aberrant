@@ -511,7 +511,7 @@ impl XStream {
         blake2b_u64(payload.as_bytes())
     }
 
-    fn project_into_buf(&mut self, items: &[(&str, f64)]) -> Result<(), XStreamError> {
+    fn validate_items(items: &[(&str, f64)]) -> Result<(), XStreamError> {
         if items.is_empty() {
             return Err(XStreamError::Empty);
         }
@@ -520,6 +520,11 @@ impl XStream {
                 return Err(XStreamError::NotFinite);
             }
         }
+        Ok(())
+    }
+
+    fn project_into_buf(&mut self, items: &[(&str, f64)]) -> Result<(), XStreamError> {
+        Self::validate_items(items)?;
         let k = self.k;
         let nnz = self.nnz;
         let feature_seed = self.feature_seed;
@@ -540,6 +545,9 @@ impl XStream {
             for (&idx, &sign) in indices.iter().zip(signs.iter()) {
                 self.proj_buf[idx] += value * sign;
             }
+        }
+        if !self.proj_buf.iter().all(|v| v.is_finite()) {
+            return Err(XStreamError::Overflow);
         }
         Ok(())
     }
@@ -566,7 +574,7 @@ impl XStream {
         samples_seen: usize,
         samples_in_window: usize,
         completed_windows: usize,
-    ) -> ChainState {
+    ) -> Result<ChainState, XStreamError> {
         let n_splits = n_chains * depth;
         let mut prev_level = vec![usize::MAX; n_splits];
         let mut split_shift = Vec::with_capacity(n_splits);
@@ -593,7 +601,7 @@ impl XStream {
             }
         }
         let hash_offsets_u64: Vec<u64> = hash_offsets_mod.iter().map(|&v| v as u64).collect();
-        let stride = window_size + 1;
+        let stride = window_size.checked_add(1).ok_or(XStreamError::Overflow)?;
         let log2_len = stride.min(MAX_SCORE_TABLE);
         let log2_1p: Vec<f64> = (0..log2_len).map(|c| (1.0 + (c as f64)).log2()).collect();
         let score_table = if depth.saturating_mul(stride) <= MAX_SCORE_TABLE {
@@ -601,7 +609,7 @@ impl XStream {
             for level in 0..depth {
                 let level_f = (level + 1) as f64;
                 for &log_c in &log2_1p {
-                    table.push(2.0_f64.powf(1.0 - (log_c + level_f)));
+                    table.push(super::isolation_score(1.0 - (log_c + level_f)));
                 }
             }
             Some(table)
@@ -609,7 +617,7 @@ impl XStream {
             None
         };
         let total_cells = n_splits * n_hashes;
-        ChainState {
+        Ok(ChainState {
             deltamax,
             chain_dims,
             shift,
@@ -636,14 +644,14 @@ impl XStream {
             last_point: Vec::with_capacity(k),
             last_cells: vec![0; total_cells],
             has_last: false,
-        }
+        })
     }
 
-    fn create_state(&mut self) -> ChainState {
+    fn create_state(&self, buffered: &[&[f64]], rng: &mut Rng) -> Result<ChainState, XStreamError> {
         let k = self.k;
-        let mut min_col = self.init_buffer[0].clone();
-        let mut max_col = self.init_buffer[0].clone();
-        for row in self.init_buffer.iter().skip(1) {
+        let mut min_col = buffered[0].to_vec();
+        let mut max_col = buffered[0].to_vec();
+        for row in buffered.iter().skip(1) {
             for d in 0..k {
                 if row[d] < min_col[d] {
                     min_col[d] = row[d];
@@ -666,20 +674,20 @@ impl XStream {
         let width = self.sketch_width as i64;
 
         let chain_dims: Vec<usize> = (0..n_chains * depth)
-            .map(|_| self.rng.below(k as u64) as usize)
+            .map(|_| rng.below(k as u64) as usize)
             .collect();
         let mut shift = Vec::with_capacity(n_chains * k);
         for _ in 0..n_chains {
             for &dm in &deltamax {
-                shift.push(self.rng.random() * dm);
+                shift.push(rng.random() * dm);
             }
         }
         let max_i32 = i64::from(i32::MAX);
         let hash_coeffs_mod: Vec<i64> = (0..n_hashes * k)
-            .map(|_| self.rng.integers(1, max_i32) % width)
+            .map(|_| rng.integers(1, max_i32) % width)
             .collect();
         let hash_offsets_mod: Vec<i64> = (0..n_chains * depth * n_hashes)
-            .map(|_| self.rng.integers(0, max_i32) % width)
+            .map(|_| rng.integers(0, max_i32) % width)
             .collect();
 
         let sketch_len = self.sketch_len();
@@ -893,28 +901,36 @@ impl XStream {
                 &self.proj_buf,
             );
         }
-        if self.init_buffer.len() == self.warm_up {
-            self.init_buffer.pop_front();
+        let new_point = self.proj_buf.clone();
+        if self.init_buffer.len() < self.warm_up - 1 {
+            self.init_buffer.push_back(new_point);
+            return Ok(());
         }
-        self.init_buffer.push_back(self.proj_buf.clone());
-        if self.init_buffer.len() >= self.warm_up {
-            let mut state = self.create_state();
-            let buffered: Vec<Vec<f64>> = self.init_buffer.iter().cloned().collect();
-            for point in &buffered {
-                Self::learn_projected_into(
-                    self.k,
-                    self.n_chains,
-                    self.depth,
-                    self.n_hashes,
-                    self.sketch_width,
-                    self.window_size,
-                    &mut state,
-                    point,
-                )?;
-            }
-            self.state = Some(state);
-            self.init_buffer.clear();
+        let mut candidate_rng = self.rng.clone();
+        let skip = usize::from(self.init_buffer.len() == self.warm_up);
+        let mut buffered: Vec<&[f64]> = self
+            .init_buffer
+            .iter()
+            .skip(skip)
+            .map(Vec::as_slice)
+            .collect();
+        buffered.push(new_point.as_slice());
+        let mut state = self.create_state(&buffered, &mut candidate_rng)?;
+        for point in &buffered {
+            Self::learn_projected_into(
+                self.k,
+                self.n_chains,
+                self.depth,
+                self.n_hashes,
+                self.sketch_width,
+                self.window_size,
+                &mut state,
+                point,
+            )?;
         }
+        self.rng = candidate_rng;
+        self.state = Some(state);
+        self.init_buffer.clear();
         Ok(())
     }
 
@@ -964,7 +980,7 @@ impl XStream {
             total += if let Some(table) = score_table {
                 table[best_level * stride + best_count]
             } else {
-                2.0_f64.powf(1.0 - best_score)
+                super::isolation_score(1.0 - best_score)
             };
         }
         (total / (n_chains as f64)).clamp(0.0, 1.0)
@@ -976,13 +992,18 @@ impl XStream {
     ///
     /// Returns [`XStreamError`] if empty, non-finite, or overflowing during binning.
     pub fn score(&mut self, items: &[(&str, f64)]) -> Result<f64, XStreamError> {
+        Self::validate_items(items)?;
+        if !self.ready() {
+            return Ok(0.0);
+        }
         self.project_into_buf(items)?;
+        let stride = self
+            .window_size
+            .checked_add(1)
+            .ok_or(XStreamError::Overflow)?;
         let Some(state) = self.state.as_mut() else {
             return Ok(0.0);
         };
-        if state.completed_windows == 0 {
-            return Ok(0.0);
-        }
         Self::compute_cells(
             self.n_chains,
             self.depth,
@@ -991,7 +1012,6 @@ impl XStream {
             state,
             &self.proj_buf,
         )?;
-        let stride = self.window_size + 1;
         let table = state.score_table.as_deref();
         let score = match &state.cms_reference {
             Counters::I8(v) => Self::score_with_counters(
@@ -1205,7 +1225,7 @@ impl XStream {
             s.samples_seen,
             s.samples_in_window,
             s.completed_windows,
-        );
+        )?;
 
         if let (Some(cp), Some(rp)) = (&s.current_points, &s.reference_points) {
             self.recount_points(&mut built, cp, rp)?;
@@ -1316,5 +1336,63 @@ mod tests {
             XStream::feature_seed_u64(None, "x"),
             XStream::feature_seed_u64(Some(42), "x")
         );
+    }
+
+    #[test]
+    fn projection_overflow_returns_error_without_state_change() {
+        let mut model = XStream::new(1, 2, 3, 8, 2, 2, 2, 1.0, None, Some(1), 7).unwrap();
+        for v in [0.0, 1.0, 0.2, 0.8] {
+            model.learn(&[("a", v)]).unwrap();
+        }
+        let before = model.export();
+        let overflow_items = [("a", 1e308), ("a", 1e308)];
+        assert_eq!(model.learn(&overflow_items), Err(XStreamError::Overflow));
+        assert_eq!(model.score(&overflow_items), Err(XStreamError::Overflow));
+        let after = model.export();
+        assert_eq!(after.rng, before.rng);
+        assert_eq!(after.init_buffer, before.init_buffer);
+        assert_eq!(
+            after.state.as_ref().unwrap().samples_seen,
+            before.state.as_ref().unwrap().samples_seen
+        );
+    }
+
+    #[test]
+    fn score_before_ready_validates_without_populating_cache() {
+        let mut model = XStream::new(4, 2, 3, 8, 2, 4, 2, 0.5, None, Some(5), 9).unwrap();
+        assert_eq!(model.score(&[]), Err(XStreamError::Empty));
+        assert_eq!(
+            model.score(&[("x", f64::NAN)]),
+            Err(XStreamError::NotFinite)
+        );
+        assert_eq!(model.score(&[("x", 1.0)]), Ok(0.0));
+        assert!(model.cache.map.is_empty());
+
+        model.learn(&[("a", 0.0)]).unwrap();
+        model.learn(&[("a", 1.0)]).unwrap();
+        assert!(!model.ready());
+        let cached_before = model.cache.map.len();
+        assert_eq!(model.score(&[("unseen", 1.0)]), Ok(0.0));
+        assert_eq!(model.cache.map.len(), cached_before);
+    }
+
+    #[test]
+    fn warmup_overflow_leaves_rng_buffer_and_state_unchanged() {
+        let mut model = XStream::new(1, 1, 1025, 8, 1, 2, 2, 1.0, None, Some(42), 7).unwrap();
+        model.learn(&[("x", 0.0)]).unwrap();
+        let rng_before = model.rng.state();
+        let buffer_before = model.init_buffer.clone();
+        assert_eq!(model.learn(&[("x", 1.0)]), Err(XStreamError::Overflow));
+        assert_eq!(model.rng.state(), rng_before);
+        assert_eq!(model.init_buffer, buffer_before);
+        assert!(model.state.is_none());
+    }
+
+    #[test]
+    fn window_size_max_is_rejected_without_wrapping() {
+        let mut model = XStream::new(1, 1, 1, 1, 1, usize::MAX, 1, 1.0, None, Some(1), 1).unwrap();
+        assert_eq!(model.learn(&[("x", 1.0)]), Err(XStreamError::Overflow));
+        assert!(model.state.is_none());
+        assert!(model.init_buffer.is_empty());
     }
 }

@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 
 from aberrant._utils import backend
+from aberrant.exceptions import ValidationError
 from aberrant.model.forest import XStream
 from tests import score_sequences
 
@@ -314,3 +315,123 @@ def test_import_state_rejects_corrupted_state():
             target = XStream(**params, backend=b)
             with pytest.raises(ValueError):
                 target._import_state(broken)
+
+
+def _matching_sign_pair(model: XStream) -> tuple[str, str]:
+    by_sign: dict[float, str] = {}
+    for i in range(20):
+        name = f"f{i}"
+        _, signs = model._feature_projection(name)
+        sign = float(signs[0])
+        if sign in by_sign:
+            return by_sign[sign], name
+        by_sign[sign] = name
+    raise AssertionError("expected two features with matching sign")
+
+
+@pytest.mark.parametrize("backend_name", ["python", "rust"])
+def test_projection_overflow_raises_without_state_change(backend_name):
+    model = XStream(
+        k=1,
+        n_chains=2,
+        depth=3,
+        sketch_width=8,
+        n_hashes=2,
+        window_size=2,
+        warm_up=2,
+        density=1.0,
+        seed=1,
+        backend=backend_name,
+    )
+    for v in (0.0, 1.0, 0.2, 0.8):
+        model.learn_one({"f0": v})
+    probe = XStream(
+        k=1,
+        n_chains=2,
+        depth=3,
+        sketch_width=8,
+        n_hashes=2,
+        window_size=2,
+        warm_up=2,
+        density=1.0,
+        seed=1,
+        backend="python",
+    )
+    first, second = _matching_sign_pair(probe)
+    before = model._export_state()
+    overflow_event = {first: 1e308, second: 1e308}
+    with pytest.raises(OverflowError):
+        model.learn_one(overflow_event)
+    with pytest.raises(OverflowError):
+        model.score_one(overflow_event)
+    _assert_states_equal(model._export_state(), before)
+
+
+@pytest.mark.parametrize("backend_name", ["python", "rust"])
+def test_warmup_overflow_leaves_rng_buffer_and_state_unchanged(backend_name):
+    model = XStream(
+        k=1,
+        n_chains=1,
+        depth=1025,
+        sketch_width=8,
+        n_hashes=1,
+        window_size=2,
+        warm_up=2,
+        density=1.0,
+        seed=7,
+        backend=backend_name,
+    )
+    model.learn_one({"x": 0.0})
+    before = model._export_state()
+    with pytest.raises(OverflowError):
+        model.learn_one({"x": 1.0})
+    _assert_states_equal(model._export_state(), before)
+    assert model._export_state()["state"] is None
+
+
+def test_score_before_ready_validates_without_populating_cache():
+    model = XStream(
+        k=4,
+        n_chains=2,
+        depth=3,
+        sketch_width=8,
+        n_hashes=2,
+        window_size=4,
+        warm_up=2,
+        density=0.5,
+        seed=5,
+        backend="python",
+    )
+    with pytest.raises(ValidationError, match="empty"):
+        model.score_one({})
+    with pytest.raises(ValidationError, match="finite"):
+        model.score_one({"x": float("nan")})
+    assert model.score_one({"x": 1.0}) == 0.0
+    assert not model._feature_cache
+
+
+def test_validate_items_fast_path_and_fallbacks():
+    class StrSub(str):
+        pass
+
+    class DictSub(dict):
+        pass
+
+    assert XStream._validate_items({"a": 1.0, "b": -2.5}) == [("a", 1.0), ("b", -2.5)]
+    assert XStream._validate_items({"a": True, "b": 3}) == [("a", 1.0), ("b", 3.0)]
+    assert XStream._validate_items({"a": np.float64(1.5)}) == [("a", 1.5)]
+    assert XStream._validate_items({StrSub("a"): 1.0}) == [("a", 1.0)]
+    assert XStream._validate_items(DictSub({"a": 1.0})) == [("a", 1.0)]
+
+    with pytest.raises(ValidationError, match="empty"):
+        XStream._validate_items({})
+    with pytest.raises(ValidationError, match="strings"):
+        XStream._validate_items({1: 1.0})  # type: ignore[dict-item]
+    with pytest.raises(ValidationError, match="Feature 'x' must be finite"):
+        XStream._validate_items({"x": float("nan")})
+    with pytest.raises(ValidationError, match="Feature 'x' must be finite"):
+        XStream._validate_items({"x": float("inf")})
+    with pytest.raises(ValidationError, match="Feature 'x' must be finite"):
+        XStream._validate_items({"x": 10**400})
+    with pytest.raises(ValidationError, match="Feature 'x' must be numeric"):
+        XStream._validate_items({"x": "bad"})  # type: ignore[dict-item]
