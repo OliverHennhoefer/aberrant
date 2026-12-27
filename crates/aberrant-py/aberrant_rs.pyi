@@ -1,6 +1,6 @@
 """Type stubs of the Rust extension module ``aberrant_rs``."""
 
-from collections.abc import Callable
+from collections.abc import Buffer, Callable
 from typing import Any, Self, final
 
 __all__ = [
@@ -14,6 +14,7 @@ __all__ = [
     "ranking_metrics",
     "PeakWindow",
     "grimshaw_grid",
+    "BayesTracker",
     "bayes_quantile",
     "bayes_update",
     "CalibrationWindow",
@@ -666,24 +667,36 @@ def query_difference(
 @final
 class TailWindow:
     def __new__(cls, rows: list[list[float]]) -> Self: ...
-    def learn(self, values: list[float], old: list[float] | None) -> None: ...
+    def learn(self, values: Buffer, old: Buffer | None) -> None: ...
     def row(self, feature: int) -> list[float]: ...
-    def masses(self, x: list[float]) -> tuple[list[float], list[float]]: ...
+    def masses(self, x: Buffer, left_out: Buffer, right_out: Buffer) -> None: ...
 
 @final
 class DigestIndex:
-    def __new__(cls, features: list[tuple[Any, ...]]) -> Self: ...
-    def masses(self, x: list[float], block: int) -> tuple[list[float], list[float]]: ...
+    def __new__(cls, features: list[tuple[Buffer, ...]]) -> Self: ...
+    def masses(
+        self, x: Buffer, left_out: Buffer, right_out: Buffer, block: int
+    ) -> None: ...
 
 def compress_tail(
-    columns: tuple[Any, ...], total: float, growth: float, output: Any
+    columns: tuple[Buffer, ...], total: float, growth: float, output: Buffer
 ) -> int: ...
 def tail_moments(
-    weight: float, state: tuple[Any, Any, Any], delta: Any, cubes: Any, preview: bool
+    weight: float,
+    state: tuple[Buffer, Buffer, Buffer],
+    delta: Buffer,
+    cubes: Buffer,
+    preview: bool,
+    signs: Buffer | None = None,
 ) -> list[float] | None: ...
 def aggregate_tails(
-    left: Any, right: Any, signs: Any, mode: str, block: int
-) -> tuple[float, list[float]]: ...
+    left: Buffer,
+    right: Buffer,
+    signs: Buffer,
+    mode: str,
+    block: int,
+    terms: Buffer | None = None,
+) -> float: ...
 def svm_update(x: Any, mean: Any, m2: Any, count: float, std: Any) -> None: ...
 def svm_scales(m2: Any, count: float, std: Any) -> None: ...
 def svm_support(
@@ -1040,6 +1053,44 @@ def bayes_update(
     ]
     | None
 ): ...
+
+@final
+class BayesTracker:
+    def __new__(
+        cls,
+        runs: list[
+            tuple[
+                int,
+                float,
+                tuple[float, float, float],
+                tuple[float, float, float, float],
+                tuple[float, float, float],
+            ]
+        ],
+    ) -> Self: ...
+    def __len__(self) -> int: ...
+    def observe(
+        self,
+        base: tuple[float, float, float, float],
+        x: float,
+        hazard: float,
+        limit: int,
+        minimum: float,
+    ) -> bool: ...
+    def quantile(self, p: float, guess: float | None = None) -> float | None: ...
+    def survival(self, max_age: int) -> list[float]: ...
+    def weights_by_length(self, cap: int) -> list[tuple[int, float]]: ...
+    def export(
+        self,
+    ) -> list[
+        tuple[
+            int,
+            float,
+            tuple[float, float, float],
+            tuple[float, float, float, float],
+            tuple[float, float, float],
+        ]
+    ]: ...
 
 @final
 class PeakWindow:

@@ -360,3 +360,40 @@ def test_rust_import_state_rejects_corrupted_state():
         target = RandomCutForest(**params, backend="rust")
         with pytest.raises(ValueError):
             target._import_state(broken)
+
+
+def test_rust_import_state_rejects_hardened_invariants():
+    events = score_sequences.make_stream(seed=23, n_events=30, n_features=2)
+    params = {"n_trees": 3, "sample_size": 12, "warm_up": 3, "seed": 24}
+    model = RandomCutForest(**params, backend="rust")
+    for event in events:
+        model.learn_one(event)
+    state = model._export_state()
+
+    def mutate(fn):
+        broken = copy.deepcopy(state)
+        fn(broken)
+        return broken
+
+    cut_nan = np.frombuffer(state["trees"][0]["cut"], dtype="<f8").copy()
+    cut_nan[0] = math.nan
+    low_inf = np.frombuffer(state["trees"][0]["low"], dtype="<f8").copy()
+    low_inf[0] = -math.inf
+    high_arr = np.frombuffer(state["trees"][0]["high"], dtype="<f8").copy()
+    low_inv = np.frombuffer(state["trees"][0]["low"], dtype="<f8").copy()
+    low_inv[0] = high_arr[0] + 1.0
+    cut_dims = np.frombuffer(state["trees"][0]["cut_dim"], dtype="<i8").copy()
+    leaf_idx = int(np.flatnonzero(cut_dims == -1)[0])
+    cut_dims[leaf_idx] = -2
+
+    cases = [
+        mutate(lambda s: s["trees"][0].update(cut=cut_nan.tobytes())),
+        mutate(lambda s: s["trees"][0].update(low=low_inf.tobytes())),
+        mutate(lambda s: s["trees"][0].update(low=low_inv.tobytes())),
+        mutate(lambda s: s["trees"][0].update(cut_dim=cut_dims.tobytes())),
+        mutate(lambda s: s.update(inserted=5)),
+    ]
+    for broken in cases:
+        target = RandomCutForest(**params, backend="rust")
+        with pytest.raises(ValueError):
+            target._import_state(broken)

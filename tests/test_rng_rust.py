@@ -11,6 +11,7 @@ from __future__ import annotations
 import copy
 import pickle
 import secrets
+import sys
 
 import numpy as np
 import pytest
@@ -126,6 +127,33 @@ def test_normal_calls_match_bitwise_and_consume_two_uniforms_each():
         assert expected.tobytes() == actual.tobytes()
         direct.advance(2 * expected.size)
         assert python.state == native.state == direct.state
+
+
+@pytest.mark.parametrize(
+    "method, args",
+    [
+        ("raw_many", (sys.maxsize,)),
+        ("random_many", (sys.maxsize,)),
+        ("sample", (sys.maxsize, sys.maxsize)),
+    ],
+)
+def test_impossible_output_sizes_fail_before_drawing(method, args):
+    rng = aberrant_rs.Rng(3)
+    before = rng.state
+    with pytest.raises(MemoryError):
+        getattr(rng, method)(*args)
+    assert rng.state == before
+
+
+@pytest.mark.parametrize("span", [37, 2**32 - 1, 2**32, 2**32 + 1, 2**63 + 1])
+def test_bounded_draw_with_a_zero_first_word(span):
+    py, rs = Rng(7, backend="python"), aberrant_rs.Rng(7)
+    # Force the rare rejection path even at small bounds. A power of two
+    # accepts zero immediately.
+    py.state = rs.state = 0, py.state[1]
+    assert rs.integers(span) == py.integers(span, dtype=np.uint64)
+    assert rs.state == py.state
+    assert rs.raw() == py.raw()
 
 
 def test_bulk_draws_match():
@@ -261,6 +289,21 @@ def test_array_draw_failure_preserves_state(method, dtype):
     output = np.empty(10, dtype=dtype)
     output.flags.writeable = False
     extra = [137] if method == "fill_bounded" else []
-    with pytest.raises(BufferError):
+    with pytest.raises(BufferError, match="read-only"):
         getattr(rng, method)(output, *extra)
     assert before == rng.state
+
+    # A writable strided view must receive the original stream, in order.
+    expected = Rng(7, backend="python")
+    actual = np.zeros(20, dtype=dtype)
+    getattr(rng, method)(actual[::-2], *extra)
+    if method == "fill_bounded":
+        values = expected.integers(137, size=10, dtype=np.uint64)
+    elif method == "fill_random":
+        values = expected.random(10)
+    else:
+        values = expected.raw(10)
+    np.testing.assert_array_equal(actual[::-2], values, strict=True)
+    assert not actual[::2].any()
+    assert expected.state == rng.state
+    assert expected.raw() == rng.raw()

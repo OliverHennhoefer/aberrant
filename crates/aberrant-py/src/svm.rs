@@ -1,7 +1,7 @@
 //! Portable arrays on the Python side, row-wise arithmetic in Rust.
 
 #![allow(clippy::needless_pass_by_value, reason = "PyO3 extracts owned buffers")]
-use crate::buffers::check;
+use crate::buffers::{check, vectors, writable};
 use aberrant_core::svm;
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::PyValueError;
@@ -17,13 +17,7 @@ fn svm_update(
     std: PyBuffer<f64>,
 ) -> PyResult<()> {
     check(
-        x.dimensions() == 1
-            && x.shape() == mean.shape()
-            && mean.shape() == m2.shape()
-            && m2.shape() == std.shape()
-            && !mean.readonly()
-            && !m2.readonly()
-            && !std.readonly(),
+        vectors(&x, [&mean, &m2, &std]) && !mean.readonly() && !m2.readonly() && !std.readonly(),
     )?;
     let mut centers = mean.to_vec(py)?;
     let mut sums = m2.to_vec(py)?;
@@ -36,7 +30,8 @@ fn svm_update(
 
 #[pyfunction]
 fn svm_scales(py: Python<'_>, m2: PyBuffer<f64>, count: f64, std: PyBuffer<f64>) -> PyResult<()> {
-    check(m2.dimensions() == 1 && m2.shape() == std.shape())?;
+    check(vectors(&m2, [&std]))?;
+    writable(&std)?;
     std.copy_from_slice(py, &svm::scales(&m2.to_vec(py)?, count))
 }
 

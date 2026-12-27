@@ -12,12 +12,18 @@ from aberrant.base import ForecasterProtocol
 from aberrant.catalog import (
     ComponentConfig,
     DetectorConfig,
+    build_detector,
     create_forecaster,
     create_model,
     create_transformer,
+    detector_capabilities,
+    model_capabilities,
+    resolve_detector_config,
 )
 from aberrant.evaluate import PrequentialEvaluator
+from aberrant.exceptions import ConfigurationError, MissingOptionalDependencyError
 from aberrant.forecast import SeasonalNaive
+from aberrant.model.distance import knn as knn_module
 from tests.catalog_cases import (
     MODEL_IDS,
     TRANSFORMER_IDS,
@@ -222,3 +228,140 @@ def test_unavailable_rust_fails_only_on_a_required_build(monkeypatch):
             build(backend="rust")
         with pytest.raises(ValueError, match="backend"):
             build(backend="unknown")
+
+
+def test_metadata_inspection_avoids_probing_pinned_rust_and_faiss(monkeypatch):
+    backend.rust_module.cache_clear()
+    rust_imports = Mock()
+    faiss_imports = Mock()
+    monkeypatch.setattr(backend, "importlib", rust_imports)
+    monkeypatch.setattr(knn_module, "import_module", faiss_imports)
+
+    pinned_configs = [
+        (
+            DetectorConfig(
+                ComponentConfig("moving_zscore", {"window_size": 10, "backend": "rust"})
+            ),
+            10,
+        ),
+        (DetectorConfig(ComponentConfig("knn", {"backend": "rust"})), 10),
+        (DetectorConfig(ComponentConfig("knn", {"backend": "faiss"})), 10),
+        (
+            DetectorConfig(
+                ComponentConfig(
+                    "score_ensemble",
+                    {
+                        "models": [
+                            {"id": "random", "params": {"seed": 7, "backend": "rust"}},
+                            {"id": "knn", "params": {"backend": "faiss"}},
+                        ]
+                    },
+                )
+            ),
+            60,
+        ),
+        (
+            DetectorConfig(
+                ComponentConfig(
+                    "residual_detector",
+                    {
+                        "target": "y",
+                        "model": {
+                            "id": "ensemble_forecaster",
+                            "params": {
+                                "forecasters": [
+                                    {
+                                        "id": "lag_forecaster",
+                                        "params": {
+                                            "regressor": {
+                                                "id": "rls_regressor",
+                                                "params": {"backend": "rust"},
+                                            }
+                                        },
+                                    },
+                                    {
+                                        "id": "seasonal_naive",
+                                        "params": {
+                                            "season_length": 4,
+                                            "backend": "rust",
+                                        },
+                                    },
+                                ]
+                            },
+                        },
+                    },
+                )
+            ),
+            None,
+        ),
+    ]
+
+    for config, expected_warm_up in pinned_configs:
+        caps = model_capabilities(config.model.id, config.model.params)
+        assert caps.warm_up == expected_warm_up
+        resolved = resolve_detector_config(config)
+        assert resolved.capabilities == caps
+        assert detector_capabilities(config) == caps
+
+    rust_imports.import_module.assert_not_called()
+    faiss_imports.assert_not_called()
+
+
+def test_metadata_inspection_does_not_mask_invalid_backend_and_build_keeps_pins(
+    monkeypatch,
+):
+    invalid_configs = [
+        DetectorConfig(
+            ComponentConfig("moving_zscore", {"window_size": 10, "backend": "bogus"})
+        ),
+        DetectorConfig(ComponentConfig("knn", {"backend": "bogus"})),
+        DetectorConfig(
+            ComponentConfig(
+                "score_ensemble",
+                {"models": [{"id": "knn", "params": {"backend": "bogus"}}]},
+            )
+        ),
+        DetectorConfig(
+            ComponentConfig(
+                "residual_detector",
+                {
+                    "target": "y",
+                    "model": {
+                        "id": "seasonal_naive",
+                        "params": {"season_length": 4, "backend": "bogus"},
+                    },
+                },
+            )
+        ),
+    ]
+    for config in invalid_configs:
+        with pytest.raises(ConfigurationError, match="backend"):
+            model_capabilities(config.model.id, config.model.params)
+        with pytest.raises(ConfigurationError, match="backend"):
+            resolve_detector_config(config)
+        with pytest.raises(ConfigurationError, match="backend"):
+            detector_capabilities(config)
+
+    monkeypatch.setattr(backend, "rust_module", lambda: None)
+
+    def missing_faiss(_name):
+        raise ModuleNotFoundError("faiss")
+
+    monkeypatch.setattr(knn_module, "import_module", missing_faiss)
+
+    rust_config = DetectorConfig(
+        ComponentConfig("moving_zscore", {"window_size": 10, "backend": "rust"})
+    )
+    faiss_config = DetectorConfig(ComponentConfig("knn", {"backend": "faiss"}))
+
+    resolved_rust = resolve_detector_config(rust_config)
+    with pytest.raises(ImportError, match="aberrant-rs"):
+        resolved_rust.build(backend="python")
+    with pytest.raises(ImportError, match="aberrant-rs"):
+        build_detector(rust_config, backend="python")
+
+    resolved_faiss = resolve_detector_config(faiss_config)
+    with pytest.raises(MissingOptionalDependencyError, match="faiss"):
+        resolved_faiss.build(backend="python")
+    with pytest.raises(MissingOptionalDependencyError, match="faiss"):
+        build_detector(faiss_config, backend="python")

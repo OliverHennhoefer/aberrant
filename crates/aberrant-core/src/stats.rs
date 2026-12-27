@@ -18,10 +18,15 @@ use std::collections::VecDeque;
 /// `math.fsum`. Return `None` for infinities and intermediate overflow so
 /// callers can apply the reference's exception and nonfinite semantics.
 pub fn precise_sum(values: impl IntoIterator<Item = f64>) -> Option<f64> {
-    let mut partials = Vec::<f64>::new();
+    // Most expansions fit locally. Keep a growable fallback for terms
+    // spanning many exponents, without assuming a fixed rounding bound.
+    let mut local = [0.0_f64; 8];
+    let mut overflow: Option<Vec<f64>> = None;
+    let mut len = 0;
     for mut x in values {
+        let partials = overflow.as_deref_mut().unwrap_or(&mut local);
         let mut used = 0;
-        for i in 0..partials.len() {
+        for i in 0..len {
             let mut y = partials[i];
             if x.abs() < y.abs() {
                 std::mem::swap(&mut x, &mut y);
@@ -37,13 +42,19 @@ pub fn precise_sum(values: impl IntoIterator<Item = f64>) -> Option<f64> {
         if !x.is_finite() {
             return None;
         }
-        partials.truncate(used);
+        len = used;
         if x != 0.0 {
-            partials.push(x);
+            if let Some(slot) = partials.get_mut(len) {
+                *slot = x;
+            } else {
+                overflow.get_or_insert_with(|| local.to_vec()).push(x);
+            }
+            len += 1;
         }
     }
-    let mut total = partials.pop().unwrap_or(0.0);
-    while let Some(part) = partials.pop() {
+    let mut partials = overflow.as_deref().unwrap_or(&local)[..len].iter().rev();
+    let mut total = partials.next().copied().unwrap_or(0.0);
+    while let Some(&part) = partials.next() {
         let hi = total + part;
         let lo = part - (hi - total);
         total = hi;
@@ -51,7 +62,7 @@ pub fn precise_sum(values: impl IntoIterator<Item = f64>) -> Option<f64> {
             // At a half-ulp tie, remaining pieces on the same side change
             // the rounding direction. Test exactness by subtracting again.
             if partials
-                .last()
+                .next()
                 .is_some_and(|p| p.is_sign_positive() == lo.is_sign_positive())
             {
                 let step = 2.0 * lo;
@@ -335,6 +346,13 @@ mod tests {
             Some(10_000_000_000_000_002.0)
         );
         assert_eq!(precise_sum([f64::MAX, f64::MAX]), None);
+        // Keep 37 non-overlapping terms, then cancel all but the smallest.
+        let terms: Vec<_> = (-18..=18).map(|i| 2_f64.powi(i * 55)).collect();
+        let cancel = terms[1..].iter().rev().map(|x| -x);
+        assert_eq!(
+            precise_sum(terms.iter().copied().chain(cancel)),
+            Some(terms[0])
+        );
     }
 
     #[test]
