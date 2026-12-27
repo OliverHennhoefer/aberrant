@@ -6,7 +6,7 @@ import calendar
 import math
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from datetime import UTC, datetime, tzinfo
+from datetime import UTC, datetime, timedelta, tzinfo
 from typing import Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -18,6 +18,7 @@ from aberrant.exceptions import ValidationError
 
 Cycle = Literal["day", "week", "year"]
 _CYCLES = ("day", "week", "year")
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
 class _Stateless(BackendSupport, BaseTransformer):
@@ -142,7 +143,9 @@ class CalendarFeatures(_Stateless):
             x[self.time_key], label=f"Feature '{self.time_key}'"
         )
         try:
-            moment = datetime.fromtimestamp(seconds, self._zone)
+            moment = _EPOCH + timedelta(seconds=seconds)
+            if self._zone is not UTC:
+                moment = moment.astimezone(self._zone)
         except (OverflowError, OSError, ValueError) as error:
             raise ValidationError(
                 f"Feature '{self.time_key}' is not a representable time"
