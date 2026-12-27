@@ -1,6 +1,12 @@
 //! Contiguous floating-point reductions in `NumPy` order. Rounding here
 //! can change which neighbor or feature group the next update selects.
 
+/// Combine the eight partial sums at the end of a `NumPy` reduction leaf.
+#[inline]
+pub(crate) fn sum_lanes(p: [f64; 8]) -> f64 {
+    ((p[0] + p[1]) + (p[2] + p[3])) + ((p[4] + p[5]) + (p[6] + p[7]))
+}
+
 pub(crate) fn array_sum(values: &[f64], block: usize) -> f64 {
     map_sum(values, block, |x| x)
 }
@@ -66,8 +72,7 @@ fn pairwise<T: Copy>(xs: &[T], ys: &[T], term: &impl Fn(T, T) -> f64) -> f64 {
             partial[lane] += term(a[lane], b[lane]);
         }
     }
-    let mut total = (partial[0] + partial[1]) + (partial[2] + partial[3]);
-    total += (partial[4] + partial[5]) + (partial[6] + partial[7]);
+    let mut total = sum_lanes(partial);
     for (&a, &b) in tail {
         total += term(a, b);
     }
@@ -131,8 +136,7 @@ fn pairwise_leaf_range<F: Fn(usize) -> f64>(start: usize, end: usize, value: &F)
         }
         i += 8;
     }
-    let mut total = (partial[0] + partial[1]) + (partial[2] + partial[3]);
-    total += (partial[4] + partial[5]) + (partial[6] + partial[7]);
+    let mut total = sum_lanes(partial);
     for j in full_end..end {
         total += value(j);
     }

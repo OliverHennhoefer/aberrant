@@ -101,6 +101,9 @@ Semantic Versioning.
   Random Cut Forest and RHF by sharing field names across trees.
 - Keep learning filters and labeled rankings in `PrequentialEvaluator`
   consistent across backends when detector scores are tied.
+- Speed up Rust sliding ranks, calibration and tail queries. Adaptive
+  SVM selects the median directly for larger inputs. Student-t mixtures
+  reuse the same gamma ratio across quantile iterations.
 - Single normal draws now use the scalar Box–Muller reference on both
   backends, avoiding temporary arrays. Some historical scalar normals can
   differ in the last few bits. Array draws, random words and generator

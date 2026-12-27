@@ -2,7 +2,7 @@
 //! both tails. Query rows retain the digest's zero padding because its
 //! length determines the order of the pairwise reduction.
 
-use crate::reduction::{array_sum, map_sum};
+use crate::reduction::{array_sum, map_sum, sum_lanes};
 
 /// One sorted reference column per feature. The caller retains arrival
 /// order for expiration, moment refreshes and portable checkpoints.
@@ -56,14 +56,7 @@ impl WindowRanks {
                 self.removals.push(removal);
             }
             for ((row, &removal), &value) in self.rows.iter_mut().zip(&self.removals).zip(values) {
-                let insertion = row.partition_point(|&x| x < value);
-                if insertion <= removal {
-                    row.copy_within(insertion..removal, insertion + 1);
-                    row[insertion] = value;
-                } else {
-                    row.copy_within(removal + 1..insertion, removal);
-                    row[insertion - 1] = value;
-                }
+                super::insert_sorted(row, value, Some(removal), |&x| x < value);
             }
         } else {
             for (row, &value) in self.rows.iter_mut().zip(values) {
@@ -89,7 +82,11 @@ impl WindowRanks {
         }
         for (((row, &value), l), r) in self.rows.iter().zip(x).zip(left).zip(right) {
             let below = row.partition_point(|&v| v < value);
-            let at_most = below + row[below..].partition_point(|&v| v <= value);
+            let at_most = if row.get(below) == Some(&value) {
+                below + row[below..].partition_point(|&v| v <= value)
+            } else {
+                below
+            };
             *l = at_most as f64;
             *r = (row.len() - below) as f64;
         }
@@ -259,8 +256,20 @@ impl From<Centroid> for Interval {
 
 impl Interval {
     fn masses(self, x: f64) -> (f64, f64) {
+        let span = self.end - self.start;
+        // Beyond either endpoint the whole mass is on one side. Preserve
+        // the general arithmetic for inverted or nonfinite intervals.
+        if x < self.low || x > self.high {
+            let total = self.low_atom + self.high_atom + self.interior;
+            if self.low <= self.high && total.is_finite() && span.is_finite() {
+                return if x < self.low {
+                    (0., total)
+                } else {
+                    (total, 0.)
+                };
+            }
+        }
         let (below, above) = if self.end > self.start {
-            let span = self.end - self.start;
             (
                 ((x - self.start) / span).clamp(0.0, 1.0),
                 ((self.end - x) / span).clamp(0.0, 1.0),
@@ -278,100 +287,58 @@ impl Interval {
     }
 }
 
-fn sum_pair_row(items: &[Interval], start: usize, end: usize, x: f64) -> (f64, f64) {
-    if start >= items.len() {
-        return (0.0, 0.0);
-    }
-    let n = end - start;
-    if n < 8 {
-        let mut left = 0.0;
-        let mut right = 0.0;
-        for item in items.iter().take(end).skip(start) {
-            let (l, r) = item.masses(x);
-            left += l;
-            right += r;
+// Match the reduction tree of the widest feature, including its zero padding.
+fn padded_pair_sum(items: &[Interval], width: usize, x: f64, block: usize) -> (f64, f64) {
+    if block != 0 && block < width {
+        let mut sums = (0.0, 0.0);
+        for start in (0..items.len()).step_by(block) {
+            let end = (start + block).min(width);
+            let (left, right) = pair_row(&items[start..end.min(items.len())], end - start, x);
+            sums.0 += left;
+            sums.1 += right;
         }
-        return (left, right);
+        return sums;
     }
-    pairwise_pair(items, start, end, x)
+    pair_row(items, width, x)
 }
 
-fn pairwise_pair(items: &[Interval], start: usize, end: usize, x: f64) -> (f64, f64) {
-    if start >= items.len() {
+fn pair_row(items: &[Interval], width: usize, x: f64) -> (f64, f64) {
+    if items.is_empty() {
         return (0.0, 0.0);
     }
-    let n = end - start;
-    if n > 128 {
-        let mid = start + ((n / 2) & !7);
-        let (l0, r0) = pairwise_pair(items, start, mid, x);
-        let (l1, r1) = pairwise_pair(items, mid, end, x);
+    if width > 128 {
+        let mid = (width / 2) & !7;
+        let (first, second) = items.split_at(mid.min(items.len()));
+        let (l0, r0) = pair_row(first, mid, x);
+        let (l1, r1) = pair_row(second, width - mid, x);
         return (l0 + l1, r0 + r1);
     }
-    let mut partial_l = [-0.0; 8];
-    let mut partial_r = [-0.0; 8];
-    let full_end = start + (n & !7);
-    let mut idx = start;
-    while idx < full_end && idx + 8 <= items.len() {
-        for lane in 0..8 {
-            let (l, r) = items[idx + lane].masses(x);
-            partial_l[lane] += l;
-            partial_r[lane] += r;
-        }
-        idx += 8;
-    }
-    if idx < full_end {
-        for lane in 0..8 {
-            if let Some(item) = items.get(idx + lane) {
-                let (l, r) = item.masses(x);
-                partial_l[lane] += l;
-                partial_r[lane] += r;
-            } else {
-                partial_l[lane] += 0.0;
-                partial_r[lane] += 0.0;
-            }
-        }
-        idx += 8;
-    }
-    if idx < full_end {
-        for lane in 0..8 {
-            partial_l[lane] += 0.0;
-            partial_r[lane] += 0.0;
+    let full = width & !7;
+    let (mut left, mut right) = ([-0.0; 8], [-0.0; 8]);
+    // Adding the first padding zero can change the sign. Further zeros
+    // have no effect, even when the remaining row is much wider.
+    for start in (0..full.min(items.len() + 8)).step_by(8) {
+        for i in 0..8 {
+            let (a, b) = items.get(start + i).map_or((0.0, 0.0), |v| v.masses(x));
+            left[i] += a;
+            right[i] += b;
         }
     }
-    let mut left = (partial_l[0] + partial_l[1]) + (partial_l[2] + partial_l[3]);
-    left += (partial_l[4] + partial_l[5]) + (partial_l[6] + partial_l[7]);
-    let mut right = (partial_r[0] + partial_r[1]) + (partial_r[2] + partial_r[3]);
-    right += (partial_r[4] + partial_r[5]) + (partial_r[6] + partial_r[7]);
-    for item in items.iter().take(end).skip(full_end) {
-        let (l, r) = item.masses(x);
-        left += l;
-        right += r;
+    let (mut left, mut right) = if full == 0 {
+        (0.0, 0.0)
+    } else {
+        (sum_lanes(left), sum_lanes(right))
+    };
+    for item in items.iter().skip(full) {
+        let (a, b) = item.masses(x);
+        left += a;
+        right += b;
     }
-    if end > full_end.max(items.len()) {
+    if width > full.max(items.len()) {
         left += 0.0;
         right += 0.0;
     }
     (left, right)
-}
-
-fn padded_pair_sum(items: &[Interval], width: usize, x: f64, block: usize) -> (f64, f64) {
-    if width == 0 {
-        return (0.0, 0.0);
-    }
-    if block != 0 && block < width {
-        let mut left = 0.0;
-        let mut right = 0.0;
-        let mut start = 0;
-        while start < width {
-            let end = (start + block).min(width);
-            let (l, r) = sum_pair_row(items, start, end, x);
-            left += l;
-            right += r;
-            start = end;
-        }
-        return (left, right);
-    }
-    sum_pair_row(items, 0, width, x)
 }
 
 /// Precomputed endpoint atoms and interior intervals for a sketch query.
@@ -635,19 +602,32 @@ mod tests {
     }
 
     #[test]
+    fn infinite_atoms_preserve_indeterminate_products() {
+        let interval = Interval::from(Centroid::from([1., 4., 0., 2., f64::INFINITY, 1., 2.5]));
+        let (left, right) = interval.masses(-1.);
+        assert!(left.is_nan());
+        assert_eq!(right, f64::INFINITY);
+    }
+
+    #[test]
     fn atoms_and_interior_are_counted_separately() {
         let index = DigestIndex::new(vec![vec![Centroid::from([1., 4., 0., 2., 1., 1., 2.5])]]);
+        assert_eq!(index.masses(&[-1.], 0).unwrap(), (vec![0.], vec![4.]));
         assert_eq!(index.masses(&[0.], 0).unwrap(), (vec![1.], vec![4.]));
         assert_eq!(index.masses(&[1.], 0).unwrap(), (vec![2.], vec![2.]));
         assert_eq!(index.masses(&[2.], 0).unwrap(), (vec![4.], vec![1.]));
+        assert_eq!(index.masses(&[3.], 0).unwrap(), (vec![4.], vec![0.]));
     }
 
     #[test]
     fn padded_pair_sum_matches_array_sum() {
         let large = 2_f64.powi(54);
         let pattern = [large, 1., 1., -large, 1., 1., 1.];
-        for width in [0, 1, 7, 8, 9, 128, 129, 257] {
-            for len in [0, 1, 7, 8, 15, width].into_iter().filter(|&l| l <= width) {
+        for width in [0, 1, 7, 8, 9, 127, 128, 129, 257, 513] {
+            for len in [0, 1, 7, 8, 15, 65, 128, width]
+                .into_iter()
+                .filter(|&l| l <= width)
+            {
                 let items: Vec<Interval> = (0..len)
                     .map(|i| {
                         let w = pattern[i % pattern.len()].abs();
@@ -659,7 +639,7 @@ mod tests {
                 for (i, item) in items.iter().enumerate() {
                     (padded_l[i], padded_r[i]) = item.masses(0.0);
                 }
-                for block in [0, 16, 64] {
+                for block in [0, 1, 7, 8, 16, 31, 64, 129] {
                     let expected = (array_sum(&padded_l, block), array_sum(&padded_r, block));
                     let actual = padded_pair_sum(&items, width, 0.0, block);
                     assert_eq!(actual.0.to_bits(), expected.0.to_bits());

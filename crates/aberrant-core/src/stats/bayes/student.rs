@@ -66,15 +66,15 @@ fn beta_fraction(a: f64, b: f64, x: f64) -> f64 {
     result
 }
 
-fn regularized_beta(a: f64, b: f64, x: f64) -> f64 {
+fn regularized_beta(a: f64, x: f64, log_beta_inv: f64) -> f64 {
+    let b = 0.5;
     if x <= 0. {
         return 0.;
     }
     if x >= 1. {
         return 1.;
     }
-    let mass =
-        (log_gamma(a + b) - log_gamma(a) - log_gamma(b) + a * x.ln() + b * (1. - x).ln()).exp();
+    let mass = (log_beta_inv + a * x.ln() + b * (1. - x).ln()).exp();
     if x < (a + 1.) / (a + b + 2.) {
         mass * beta_fraction(a, b, x) / a
     } else {
@@ -94,13 +94,23 @@ fn normal_cdf(z: f64) -> f64 {
 }
 
 fn integer_area(z: f64, nu: f64) -> f64 {
+    let degrees = nu as u32;
     let theta = (z.abs() / nu.sqrt()).atan();
-    let cosine = theta.cos();
-    let square = cosine.powf(std::hint::black_box(2.));
+    if degrees == 1 {
+        return 2. / PI * theta;
+    }
     let sine = theta.sin();
-    let odd = (nu as u32) % 2 == 1;
+    if degrees == 2 {
+        return sine;
+    }
+    let cosine = theta.cos();
+    if degrees == 3 {
+        return 2. / PI * (theta + sine * cosine);
+    }
+    let square = cosine.powf(std::hint::black_box(2.));
+    let odd = degrees % 2 == 1;
     let mut term = if odd { cosine } else { 1. };
-    let mut total = if nu > 1. { term } else { 0. };
+    let mut total = term;
     let mut k = if odd { 3. } else { 2. };
     while k < nu - 1. {
         term *= square * (k - 1.) / k;
@@ -114,7 +124,7 @@ fn integer_area(z: f64, nu: f64) -> f64 {
     }
 }
 
-fn cdf(z: f64, nu: f64) -> f64 {
+fn cdf(z: f64, nu: f64, log_beta_inv: f64) -> f64 {
     if nu > 60. {
         normal_cdf(z * (1. - 1. / (4. * nu)) / (1. + z * z / (2. * nu)).sqrt())
     } else if nu.fract() == 0. {
@@ -126,17 +136,17 @@ fn cdf(z: f64, nu: f64) -> f64 {
         }
     } else {
         let x = nu / (nu + z * z);
-        let tail = 0.5 * regularized_beta(nu / 2., 0.5, x);
+        let tail = 0.5 * regularized_beta(nu / 2., x, log_beta_inv);
         if z >= 0. { 1. - tail } else { tail }
     }
 }
 
 impl Student {
-    fn log_norm(self) -> f64 {
-        log_gamma((self.nu + 1.) / 2.)
-            - log_gamma(self.nu / 2.)
-            - 0.5 * (self.nu * PI).ln()
-            - self.sigma.ln()
+    // The fractional CDF and log density use the same gamma ratio at
+    // every Newton step. Apply the component scale separately.
+    fn log_normalizers(self) -> (f64, f64) {
+        let ratio = log_gamma((self.nu + 1.) / 2.) - log_gamma(self.nu / 2.);
+        (ratio - log_gamma(0.5), ratio - 0.5 * (self.nu * PI).ln())
     }
 
     fn log_kernel(self, z: f64) -> f64 {
@@ -146,7 +156,7 @@ impl Student {
     /// Density on the log scale at a single observation.
     #[must_use]
     pub fn log_pdf(self, x: f64) -> f64 {
-        self.log_norm() - self.log_kernel((x - self.mu) / self.sigma)
+        self.log_normalizers().1 - self.sigma.ln() - self.log_kernel((x - self.mu) / self.sigma)
     }
 
     pub(super) fn valid(self) -> bool {
@@ -182,12 +192,19 @@ pub fn quantile(
     let mut mean = 0.;
     let mut scale = 0_f64;
     let mut weight_sum = 0.;
+    // Adjacent mixture components often share their degrees of freedom.
+    let mut previous_nu = 0;
+    let (mut log_beta_inv, mut norm) = (0., 0.);
     for (component, weight) in components {
         if weight > 0. {
             if !component.valid() {
                 return None;
             }
-            active.push((component, weight, component.log_norm()));
+            if previous_nu != component.nu.to_bits() {
+                previous_nu = component.nu.to_bits();
+                (log_beta_inv, norm) = component.log_normalizers();
+            }
+            active.push((component, weight, log_beta_inv, norm - component.sigma.ln()));
             mean += weight * component.mu;
             scale = scale.max(component.sigma);
             weight_sum += weight;
@@ -205,9 +222,9 @@ pub fn quantile(
     let mut step = scale;
     for _ in 0..100 {
         let (mut probability, mut density) = (0., 0.);
-        for &(component, weight, log_norm) in &active {
+        for &(component, weight, log_beta_inv, log_norm) in &active {
             let z = (x - component.mu) / component.sigma;
-            probability += weight * cdf(z, component.nu);
+            probability += weight * cdf(z, component.nu, log_beta_inv);
             density += weight * (log_norm - component.log_kernel(z)).exp();
         }
         probability /= weight_sum;
@@ -251,6 +268,19 @@ pub fn quantile(
 mod tests {
     use super::*;
     #[test]
+    fn equal_degrees_keep_distinct_scales() {
+        let component = |nu, mu, sigma| Student { nu, mu, sigma };
+        let mixture = [
+            (component(3.5, -1., 0.25), 0.25),
+            (component(3.5, 2., 4.), 0.25),
+            (component(3., 1., 0.5), 0.5),
+        ];
+        // Reference quantile from t_mixture_quantile in calibration/_stats.py.
+        let q = quantile(mixture, 0.95, None).unwrap();
+        assert!((q - 5.869_287_423_547_679).abs() < 1e-12);
+    }
+
+    #[test]
     fn invert_each_cdf_branch() {
         for nu in [1., 2., 3., 5.5, 60., 61.] {
             let model = Student {
@@ -261,7 +291,7 @@ mod tests {
             assert!(quantile(std::iter::repeat_n((model, 1.), usize::MAX), 0.5, None).is_none());
             for p in [0.05, 0.5, 0.95] {
                 let x = quantile([(model, 1.)], p, None).unwrap();
-                assert!((cdf(x, nu) - p).abs() < 1e-7);
+                assert!((cdf(x, nu, model.log_normalizers().0) - p).abs() < 1e-7);
             }
         }
         assert!(quantile([], 0.5, None).unwrap().is_nan());
