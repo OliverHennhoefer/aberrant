@@ -425,3 +425,45 @@ def test_import_rejects_malformed_state_without_mutation(model, params, backend)
         with pytest.raises(ValueError):
             detector._import_state({**saved, "submatrices": bad})
     assert detector._export_state() == saved
+
+
+def test_isconna_and_streamspot_import_accepts_bytearray():
+    isconna = ISCONNA(sketch_width=13, n_hashes=4, seed=5, backend="rust")
+    isconna.learn_many(_events(12))
+    saved = isconna._export_state()
+    restored_isconna = ISCONNA(sketch_width=13, n_hashes=4, seed=5, backend="rust")
+    restored_isconna._import_state({**saved, "cells": bytearray(saved["cells"])})
+    assert restored_isconna._export_state() == saved
+
+    spot = StreamSpot(
+        sketch_dim=7,
+        shingle_size=2,
+        n_clusters=2,
+        max_graphs=4,
+        warm_up=1,
+        seed=5,
+        backend="rust",
+    )
+    spot.learn_many(_events(12))
+    spot_state = spot._export_state()
+    graphs = [
+        (graph_id, last_seen, bytearray(sketch), tail)
+        for graph_id, last_seen, sketch, tail in spot_state["graphs"]
+    ]
+    restored_spot = StreamSpot(
+        sketch_dim=7,
+        shingle_size=2,
+        n_clusters=2,
+        max_graphs=4,
+        warm_up=1,
+        seed=5,
+        backend="rust",
+    )
+    restored_spot._import_state(
+        {
+            "centers": bytearray(spot_state["centers"]),
+            "counts": bytearray(spot_state["counts"]),
+            "graphs": graphs,
+        }
+    )
+    assert restored_spot._export_state() == spot_state

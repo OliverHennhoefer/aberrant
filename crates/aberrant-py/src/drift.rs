@@ -10,8 +10,9 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
 #[pyfunction]
-fn ks_two_sample(first: Vec<f64>, second: Vec<f64>) -> PyResult<(f64, f64)> {
-    drift::ks(first, second).map_err(PyValueError::new_err)
+fn ks_two_sample(py: Python<'_>, first: Vec<f64>, second: Vec<f64>) -> PyResult<(f64, f64)> {
+    py.detach(|| drift::ks(first, second))
+        .map_err(PyValueError::new_err)
 }
 
 #[pyfunction]

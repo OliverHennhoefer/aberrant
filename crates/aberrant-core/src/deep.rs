@@ -1,23 +1,16 @@
 //! Feature grouping, scaled reconstruction errors and staged `KitNET` updates.
 //! The caller keeps all weights and the BLAS products in reference order.
 
+use crate::NumericError;
 use crate::reduction::{array_sum, map_sum};
 
-/// Finite arithmetic failed for this quantity. The caller must discard the
-/// proposed step, including any earlier subnetwork updates.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Failure {
-    /// Mismatched input or parameter dimensions.
-    Shape,
-    /// The named quantity exceeded the floating-point range.
-    Overflow(&'static str),
-}
+const INCOMPATIBLE_DIMENSIONS: &str = "incompatible autoencoder dimensions";
 
-fn finite(values: &[f64], label: &'static str) -> Result<(), Failure> {
+fn finite(values: &[f64], message: &'static str) -> Result<(), NumericError> {
     if values.iter().all(|v| v.is_finite()) {
         Ok(())
     } else {
-        Err(Failure::Overflow(label))
+        Err(NumericError::Overflow(message))
     }
 }
 
@@ -32,13 +25,13 @@ pub struct Moments {
 }
 
 impl Moments {
-    fn check(&self, n: usize) -> Result<(), Failure> {
+    fn check(&self, n: usize) -> Result<(), NumericError> {
         if n == 0
             || self.total.len() != n
             || self.squared.len() != n
             || n.checked_mul(n) != Some(self.cross.len())
         {
-            return Err(Failure::Shape);
+            return Err(NumericError::Invalid(INCOMPATIBLE_DIMENSIONS));
         }
         Ok(())
     }
@@ -47,21 +40,30 @@ impl Moments {
     ///
     /// # Errors
     /// Invalid dimensions and non-finite updates reject the entire step.
-    pub fn preview(&mut self, values: &[f64]) -> Result<(), Failure> {
+    pub fn preview(&mut self, values: &[f64]) -> Result<(), NumericError> {
         let n = values.len();
         self.check(n)?;
         for ((sum, energy), &v) in self.total.iter_mut().zip(&mut self.squared).zip(values) {
             *sum += v;
             *energy += v * v;
         }
-        finite(&self.total, "feature sum")?;
-        finite(&self.squared, "feature moment")?;
+        finite(
+            &self.total,
+            "Autoencoder feature sum exceeds the float64 range",
+        )?;
+        finite(
+            &self.squared,
+            "Autoencoder feature moment exceeds the float64 range",
+        )?;
         for (row, &x) in self.cross.chunks_exact_mut(n).zip(values) {
             for (slot, &y) in row.iter_mut().zip(values) {
                 *slot += x * y;
             }
         }
-        finite(&self.cross, "feature cross moment")
+        finite(
+            &self.cross,
+            "Autoencoder feature cross moment exceeds the float64 range",
+        )
     }
 
     /// Greedy groups by absolute Pearson correlation. The smallest index
@@ -74,11 +76,11 @@ impl Moments {
         count: f64,
         limit: usize,
         block: usize,
-    ) -> Result<Vec<Vec<usize>>, Failure> {
+    ) -> Result<Vec<Vec<usize>>, NumericError> {
         let n = self.total.len();
         self.check(n)?;
         if count <= 0.0 || limit == 0 {
-            return Err(Failure::Shape);
+            return Err(NumericError::Invalid(INCOMPATIBLE_DIMENSIONS));
         }
         if n <= limit {
             return Ok(vec![(0..n).collect()]);
@@ -139,15 +141,15 @@ impl Moments {
 ///
 /// # Errors
 /// Residuals must be nonempty and finite. The gradient must match the input.
-pub fn residual(error: &mut [f64], gradient: Option<&mut [f64]>) -> Result<f64, Failure> {
+pub fn residual(error: &mut [f64], gradient: Option<&mut [f64]>) -> Result<f64, NumericError> {
     if error.is_empty() {
-        return Err(Failure::Shape);
+        return Err(NumericError::Invalid(INCOMPATIBLE_DIMENSIONS));
     }
-    finite(error, "residual")?;
+    finite(error, "Autoencoder residual exceeds the float64 range")?;
     let scale = error.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
     if let Some(grad) = gradient {
         if grad.len() != error.len() {
-            return Err(Failure::Shape);
+            return Err(NumericError::Invalid(INCOMPATIBLE_DIMENSIONS));
         }
         for (slot, &value) in grad.iter_mut().zip(error.iter()) {
             *slot = value / error.len() as f64;
@@ -179,15 +181,15 @@ fn step(
     grad: &[f64],
     inputs: &[f64],
     rate: f64,
-) -> Result<(), Failure> {
+) -> Result<(), NumericError> {
     for ((row, bias), &g) in w.chunks_exact_mut(inputs.len()).zip(b.iter_mut()).zip(grad) {
         for (value, &x) in row.iter_mut().zip(inputs) {
             *value -= rate * (g * x);
         }
         *bias -= rate * g;
     }
-    finite(w, "weights")?;
-    finite(b, "bias")
+    finite(w, "Autoencoder weights exceeds the float64 range")?;
+    finite(b, "Autoencoder bias exceeds the float64 range")
 }
 
 impl Weights {
@@ -203,7 +205,7 @@ impl Weights {
         output_grad: &[f64],
         mut hidden_grad: Vec<f64>,
         rate: f64,
-    ) -> Result<(), Failure> {
+    ) -> Result<(), NumericError> {
         let width = x.len();
         let height = hidden.len();
         if width == 0
@@ -215,7 +217,7 @@ impl Weights {
             || output_grad.len() != width
             || hidden_grad.len() != height
         {
-            return Err(Failure::Shape);
+            return Err(NumericError::Invalid(INCOMPATIBLE_DIMENSIONS));
         }
         for (g, &h) in hidden_grad.iter_mut().zip(hidden) {
             *g *= 1.0 - h * h;
@@ -234,7 +236,7 @@ impl Weights {
     clippy::cast_possible_truncation,
     reason = "match the framework's float32 rounding"
 )]
-pub fn float_input(values: &[f64]) -> Result<Vec<f32>, Failure> {
+pub fn float_input(values: &[f64]) -> Result<Vec<f32>, NumericError> {
     values
         .iter()
         .map(|&v| {
@@ -242,7 +244,9 @@ pub fn float_input(values: &[f64]) -> Result<Vec<f32>, Failure> {
             if result.is_finite() {
                 Ok(result)
             } else {
-                Err(Failure::Overflow("input"))
+                Err(NumericError::Overflow(
+                    "Input exceeds the autoencoder tensor's numeric range",
+                ))
             }
         })
         .collect()
@@ -270,7 +274,12 @@ mod tests {
         assert_eq!(residual(&mut error, Some(&mut gradient)), Ok(10.));
         assert_eq!(gradient, vec![-5., 2.5]);
         assert_eq!(error, vec![-1., 0.5]);
-        assert_eq!(float_input(&[f64::MAX]), Err(Failure::Overflow("input")));
+        assert_eq!(
+            float_input(&[f64::MAX]),
+            Err(NumericError::Overflow(
+                "Input exceeds the autoencoder tensor's numeric range"
+            ))
+        );
     }
     #[test]
     fn gradients_are_formed_before_the_learning_rate_is_applied() {
@@ -282,7 +291,9 @@ mod tests {
         };
         assert_eq!(
             p.propose(&[f64::MAX], &[0.], &[1.], vec![2.], 0.1),
-            Err(Failure::Overflow("weights"))
+            Err(NumericError::Overflow(
+                "Autoencoder weights exceeds the float64 range"
+            ))
         );
     }
 }

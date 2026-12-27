@@ -220,3 +220,20 @@ def test_autoencoder_large_tensor_finite_check_uses_torch_path():
     assert model._finite(large)
     large[-1] = float("nan")
     assert not model._finite(large)
+
+
+def test_kitnet_residual_readonly_gradient_and_error_messages():
+    rs = pytest.importorskip("aberrant_rs")
+    error = np.array([2.0, -4.0], dtype=np.float64)
+    gradient = np.zeros(2, dtype=np.float64)
+    gradient.setflags(write=False)
+    with pytest.raises(ValueError, match="incompatible array shapes"):
+        rs.kitnet_residual(error, gradient)
+    np.testing.assert_array_equal(error, [2.0, -4.0])
+    with pytest.raises(ValueError, match="incompatible autoencoder dimensions"):
+        rs.kitnet_residual(np.zeros(0, dtype=np.float64), None)
+    out = np.full(2, -1.0, dtype=np.float32)
+    with pytest.raises(
+        OverflowError, match="Input exceeds the autoencoder tensor's numeric range"
+    ):
+        rs.tensor_input_f32(np.asarray([1.0, 1e280]), out)

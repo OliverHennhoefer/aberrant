@@ -88,3 +88,14 @@ def test_overflowing_deviation_can_continue_on_python():
     assert model.method._native is None
     assert model.active_backend == "python"
     assert any(math.isinf(v) for v in model.method.window)
+
+
+def test_grimshaw_grid_rejects_readonly_output_with_buffer_error():
+    rs = pytest.importorskip("aberrant_rs")
+    shifted = np.ones((2, 3), dtype=np.float64)
+    logs = np.zeros((2, 3), dtype=np.float64)
+    out = np.zeros(2, dtype=np.float64)
+    out.setflags(write=False)
+    with pytest.raises(BufferError):
+        rs.grimshaw_grid(shifted, logs, 0, out)
+    np.testing.assert_array_equal(out, [0.0, 0.0])

@@ -3,7 +3,7 @@
 use crate::buffers::check;
 use aberrant_core::forecast::ensemble::Regrets;
 use pyo3::buffer::PyBuffer;
-use pyo3::exceptions::{PyOverflowError, PyValueError};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
 type State = (PyBuffer<f64>, PyBuffer<f64>);
@@ -27,12 +27,14 @@ fn ensemble_update(
     target: f64,
     forgetting: f64,
 ) -> PyResult<()> {
-    let mut regrets = read(py, &state)?;
     check(
-        !state.0.readonly()
+        state.0.dimensions() == 2
+            && state.0.shape() == state.1.shape()
+            && !state.0.readonly()
             && !state.1.readonly()
-            && members.shape() == [leads.len(), regrets.width],
+            && members.shape() == [leads.len(), state.0.shape()[1]],
     )?;
+    let mut regrets = read(py, &state)?;
     regrets
         .learn(&leads, &combined, &members.to_vec(py)?, target, forgetting)
         .map_err(PyValueError::new_err)?;
@@ -64,15 +66,9 @@ fn ensemble_combine(
 ) -> PyResult<Vec<f64>> {
     let regrets = read(py, &state)?;
     check(members.shape() == [regrets.width, state.0.shape()[0]])?;
-    let means = regrets
+    regrets
         .combine(&members.to_vec(py)?, age, block)
-        .map_err(PyValueError::new_err)?;
-    if means.iter().any(|v| !v.is_finite()) {
-        return Err(PyOverflowError::new_err(
-            "Forecast arithmetic exceeds the float range",
-        ));
-    }
-    Ok(means)
+        .map_err(crate::numeric_error)
 }
 
 pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {

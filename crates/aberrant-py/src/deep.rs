@@ -2,19 +2,9 @@
 
 #![allow(clippy::needless_pass_by_value, reason = "PyO3 extracts owned buffers")]
 use crate::buffers::check;
-use aberrant_core::deep::{self, Failure, Moments, Weights};
+use aberrant_core::deep::{self, Moments, Weights};
 use pyo3::buffer::PyBuffer;
-use pyo3::exceptions::{PyOverflowError, PyValueError};
 use pyo3::prelude::*;
-
-fn failure(error: Failure) -> PyErr {
-    match error {
-        Failure::Shape => PyValueError::new_err("incompatible autoencoder dimensions"),
-        Failure::Overflow(label) => {
-            PyOverflowError::new_err(format!("Autoencoder {label} exceeds the float64 range"))
-        }
-    }
-}
 
 type Stats = (PyBuffer<f64>, PyBuffer<f64>, PyBuffer<f64>);
 type Layers = (PyBuffer<f64>, PyBuffer<f64>, PyBuffer<f64>, PyBuffer<f64>);
@@ -41,7 +31,7 @@ fn kitnet_preview(py: Python<'_>, x: PyBuffer<f64>, state: Stats, out: Stats) ->
             && !out.2.readonly(),
     )?;
     let mut m = moments(py, &state)?;
-    m.preview(&x.to_vec(py)?).map_err(failure)?;
+    m.preview(&x.to_vec(py)?).map_err(crate::numeric_error)?;
     out.0.copy_from_slice(py, &m.total)?;
     out.1.copy_from_slice(py, &m.squared)?;
     out.2.copy_from_slice(py, &m.cross)
@@ -55,9 +45,9 @@ fn kitnet_groups(
     limit: usize,
     block: usize,
 ) -> PyResult<Vec<Vec<usize>>> {
-    moments(py, &state)?
-        .groups(count, limit, block)
-        .map_err(failure)
+    let m = moments(py, &state)?;
+    py.detach(|| m.groups(count, limit, block))
+        .map_err(crate::numeric_error)
 }
 
 #[pyfunction]
@@ -67,15 +57,17 @@ fn kitnet_residual(
     gradient: Option<PyBuffer<f64>>,
 ) -> PyResult<f64> {
     check(error.dimensions() == 1 && !error.readonly())?;
+    if let Some(grad) = &gradient {
+        check(!grad.readonly() && grad.shape() == error.shape())?;
+    }
     let mut data = error.to_vec(py)?;
     let scale = if let Some(grad) = gradient {
-        check(!grad.readonly() && grad.shape() == error.shape())?;
         let mut values = vec![0.0; data.len()];
-        let scale = deep::residual(&mut data, Some(&mut values)).map_err(failure)?;
+        let scale = deep::residual(&mut data, Some(&mut values)).map_err(crate::numeric_error)?;
         grad.copy_from_slice(py, &values)?;
         scale
     } else {
-        deep::residual(&mut data, None).map_err(failure)?
+        deep::residual(&mut data, None).map_err(crate::numeric_error)?
     };
     error.copy_from_slice(py, &data)?;
     Ok(scale)
@@ -120,7 +112,7 @@ fn kitnet_propose(
             backprop.to_vec(py)?,
             rate,
         )
-        .map_err(failure)?;
+        .map_err(crate::numeric_error)?;
     out.0.copy_from_slice(py, &params.w1)?;
     out.1.copy_from_slice(py, &params.b1)?;
     out.2.copy_from_slice(py, &params.w2)?;
@@ -130,9 +122,7 @@ fn kitnet_propose(
 #[pyfunction]
 fn tensor_input_f32(py: Python<'_>, sample: PyBuffer<f64>, out: PyBuffer<f32>) -> PyResult<()> {
     check(sample.dimensions() == 1 && sample.shape() == out.shape())?;
-    let converted = deep::float_input(&sample.to_vec(py)?).map_err(|_| {
-        PyOverflowError::new_err("Input exceeds the autoencoder tensor's numeric range")
-    })?;
+    let converted = deep::float_input(&sample.to_vec(py)?).map_err(crate::numeric_error)?;
     out.copy_from_slice(py, &converted)
 }
 
