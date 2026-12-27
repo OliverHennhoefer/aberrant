@@ -120,7 +120,7 @@ pub struct RSHash {
     samples_seen: usize,
     mass: f64,
     scale: f64,
-    /// Cached `(raw_bits, buckets)` from the last `score` call; dropped on export.
+    /// Cached query bits and flat count indices, omitted from checkpoints.
     scored: Option<(Vec<u64>, Vec<usize>)>,
 }
 
@@ -384,38 +384,42 @@ impl RSHash {
 
     fn bucket_indices(&self, values: &[f64]) -> Vec<usize> {
         let normalized = self.normalized(values);
-        let n_members = self.n_members;
         let n_hashes = self.n_hashes;
-        let sub_size = self.resolved_subspace_size.unwrap_or(0);
+        let sub_size = self.resolved_subspace_size.expect("initialized subspaces");
         let width = self.sketch_width;
         let bin_width = self.bin_width;
 
         let mut residues = vec![0i64; sub_size];
-        let mut buckets = Vec::with_capacity(n_members * n_hashes);
-        for member in 0..n_members {
+        let mut buckets = Vec::with_capacity(self.hash_b.len());
+        for member in 0..self.n_members {
             let idx_row = &self.subspace_indices[member * sub_size..(member + 1) * sub_size];
             let shift_row = &self.subspace_shifts[member * sub_size..(member + 1) * sub_size];
             for j in 0..sub_size {
-                let value = ((normalized[idx_row[j] as usize] + shift_row[j]) / bin_width).floor();
+                let value = (normalized[idx_row[j] as usize] + shift_row[j]) / bin_width;
                 // Python uses i64::MIN for every out-of-range coordinate.
                 // A direct Rust cast would saturate positive values to MAX.
                 let bound = -(i64::MIN as f64);
                 let quant = if (-bound..bound).contains(&value) {
-                    value as i64
+                    // Cast once, correcting truncation only for negative fractions.
+                    let trunc = value as i64;
+                    trunc - i64::from(value < trunc as f64)
                 } else {
                     i64::MIN
                 };
                 residues[j] = quant.rem_euclid(HASH_MODULUS);
             }
-            for table in 0..n_hashes {
-                let a_row = &self.hash_a[(member * n_hashes + table) * sub_size
-                    ..(member * n_hashes + table + 1) * sub_size];
-                let mut acc = i128::from(self.hash_b[member * n_hashes + table]);
-                for j in 0..sub_size {
-                    acc += i128::from(a_row[j]) * i128::from(residues[j]);
-                }
-                let hashed = acc.rem_euclid(i128::from(HASH_MODULUS)) as usize;
-                buckets.push(hashed % width);
+            for table in member * n_hashes..(member + 1) * n_hashes {
+                let a = &self.hash_a[table * sub_size..(table + 1) * sub_size];
+                // Both factors are in [0, 2^31), including after import.
+                // Only their sum needs the wider type.
+                let acc = a
+                    .iter()
+                    .zip(&residues)
+                    .fold(self.hash_b[table] as u128, |sum, (&coef, &r)| {
+                        sum + (coef * r) as u128
+                    });
+                let hashed = (acc % HASH_MODULUS as u128) as usize;
+                buckets.push(table * width + hashed % width);
             }
         }
         buckets
@@ -454,9 +458,8 @@ impl RSHash {
         self.scale = scale;
 
         let increment = 1.0 / self.scale;
-        let width = self.sketch_width;
-        for (table_idx, &bucket) in buckets.iter().enumerate() {
-            self.counts[table_idx * width + bucket] += increment;
+        for index in buckets {
+            self.counts[index] += increment;
         }
         self.mass += increment;
 
@@ -510,22 +513,12 @@ impl RSHash {
                 ((self.mass * scale).max(1.0), saved.1.as_slice())
             };
         let counts = &self.counts;
-        let width = self.sketch_width;
-        let hashes = self.n_hashes;
-        let minima = buckets
-            .chunks_exact(hashes)
-            .enumerate()
-            .map(move |(member, row)| {
-                let mut minimum = f64::INFINITY;
-                for (table, &bucket) in row.iter().enumerate() {
-                    let index = (member * hashes + table) * width + bucket;
-                    let count = counts[index] * scale;
-                    if count < minimum {
-                        minimum = count;
-                    }
-                }
-                minimum.max(0.)
-            });
+        let minima = buckets.chunks_exact(self.n_hashes).map(move |row| {
+            row.iter()
+                .map(|&i| counts[i] * scale)
+                .fold(f64::INFINITY, f64::min)
+                .max(0.)
+        });
         Ok((mass, minima))
     }
 
@@ -688,6 +681,49 @@ impl RSHash {
 #[allow(clippy::float_cmp, reason = "exact round-trip checks")]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bins_round_down_and_use_the_numpy_sentinel_on_overflow() {
+        let mut model = RSHash::new(1, 1, 17, Some(1), 1., 0., 1, 42).unwrap();
+        model.initialize_hash_state(1).unwrap();
+        model.subspace_shifts.fill(0.);
+        model.hash_a.fill(1);
+        model.hash_b.fill(0);
+        let bound = -(i64::MIN as f64);
+        for x in [
+            -bound,
+            -1.5,
+            -f64::from_bits(1),
+            -0.,
+            0.9,
+            bound - 1024.,
+            bound,
+            f64::MAX,
+        ] {
+            let bin = if x >= bound {
+                i64::MIN
+            } else {
+                x.floor() as i64
+            };
+            assert_eq!(
+                model.bucket_indices(&[x]),
+                [bin.rem_euclid(HASH_MODULUS) as usize % 17]
+            );
+        }
+    }
+
+    #[test]
+    fn large_products_keep_the_correct_bucket_in_each_table() {
+        let mut model = RSHash::new(1, 2, 17, Some(8), 1., 0., 1, 42).unwrap();
+        model.initialize_hash_state(8).unwrap();
+        model.subspace_shifts.fill(0.);
+        model.hash_a.fill(HASH_MODULUS - 1);
+        model.hash_b = vec![0, HASH_MODULUS - 1];
+        // Each product is one modulo p, but their sum exceeds i64.
+        model.learn(&[-1.; 8], 1.).unwrap();
+        assert_eq!(model.counts[8], 1.);
+        assert_eq!(model.counts[17 + 7], 1.);
+    }
 
     #[test]
     fn retained_counts_do_not_change_the_next_update() {
@@ -864,7 +900,8 @@ mod tests {
                 }
                 let expected =
                     (ref_acc.rem_euclid(i128::from(HASH_MODULUS)) as usize) % m.sketch_width;
-                assert_eq!(buckets[member * m.n_hashes + table], expected);
+                let index = member * m.n_hashes + table;
+                assert_eq!(buckets[index], index * m.sketch_width + expected);
             }
         }
     }

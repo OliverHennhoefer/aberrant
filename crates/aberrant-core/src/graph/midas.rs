@@ -2,6 +2,7 @@
 
 use crate::blake2b::KeyedHash;
 use crate::rng::Rng;
+use std::sync::OnceLock;
 
 use super::valid_counts;
 
@@ -59,6 +60,7 @@ pub struct Midas {
     width: usize,
     decay: f64,
     keys: Vec<KeyedHash>,
+    pending: OnceLock<([Vec<u8>; 3], Vec<usize>)>,
     current: Vec<f64>,
     total: Vec<f64>,
 }
@@ -87,9 +89,21 @@ impl Midas {
             width,
             decay: if relational { decay } else { 0.0 },
             keys,
+            pending: OnceLock::new(),
             current,
             total,
         })
+    }
+
+    fn positions(&self, payloads: [&[u8]; 3]) -> Vec<usize> {
+        self.keys
+            .iter()
+            .enumerate()
+            .map(|(row, key)| {
+                let col = key.hash(payloads[row / self.rows]) % self.width as u64;
+                row * self.width + col as usize
+            })
+            .collect()
     }
 
     /// Preview the maximum candidate statistic, without changing counters.
@@ -97,13 +111,21 @@ impl Midas {
     /// its variable-width encoding for identifiers outside signed int64.
     #[must_use]
     pub fn score(&self, payloads: [&[u8]; 3], rollover: bool, time: TimeIndex) -> f64 {
+        // The indices depend only on the payloads and fixed row keys.
+        // Retain at most one hash block per identifier, even for big integers.
+        let cached = payloads.iter().all(|p| p.len() <= 128).then(|| {
+            self.pending
+                .get_or_init(|| (payloads.map(<[u8]>::to_vec), self.positions(payloads)))
+        });
+        let bins = match cached {
+            Some((key, bins)) if key.each_ref().map(Vec::as_slice) == payloads => bins,
+            _ => &self.positions(payloads),
+        };
         let mut score: f64 = 0.0;
-        for (group, keys) in self.keys.chunks_exact(self.rows).enumerate() {
+        for group in bins.chunks_exact(self.rows) {
             let mut current = f64::INFINITY;
             let mut total = f64::INFINITY;
-            for (row, key) in keys.iter().enumerate() {
-                let col = key.hash(payloads[group]) % self.width as u64;
-                let index = (group * self.rows + row) * self.width + col as usize;
+            for &index in group {
                 current = current.min(self.current[index]);
                 total = total.min(self.total[index]);
             }
@@ -126,9 +148,12 @@ impl Midas {
                 }
             }
         }
-        for (row, key) in self.keys.iter().enumerate() {
-            let col = key.hash(payloads[row / self.rows]) % self.width as u64;
-            let index = row * self.width + col as usize;
+        let bins = self
+            .pending
+            .take()
+            .filter(|(key, _)| key.each_ref().map(Vec::as_slice) == payloads)
+            .map_or_else(|| self.positions(payloads), |(_, bins)| bins);
+        for index in bins {
             self.current[index] += 1.0;
             self.total[index] += 1.0;
         }
@@ -153,6 +178,7 @@ impl Midas {
         {
             return Err("Invalid MIDAS state: inconsistent sketch counts");
         }
+        self.pending.take();
         self.current = current;
         self.total = total;
         Ok(())
@@ -162,6 +188,29 @@ impl Midas {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_bins_require_all_three_payloads() {
+        let first: [&[u8]; 3] = [b"edge", b"src", b"dst"];
+        let other: [&[u8]; 3] = [b"edge", b"other", b"dst"];
+        let large: [&[u8]; 3] = [&[5; 129], b"src", b"dst"];
+        let time = TimeIndex::Ordinary {
+            index: 3.,
+            elapsed: 2.,
+        };
+        let mut a = Midas::new(2, 31, 0.5, true, 42).unwrap();
+        let mut b = Midas::new(2, 31, 0.5, true, 42).unwrap();
+        for row in [other, first, large] {
+            let _ = a.score(first, false, time);
+            assert_eq!(
+                a.score(row, true, time).to_bits(),
+                b.score(row, true, time).to_bits()
+            );
+            a.learn(row, true);
+            b.learn(row, true);
+            assert_eq!(a.tables(), b.tables());
+        }
+    }
 
     #[test]
     fn only_learning_rolls_over() {

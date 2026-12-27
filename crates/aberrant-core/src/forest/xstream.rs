@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::sync::Arc;
 
 use crate::blake2b::blake2b_u64;
 use crate::rng::Rng;
@@ -88,13 +89,17 @@ impl Counters {
         }
     }
 
-    #[inline]
-    fn inc(&mut self, index: usize) {
+    fn increment(&mut self, cells: &[usize]) {
+        fn add<T: std::ops::AddAssign + From<i8>>(counts: &mut [T], cells: &[usize]) {
+            for &cell in cells {
+                counts[cell] += T::from(1);
+            }
+        }
         match self {
-            Self::I8(v) => v[index] += 1,
-            Self::I16(v) => v[index] += 1,
-            Self::I32(v) => v[index] += 1,
-            Self::I64(v) => v[index] += 1,
+            Self::I8(v) => add(v, cells),
+            Self::I16(v) => add(v, cells),
+            Self::I32(v) => add(v, cells),
+            Self::I64(v) => add(v, cells),
         }
     }
 
@@ -129,9 +134,8 @@ impl Counters {
 // O(1) bounded LRU cache for feature projections.
 #[derive(Debug, Clone)]
 struct LruEntry {
-    key: String,
-    indices: Vec<usize>,
-    signs: Vec<f64>,
+    key: Arc<str>,
+    projection: Vec<(usize, f64)>,
     prev: Option<usize>,
     next: Option<usize>,
 }
@@ -139,9 +143,8 @@ struct LruEntry {
 #[derive(Debug, Clone)]
 struct FeatureCache {
     capacity: Option<usize>,
-    map: HashMap<String, usize>,
-    entries: Vec<Option<LruEntry>>,
-    free: Vec<usize>,
+    map: HashMap<Arc<str>, usize>,
+    entries: Vec<LruEntry>,
     head: Option<usize>,
     tail: Option<usize>,
 }
@@ -152,95 +155,70 @@ impl FeatureCache {
             capacity,
             map: HashMap::new(),
             entries: Vec::new(),
-            free: Vec::new(),
             head: None,
             tail: None,
         }
     }
 
     fn detach(&mut self, idx: usize) {
-        let (prev, next) = {
-            let e = self.entries[idx].as_ref().expect("live entry");
-            (e.prev, e.next)
-        };
+        let LruEntry { prev, next, .. } = self.entries[idx];
         if let Some(p) = prev {
-            self.entries[p].as_mut().expect("prev").next = next;
+            self.entries[p].next = next;
         } else {
             self.head = next;
         }
         if let Some(n) = next {
-            self.entries[n].as_mut().expect("next").prev = prev;
+            self.entries[n].prev = prev;
         } else {
             self.tail = prev;
         }
-        let e = self.entries[idx].as_mut().expect("live entry");
-        e.prev = None;
-        e.next = None;
     }
 
     fn push_back(&mut self, idx: usize) {
         if let Some(t) = self.tail {
-            self.entries[t].as_mut().expect("tail").next = Some(idx);
-            let e = self.entries[idx].as_mut().expect("live entry");
-            e.prev = Some(t);
-            e.next = None;
-            self.tail = Some(idx);
+            self.entries[t].next = Some(idx);
         } else {
-            let e = self.entries[idx].as_mut().expect("live entry");
-            e.prev = None;
-            e.next = None;
             self.head = Some(idx);
-            self.tail = Some(idx);
         }
+        self.entries[idx].prev = self.tail;
+        self.entries[idx].next = None;
+        self.tail = Some(idx);
     }
 
-    fn get_or_insert<F>(&mut self, feature: &str, build: F) -> (&[usize], &[f64])
+    fn get_or_insert<F>(&mut self, feature: &str, build: F) -> &[(usize, f64)]
     where
-        F: FnOnce(&str) -> (Vec<usize>, Vec<f64>),
+        F: FnOnce(&str) -> Vec<(usize, f64)>,
     {
         if let Some(&idx) = self.map.get(feature) {
-            if self.tail != Some(idx) {
+            if self.capacity.is_some() && self.tail != Some(idx) {
                 self.detach(idx);
                 self.push_back(idx);
             }
-            let e = self.entries[idx].as_ref().expect("live entry");
-            return (&e.indices, &e.signs);
+            return &self.entries[idx].projection;
         }
 
-        let (indices, signs) = build(feature);
+        let key = Arc::<str>::from(feature);
         let entry = LruEntry {
-            key: feature.to_owned(),
-            indices,
-            signs,
+            key: Arc::clone(&key),
+            projection: build(feature),
             prev: None,
             next: None,
         };
-        let idx = if let Some(slot) = self.free.pop() {
-            self.entries[slot] = Some(entry);
-            slot
+        // Evict before inserting. A full bounded cache can reuse the
+        // oldest slot immediately and never has holes.
+        let idx = if self.capacity == Some(self.entries.len()) {
+            let oldest = self.head.expect("positive cache capacity");
+            self.detach(oldest);
+            self.map.remove(&self.entries[oldest].key);
+            self.entries[oldest] = entry;
+            oldest
         } else {
-            let slot = self.entries.len();
-            self.entries.push(Some(entry));
-            slot
+            self.entries.push(entry);
+            self.entries.len() - 1
         };
-        self.map.insert(feature.to_owned(), idx);
+        self.map.insert(key, idx);
         self.push_back(idx);
-
-        if let Some(cap) = self.capacity {
-            while self.map.len() > cap {
-                if let Some(oldest) = self.head {
-                    self.detach(oldest);
-                    if let Some(removed) = self.entries[oldest].take() {
-                        self.map.remove(&removed.key);
-                    }
-                    self.free.push(oldest);
-                } else {
-                    break;
-                }
-            }
-        }
-        let e = self.entries[idx].as_ref().expect("just inserted");
-        (&e.indices, &e.signs)
+        &self.entries[idx].projection
     }
 }
 
@@ -284,20 +262,23 @@ pub struct XStreamState {
     pub state: Option<InitializedState>,
 }
 
+// A chain either splits a dimension for the first time or refines an
+// earlier split. Keep only the operands used by that level.
+#[derive(Debug, Clone, Copy)]
+enum Split {
+    First { dim: usize, shift: f64, delta: f64 },
+    Refine { previous: usize, scaled_shift: f64 },
+}
+
 #[derive(Debug, Clone)]
 struct ChainState {
     deltamax: Vec<f64>,
     chain_dims: Vec<usize>,
     shift: Vec<f64>,
     /// Precomputed per-split parameters in `(chain, level)` order.
-    prev_level: Vec<usize>,
-    split_shift: Vec<f64>,
-    split_deltamax: Vec<f64>,
-    scaled_shift: Vec<f64>,
+    splits: Vec<Split>,
     /// Hash coefficients laid out in `(chain, level, hash)` order.
     split_coeffs: Vec<u64>,
-    /// Hash offsets laid out in `(chain, level, hash)` order.
-    hash_offsets_u64: Vec<u64>,
     hash_coeffs_mod: Vec<i64>,
     hash_offsets_mod: Vec<i64>,
     /// Precomputed `log2(1 + count)` for `0..=window_size` when bounded.
@@ -312,8 +293,7 @@ struct ChainState {
     samples_in_window: usize,
     completed_windows: usize,
     /// Reusable scratch buffers for `compute_cells`.
-    z_buf: Vec<f64>,
-    bin_buf: Vec<u64>,
+    bins: Vec<(f64, u64)>,
     hash_dots: Vec<u64>,
     /// Cached projected point and its flat sketch indices (`n_chains * depth * n_hashes`).
     last_point: Vec<f64>,
@@ -530,19 +510,18 @@ impl XStream {
         let feature_seed = self.feature_seed;
         self.proj_buf.fill(0.0);
         for &(name, value) in items {
-            let (indices, signs) = self.cache.get_or_insert(name, |feat| {
+            let projection = self.cache.get_or_insert(name, |feat| {
                 let mut local_rng = Rng::new(Self::feature_seed_u64(feature_seed, feat));
-                let indices: Vec<usize> = local_rng
+                local_rng
                     .sample(k as u64, nnz)
                     .into_iter()
-                    .map(|i| i as usize)
-                    .collect();
-                let signs: Vec<f64> = (0..nnz)
-                    .map(|_| if local_rng.below(2) == 0 { -1.0 } else { 1.0 })
-                    .collect();
-                (indices, signs)
+                    .map(|idx| {
+                        let sign = if local_rng.below(2) == 0 { -1.0 } else { 1.0 };
+                        (idx as usize, sign)
+                    })
+                    .collect()
             });
-            for (&idx, &sign) in indices.iter().zip(signs.iter()) {
+            for &(idx, sign) in projection {
                 self.proj_buf[idx] += value * sign;
             }
         }
@@ -576,10 +555,7 @@ impl XStream {
         completed_windows: usize,
     ) -> Result<ChainState, XStreamError> {
         let n_splits = n_chains * depth;
-        let mut prev_level = vec![usize::MAX; n_splits];
-        let mut split_shift = Vec::with_capacity(n_splits);
-        let mut split_deltamax = Vec::with_capacity(n_splits);
-        let mut scaled_shift = Vec::with_capacity(n_splits);
+        let mut splits = Vec::with_capacity(n_splits);
         let mut split_coeffs = Vec::with_capacity(n_splits * n_hashes);
         let mut last_seen = vec![usize::MAX; k];
 
@@ -588,19 +564,23 @@ impl XStream {
             for level in 0..depth {
                 let split_idx = c * depth + level;
                 let dim = chain_dims[split_idx];
-                prev_level[split_idx] = last_seen[dim];
+                let previous = last_seen[dim];
                 last_seen[dim] = level;
-                let sh = shift[c * k + dim];
-                let dm = deltamax[dim];
-                split_shift.push(sh);
-                split_deltamax.push(dm);
-                scaled_shift.push(sh / dm);
+                let shift = shift[c * k + dim];
+                let delta = deltamax[dim];
+                splits.push(if previous == usize::MAX {
+                    Split::First { dim, shift, delta }
+                } else {
+                    Split::Refine {
+                        previous,
+                        scaled_shift: shift / delta,
+                    }
+                });
                 for h in 0..n_hashes {
                     split_coeffs.push(hash_coeffs_mod[h * k + dim] as u64);
                 }
             }
         }
-        let hash_offsets_u64: Vec<u64> = hash_offsets_mod.iter().map(|&v| v as u64).collect();
         let stride = window_size.checked_add(1).ok_or(XStreamError::Overflow)?;
         let log2_len = stride.min(MAX_SCORE_TABLE);
         let log2_1p: Vec<f64> = (0..log2_len).map(|c| (1.0 + (c as f64)).log2()).collect();
@@ -621,12 +601,8 @@ impl XStream {
             deltamax,
             chain_dims,
             shift,
-            prev_level,
-            split_shift,
-            split_deltamax,
-            scaled_shift,
+            splits,
             split_coeffs,
-            hash_offsets_u64,
             hash_coeffs_mod,
             hash_offsets_mod,
             log2_1p,
@@ -638,8 +614,7 @@ impl XStream {
             samples_seen,
             samples_in_window,
             completed_windows,
-            z_buf: vec![0.0; depth],
-            bin_buf: vec![0; depth],
+            bins: vec![(0.0, 0); depth],
             hash_dots: vec![0; n_hashes],
             last_point: Vec::with_capacity(k),
             last_cells: vec![0; total_cells],
@@ -716,9 +691,6 @@ impl XStream {
     }
 
     fn compute_cells(
-        n_chains: usize,
-        depth: usize,
-        n_hashes: usize,
         sketch_width: usize,
         state: &mut ChainState,
         y: &[f64],
@@ -743,84 +715,64 @@ impl XStream {
         let mask = width - 1;
         let fits_u64_mul = width <= (1u64 << 31);
 
-        let mut row_start = 0usize;
-        for c in 0..n_chains {
+        let n_hashes = state.hash_dots.len();
+        let mut row_start = 0;
+        let mut offset = 0;
+        for chain in state.splits.chunks_exact(state.bins.len()) {
             state.hash_dots.fill(0);
-            let chain_base = c * depth;
-            for level in 0..depth {
-                let split_idx = chain_base + level;
-                let prev_lvl = state.prev_level[split_idx];
-                let z_val = if prev_lvl == usize::MAX {
-                    let dim = state.chain_dims[split_idx];
-                    (y[dim] + state.split_shift[split_idx]) / state.split_deltamax[split_idx]
-                } else {
-                    2.0 * state.z_buf[prev_lvl] - state.scaled_shift[split_idx]
+            for (level, &split) in chain.iter().enumerate() {
+                let (z_val, prev_bin) = match split {
+                    Split::First { dim, shift, delta } => ((y[dim] + shift) / delta, 0),
+                    Split::Refine {
+                        previous,
+                        scaled_shift,
+                    } => {
+                        let (z, bin) = state.bins[previous];
+                        (2.0 * z - scaled_shift, bin)
+                    }
                 };
-                state.z_buf[level] = z_val;
                 let bin_f = z_val.floor();
                 if !bin_f.is_finite() {
                     return Err(XStreamError::Overflow);
                 }
 
+                let bin = if bin_f.abs() < EXACT_INT_LIMIT {
+                    bin_f
+                } else {
+                    bin_f % width_f
+                } as i64;
                 let reduced_bin = if pow2 {
-                    if bin_f.abs() < EXACT_INT_LIMIT {
-                        ((bin_f as i64) as u64) & mask
-                    } else {
-                        (((bin_f % width_f) as i64) as u64) & mask
-                    }
-                } else if bin_f.abs() < EXACT_INT_LIMIT {
-                    (bin_f as i64).rem_euclid(signed_width) as u64
+                    bin as u64 & mask
                 } else {
-                    ((bin_f % width_f) as i64).rem_euclid(signed_width) as u64
+                    bin.rem_euclid(signed_width) as u64
                 };
-                state.bin_buf[level] = reduced_bin;
-
-                let prev_bin = if prev_lvl == usize::MAX {
-                    0
+                state.bins[level] = (z_val, reduced_bin);
+                let step = if pow2 || reduced_bin >= prev_bin {
+                    reduced_bin.wrapping_sub(prev_bin)
                 } else {
-                    state.bin_buf[prev_lvl]
+                    reduced_bin + width - prev_bin
                 };
-                let offset_base = split_idx * n_hashes;
-
-                if pow2 {
-                    let step = reduced_bin.wrapping_sub(prev_bin) & mask;
-                    for h in 0..n_hashes {
-                        let idx = offset_base + h;
-                        let dot = state.hash_dots[h]
-                            .wrapping_add(step.wrapping_mul(state.split_coeffs[idx]))
-                            & mask;
-                        state.hash_dots[h] = dot;
-                        let bucket = ((dot + state.hash_offsets_u64[idx]) & mask) as usize;
-                        state.last_cells[idx] = row_start + bucket;
-                        row_start += sketch_width;
-                    }
-                } else {
-                    let step = if reduced_bin >= prev_bin {
-                        reduced_bin - prev_bin
+                let group = offset..offset + n_hashes;
+                let coeffs = &state.split_coeffs[group.clone()];
+                let offsets = &state.hash_offsets_mod[group.clone()];
+                let cells = &mut state.last_cells[group];
+                for h in 0..n_hashes {
+                    let dot = &mut state.hash_dots[h];
+                    let coeff = coeffs[h];
+                    *dot = if pow2 {
+                        dot.wrapping_add(step.wrapping_mul(coeff)) & mask
+                    } else if fits_u64_mul {
+                        (*dot + step * coeff) % width
                     } else {
-                        reduced_bin + width - prev_bin
+                        ((u128::from(*dot) + u128::from(step) * u128::from(coeff))
+                            % u128::from(width)) as u64
                     };
-                    for h in 0..n_hashes {
-                        let idx = offset_base + h;
-                        let coeff = state.split_coeffs[idx];
-                        let dot = if fits_u64_mul {
-                            (state.hash_dots[h] + step * coeff) % width
-                        } else {
-                            ((u128::from(state.hash_dots[h])
-                                + u128::from(step) * u128::from(coeff))
-                                % u128::from(width)) as u64
-                        };
-                        state.hash_dots[h] = dot;
-                        let sum = dot + state.hash_offsets_u64[idx];
-                        let bucket = if sum >= width {
-                            (sum - width) as usize
-                        } else {
-                            sum as usize
-                        };
-                        state.last_cells[idx] = row_start + bucket;
-                        row_start += sketch_width;
-                    }
+                    let sum = *dot + offsets[h] as u64;
+                    let bucket = if sum >= width { sum - width } else { sum };
+                    cells[h] = row_start + bucket as usize;
+                    row_start += sketch_width;
                 }
+                offset += n_hashes;
             }
         }
         state.last_point.clear();
@@ -829,44 +781,16 @@ impl XStream {
         Ok(())
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "avoids borrowing self while mutating state"
-    )]
     fn learn_projected_into(
-        k: usize,
-        n_chains: usize,
-        depth: usize,
-        n_hashes: usize,
         sketch_width: usize,
         window_size: usize,
         state: &mut ChainState,
         y: &[f64],
     ) -> Result<(), XStreamError> {
-        Self::compute_cells(n_chains, depth, n_hashes, sketch_width, state, y)?;
-        match &mut state.cms_current {
-            Counters::I8(v) => {
-                for &cell in &state.last_cells {
-                    v[cell] += 1;
-                }
-            }
-            Counters::I16(v) => {
-                for &cell in &state.last_cells {
-                    v[cell] += 1;
-                }
-            }
-            Counters::I32(v) => {
-                for &cell in &state.last_cells {
-                    v[cell] += 1;
-                }
-            }
-            Counters::I64(v) => {
-                for &cell in &state.last_cells {
-                    v[cell] += 1;
-                }
-            }
-        }
+        Self::compute_cells(sketch_width, state, y)?;
+        state.cms_current.increment(&state.last_cells);
         if let Some(points) = state.current_points.as_mut() {
+            let k = y.len();
             let start = state.samples_in_window * k;
             points[start..start + k].copy_from_slice(y);
         }
@@ -891,10 +815,6 @@ impl XStream {
         self.project_into_buf(items)?;
         if let Some(state) = self.state.as_mut() {
             return Self::learn_projected_into(
-                self.k,
-                self.n_chains,
-                self.depth,
-                self.n_hashes,
                 self.sketch_width,
                 self.window_size,
                 state,
@@ -917,16 +837,7 @@ impl XStream {
         buffered.push(new_point.as_slice());
         let mut state = self.create_state(&buffered, &mut candidate_rng)?;
         for point in &buffered {
-            Self::learn_projected_into(
-                self.k,
-                self.n_chains,
-                self.depth,
-                self.n_hashes,
-                self.sketch_width,
-                self.window_size,
-                &mut state,
-                point,
-            )?;
+            Self::learn_projected_into(self.sketch_width, self.window_size, &mut state, point)?;
         }
         self.rng = candidate_rng;
         self.state = Some(state);
@@ -934,39 +845,30 @@ impl XStream {
         Ok(())
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "hoists counter type dispatch outside the chain loop"
-    )]
     fn score_with_counters<T: Copy + Into<i64>>(
+        state: &ChainState,
         counters: &[T],
-        last_cells: &[usize],
-        n_chains: usize,
         depth: usize,
         n_hashes: usize,
-        log2_1p: &[f64],
-        score_table: Option<&[f64]>,
         stride: usize,
     ) -> f64 {
+        let chains = state.last_cells.chunks_exact(depth * n_hashes);
+        let n_chains = chains.len();
         let mut total = 0.0;
-        let chain_stride = depth * n_hashes;
-        for c in 0..n_chains {
+        for chain in chains {
             let mut best_score = f64::INFINITY;
             let mut best_level = 0usize;
             let mut best_count = 0usize;
-            let chain_base = c * chain_stride;
-            for level in 0..depth {
-                let base = chain_base + level * n_hashes;
-                let mut min_count = counters[last_cells[base]].into();
-                for h in 1..n_hashes {
-                    let cnt = counters[last_cells[base + h]].into();
-                    if cnt < min_count {
-                        min_count = cnt;
-                    }
+            for (level, cells) in chain.chunks_exact(n_hashes).enumerate() {
+                // log2(1 + count) is nonnegative. No deeper level can
+                // beat this minimum, and ties keep the earliest level.
+                if (level + 1) as f64 >= best_score {
+                    break;
                 }
+                let min_count = cells.iter().map(|&i| counters[i].into()).min().unwrap();
                 let mc = min_count as usize;
-                let log_c = if mc < log2_1p.len() {
-                    log2_1p[mc]
+                let log_c = if mc < state.log2_1p.len() {
+                    state.log2_1p[mc]
                 } else {
                     (1.0 + (mc as f64)).log2()
                 };
@@ -977,7 +879,7 @@ impl XStream {
                     best_count = mc;
                 }
             }
-            total += if let Some(table) = score_table {
+            total += if let Some(table) = &state.score_table {
                 table[best_level * stride + best_count]
             } else {
                 super::isolation_score(1.0 - best_score)
@@ -992,8 +894,8 @@ impl XStream {
     ///
     /// Returns [`XStreamError`] if empty, non-finite, or overflowing during binning.
     pub fn score(&mut self, items: &[(&str, f64)]) -> Result<f64, XStreamError> {
-        Self::validate_items(items)?;
         if !self.ready() {
+            Self::validate_items(items)?;
             return Ok(0.0);
         }
         self.project_into_buf(items)?;
@@ -1004,58 +906,21 @@ impl XStream {
         let Some(state) = self.state.as_mut() else {
             return Ok(0.0);
         };
-        Self::compute_cells(
-            self.n_chains,
-            self.depth,
-            self.n_hashes,
-            self.sketch_width,
-            state,
-            &self.proj_buf,
-        )?;
-        let table = state.score_table.as_deref();
-        let score = match &state.cms_reference {
-            Counters::I8(v) => Self::score_with_counters(
-                v,
-                &state.last_cells,
-                self.n_chains,
-                self.depth,
-                self.n_hashes,
-                &state.log2_1p,
-                table,
-                stride,
-            ),
-            Counters::I16(v) => Self::score_with_counters(
-                v,
-                &state.last_cells,
-                self.n_chains,
-                self.depth,
-                self.n_hashes,
-                &state.log2_1p,
-                table,
-                stride,
-            ),
-            Counters::I32(v) => Self::score_with_counters(
-                v,
-                &state.last_cells,
-                self.n_chains,
-                self.depth,
-                self.n_hashes,
-                &state.log2_1p,
-                table,
-                stride,
-            ),
-            Counters::I64(v) => Self::score_with_counters(
-                v,
-                &state.last_cells,
-                self.n_chains,
-                self.depth,
-                self.n_hashes,
-                &state.log2_1p,
-                table,
-                stride,
-            ),
-        };
-        Ok(score)
+        Self::compute_cells(self.sketch_width, state, &self.proj_buf)?;
+        Ok(match &state.cms_reference {
+            Counters::I8(v) => {
+                Self::score_with_counters(state, v, self.depth, self.n_hashes, stride)
+            }
+            Counters::I16(v) => {
+                Self::score_with_counters(state, v, self.depth, self.n_hashes, stride)
+            }
+            Counters::I32(v) => {
+                Self::score_with_counters(state, v, self.depth, self.n_hashes, stride)
+            }
+            Counters::I64(v) => {
+                Self::score_with_counters(state, v, self.depth, self.n_hashes, stride)
+            }
+        })
     }
 
     /// Export state in the portable layout shared with Python.
@@ -1240,30 +1105,12 @@ impl XStream {
         ref_points: &[f64],
     ) -> Result<(), XStreamError> {
         for point in cur_points.chunks_exact(self.k) {
-            Self::compute_cells(
-                self.n_chains,
-                self.depth,
-                self.n_hashes,
-                self.sketch_width,
-                built,
-                point,
-            )?;
-            for &cell in &built.last_cells {
-                built.cms_current.inc(cell);
-            }
+            Self::compute_cells(self.sketch_width, built, point)?;
+            built.cms_current.increment(&built.last_cells);
         }
         for point in ref_points.chunks_exact(self.k) {
-            Self::compute_cells(
-                self.n_chains,
-                self.depth,
-                self.n_hashes,
-                self.sketch_width,
-                built,
-                point,
-            )?;
-            for &cell in &built.last_cells {
-                built.cms_reference.inc(cell);
-            }
+            Self::compute_cells(self.sketch_width, built, point)?;
+            built.cms_reference.increment(&built.last_cells);
         }
         built.has_last = false;
         Ok(())
@@ -1274,6 +1121,20 @@ impl XStream {
 #[allow(clippy::float_cmp, reason = "exact round-trip checks")]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projection_cache_evicts_the_least_recently_used_feature() {
+        for capacity in [1, 2] {
+            let mut cache = FeatureCache::new(Some(capacity));
+            for key in ["a", "b", "a", "c"] {
+                cache.get_or_insert(key, |_| vec![]);
+            }
+            assert_eq!(cache.entries.len(), capacity);
+            assert!(!cache.map.contains_key("b"));
+            assert_eq!(cache.map.contains_key("a"), capacity == 2);
+            cache.get_or_insert("c", |_| panic!("newest feature was evicted"));
+        }
+    }
 
     #[test]
     fn imported_state_continues_exactly_both_compact_and_sketch() {
