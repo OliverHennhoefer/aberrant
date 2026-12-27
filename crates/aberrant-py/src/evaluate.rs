@@ -30,17 +30,19 @@ fn ranking_metrics(
         .map_err(PyValueError::new_err)
 }
 
-#[pyclass(module = "aberrant_rs")]
+#[pyclass(frozen, module = "aberrant_rs")]
 struct RangeCurves(evaluate::RangeCurves);
 
 #[pymethods]
 impl RangeCurves {
     #[new]
+    #[pyo3(signature = (labels, scores, grid, max_margin = None))]
     fn new(
         py: Python<'_>,
         labels: PyBuffer<f64>,
         scores: PyBuffer<f64>,
         grid: PyBuffer<f64>,
+        max_margin: Option<usize>,
     ) -> PyResult<Self> {
         check(
             labels.dimensions() == 1 && scores.shape() == labels.shape() && grid.dimensions() == 1,
@@ -48,7 +50,7 @@ impl RangeCurves {
         let labels = labels.to_vec(py)?;
         let scores = scores.to_vec(py)?;
         let grid = grid.to_vec(py)?;
-        py.detach(|| evaluate::RangeCurves::new(labels, scores, grid))
+        py.detach(|| evaluate::RangeCurves::new(labels, scores, grid, max_margin))
             .map(Self)
             .map_err(PyValueError::new_err)
     }
