@@ -162,6 +162,9 @@ Semantic Versioning.
 - `RandomCutForest` rejects a window whose total span overflows before it
   evicts points or changes the checkpoint. Uniform draws between finite
   bounds now stay finite even when the width overflows.
+- Reuse projected bins in Rust `MStream` when learning a scored record.
+  Rust `ISCONNA` can advance fractional absence gaps in one addition
+  when this preserves the result of each individual increment.
 
 ### Fixed
 

@@ -9,6 +9,7 @@
 use crate::rng::Rng;
 use std::error::Error;
 use std::fmt;
+use std::sync::OnceLock;
 
 const INTEGER_TOLERANCE: f64 = 1e-9;
 
@@ -155,6 +156,14 @@ fn transform_numeric(x: f64) -> f64 {
 /// Re-evaluate only a dot product whose rounding could change a record hash.
 pub type Projection = fn(&[f64], &[f64]) -> Result<f64, MStreamError>;
 
+#[derive(Clone, Debug)]
+struct Bins {
+    numeric: Vec<(usize, f64, f64)>,
+    // Record cells come first, then one group per categorical feature.
+    cells: Vec<usize>,
+    reusable: bool,
+}
+
 /// Bounded multi-aspect stream anomaly detector (`MStream`).
 #[derive(Clone, Debug)]
 pub struct MStream {
@@ -182,6 +191,7 @@ pub struct MStream {
 
     rec_planes: Vec<f64>,
     resolve_sign: Option<Projection>,
+    preview: OnceLock<(Vec<u64>, Bins)>,
     roundoff: f64,
     rec_cat_weights: Vec<i64>,
     rec_current: Vec<f64>,
@@ -235,6 +245,7 @@ impl MStream {
             cat_total: Vec::new(),
             rec_planes: Vec::new(),
             resolve_sign: None,
+            preview: OnceLock::new(),
             roundoff: 0.0,
             rec_cat_weights: Vec::new(),
             rec_current: Vec::new(),
@@ -245,6 +256,7 @@ impl MStream {
     /// Use the caller's reduction order if cancellation can change the sign.
     pub fn resolve_cancellation_with(&mut self, project: Projection) {
         self.resolve_sign = Some(project);
+        self.preview.take();
     }
 
     /// Configured `n_hashes`.
@@ -294,6 +306,7 @@ impl MStream {
         self.cat_current.clear();
         self.cat_total.clear();
         self.rec_planes.clear();
+        self.preview.take();
         self.rec_cat_weights.clear();
         self.rec_current.clear();
         self.rec_total.clear();
@@ -321,13 +334,8 @@ impl MStream {
         &self,
         values: &[f64],
         cat_indices: &[usize],
-        out: &mut Vec<i64>,
-    ) -> Result<(), MStreamError> {
-        out.clear();
-        if cat_indices.is_empty() {
-            return Ok(());
-        }
-        out.reserve(cat_indices.len());
+    ) -> Result<Vec<i64>, MStreamError> {
+        let mut out = Vec::with_capacity(cat_indices.len());
         let w = self.sketch_width as f64;
         for &idx in cat_indices {
             let v = values[idx];
@@ -341,10 +349,10 @@ impl MStream {
             }
             out.push(rem as i64);
         }
-        Ok(())
+        Ok(out)
     }
 
-    fn normalized(&self, values: &[f64]) -> impl Iterator<Item = (f64, (f64, f64))> {
+    fn normalized(&self, values: &[f64]) -> impl Iterator<Item = (f64, (usize, f64, f64))> {
         self.numeric_indices
             .iter()
             .enumerate()
@@ -355,16 +363,21 @@ impl MStream {
                 let min = if lo < x { lo } else { x };
                 let max = if hi > x { hi } else { x };
                 let range = max - min;
-                let unit = if range > 0. { (x - min) / range } else { 0. };
-                (unit, (min, max))
+                let unit = if range > 0.0 { (x - min) / range } else { 0.0 };
+                let cell = i * self.sketch_width + (unit * (self.sketch_width - 1) as f64) as usize;
+                (unit, (cell, min, max))
             })
     }
 
-    fn categorical_cell(&self, row: usize, value: i64) -> usize {
-        let a = i128::from(self.cat_hash_a[row]);
-        let b = i128::from(self.cat_hash_b[row]);
-        let bin = (i128::from(value) * a + b).rem_euclid(self.sketch_width as i128);
-        row * self.sketch_width + bin as usize
+    fn hash_cell(&self, row: usize, hash: i128) -> usize {
+        let w = self.sketch_width;
+        let bin = if w.is_power_of_two() {
+            // The low bits give the Euclidean remainder even for negative hashes.
+            hash as usize & (w - 1)
+        } else {
+            hash.rem_euclid(w as i128) as usize
+        };
+        row * w + bin
     }
 
     fn set_planes(&mut self, planes: Vec<f64>) {
@@ -372,9 +385,10 @@ impl MStream {
         // is at most n * max(|coefficient|). Bound the rounding from both
         // reduction orders once instead of adding magnitudes on every event.
         let n = self.numeric_indices.len() as f64;
-        let scale = planes.iter().map(|x| x.abs()).fold(0., f64::max);
+        let scale = planes.iter().map(|x| x.abs()).fold(0.0, f64::max);
         self.roundoff = 4.0 * n * n * f64::EPSILON * scale;
         self.rec_planes = planes;
+        self.preview.take();
     }
 
     fn initialize_state(
@@ -429,17 +443,20 @@ impl MStream {
         self.initialized = true;
     }
 
-    fn record_cells(
-        &self,
-        normalized: &[f64],
-        categorical: &[i64],
-    ) -> impl Iterator<Item = Result<usize, MStreamError>> {
+    fn project(&self, values: &[f64]) -> Result<Bins, MStreamError> {
+        let categorical = self.extract_categorical(values, &self.categorical_indices)?;
+        self.bins(values, &categorical)
+    }
+
+    fn bins(&self, values: &[f64], categorical: &[i64]) -> Result<Bins, MStreamError> {
+        let (normalized, numeric): (Vec<_>, Vec<_>) = self.normalized(values).unzip();
+        let mut cells = Vec::with_capacity((1 + categorical.len()) * self.n_hashes);
+        let mut reusable = true;
         let bits = self.n_record_bits;
-        let width = self.sketch_width;
         let dimensions = normalized.len();
         let stride = bits * dimensions;
-        let zero = normalized.iter().all(|&x| x == 0.);
-        (0..self.n_hashes).map(move |r| {
+        let zero = normalized.iter().all(|&x| x == 0.0);
+        for r in 0..self.n_hashes {
             let mut hash = 0_i128;
             if zero {
                 // All finite planes project zero to zero, setting every sign bit.
@@ -447,10 +464,12 @@ impl MStream {
             } else {
                 let planes = &self.rec_planes[r * stride..(r + 1) * stride];
                 for (b, row) in planes.chunks_exact(dimensions).enumerate() {
-                    let mut dot: f64 = row.iter().zip(normalized).map(|(x, y)| x * y).sum();
+                    let mut dot: f64 = row.iter().zip(&normalized).map(|(x, y)| x * y).sum();
                     if dot.abs() <= self.roundoff {
                         if let Some(project) = self.resolve_sign {
-                            dot = project(row, normalized)?;
+                            dot = project(row, &normalized)?;
+                            // A callback can return a different result or fail on learn.
+                            reusable = false;
                         }
                     }
                     if dot >= 0.0 {
@@ -462,7 +481,21 @@ impl MStream {
             for (&weight, &val) in self.rec_cat_weights[start..].iter().zip(categorical) {
                 hash += i128::from(weight) * i128::from(val);
             }
-            Ok(r * width + hash.rem_euclid(width as i128) as usize)
+            cells.push(self.hash_cell(r, hash));
+        }
+
+        for (c, &value) in categorical.iter().enumerate() {
+            let start = c * self.n_hashes;
+            for row in start..start + self.n_hashes {
+                let a = i128::from(self.cat_hash_a[row]);
+                let b = i128::from(self.cat_hash_b[row]);
+                cells.push(self.hash_cell(row, i128::from(value) * a + b));
+            }
+        }
+        Ok(Bins {
+            numeric,
+            cells,
+            reusable,
         })
     }
 
@@ -513,9 +546,16 @@ impl MStream {
         }
         self.validate_values(values)?;
 
-        let mut categorical = Vec::new();
-        if self.initialized {
-            self.extract_categorical(values, &self.categorical_indices, &mut categorical)?;
+        // The incoming sign wins when bounds tie at zero.
+        let cached = self
+            .preview
+            .take()
+            .filter(|(point, _)| point.iter().copied().eq(values.iter().map(|x| x.to_bits())));
+        // Resolve every projection before updating bounds or counts.
+        let bins = if let Some((_, bins)) = cached {
+            bins
+        } else if self.initialized {
+            self.project(values)?
         } else {
             let num_idx = numeric_indices.ok_or(MStreamError::InvalidState(
                 "missing numeric_indices on initial learn",
@@ -531,20 +571,11 @@ impl MStream {
                     "invalid feature partition indices",
                 ));
             }
-            self.extract_categorical(values, cat_idx, &mut categorical)?;
+            let categorical = self.extract_categorical(values, cat_idx)?;
             self.initialize_state(values.len(), num_idx, cat_idx, planes);
-        }
-
-        let w = self.sketch_width;
-        let w_m1 = (w - 1) as f64;
-        let (normalized, bounds): (Vec<_>, Vec<_>) = self.normalized(values).unzip();
-
-        // Resolve all hash signs before mutating bounds or decaying counts.
-        let mut records = Vec::with_capacity(self.n_hashes);
-        for cell in self.record_cells(&normalized, &categorical) {
-            records.push(cell?);
-        }
-        if rollover {
+            self.bins(values, &categorical)?
+        };
+        if rollover && self.alpha < 1.0 {
             // Keep each inner loop contiguous so the compiler can vectorize it.
             for counts in [
                 &mut self.numeric_current,
@@ -556,23 +587,17 @@ impl MStream {
                 }
             }
         }
-        for (i, &norm) in normalized.iter().enumerate() {
-            (self.numeric_min[i], self.numeric_max[i]) = bounds[i];
-            let bin = (norm * w_m1).floor() as usize;
-            let cell = i * w + bin;
+        for (i, (cell, lo, hi)) in bins.numeric.into_iter().enumerate() {
+            (self.numeric_min[i], self.numeric_max[i]) = (lo, hi);
             self.numeric_current[cell] += 1.0;
             self.numeric_total[cell] += 1.0;
         }
-
-        for (c, &value) in categorical.iter().enumerate() {
-            for r in 0..self.n_hashes {
-                let cell = self.categorical_cell(c * self.n_hashes + r, value);
-                self.cat_current[cell] += 1.0;
-                self.cat_total[cell] += 1.0;
-            }
+        let (records, categorical) = bins.cells.split_at(self.n_hashes);
+        for &cell in categorical {
+            self.cat_current[cell] += 1.0;
+            self.cat_total[cell] += 1.0;
         }
-
-        for cell in records {
+        for &cell in records {
             self.rec_current[cell] += 1.0;
             self.rec_total[cell] += 1.0;
         }
@@ -603,55 +628,41 @@ impl MStream {
             return Ok(0.0);
         }
 
-        let mut categorical = Vec::new();
-        self.extract_categorical(values, &self.categorical_indices, &mut categorical)?;
-
-        let w = self.sketch_width;
-        let w_m1 = (w - 1) as f64;
+        let bins = self.project(values)?;
         let decay = if rollover { self.alpha } else { 1.0 };
-
-        let mut normalized = Vec::with_capacity(self.numeric_indices.len());
-        let mut acc = 0.0f64;
-
-        for (i, (norm, _)) in self.normalized(values).enumerate() {
-            normalized.push(norm);
-            let bin = (norm * w_m1).floor() as usize;
-            let cell = i * w + bin;
-            let current = self.numeric_current[cell] * decay + 1.0;
-            let total = self.numeric_total[cell] + 1.0;
-            let stat = log_anomaly_with_terms(total, current, inv_time, log_time, log1p_term);
+        let mut acc = 0.0;
+        let mut add = |current, total| {
+            let stat = log_anomaly_with_terms(
+                total + 1.0,
+                current * decay + 1.0,
+                inv_time,
+                log_time,
+                log1p_term,
+            );
             acc = logaddexp(acc, stat);
+        };
+        for &(cell, _, _) in &bins.numeric {
+            add(self.numeric_current[cell], self.numeric_total[cell]);
         }
-
-        for (c, &value) in categorical.iter().enumerate() {
+        let mut add_min = |cells: &[usize], current: &[f64], total: &[f64]| {
             let mut min_curr = f64::INFINITY;
             let mut min_tot = f64::INFINITY;
-            for r in 0..self.n_hashes {
-                let cell = self.categorical_cell(c * self.n_hashes + r, value);
-                min_curr = min_curr.min(self.cat_current[cell]);
-                min_tot = min_tot.min(self.cat_total[cell]);
+            for &cell in cells {
+                min_curr = min_curr.min(current[cell]);
+                min_tot = min_tot.min(total[cell]);
             }
-            let current = min_curr * decay + 1.0;
-            let total = min_tot + 1.0;
-            let stat = log_anomaly_with_terms(total, current, inv_time, log_time, log1p_term);
-            acc = logaddexp(acc, stat);
+            add(min_curr, min_tot);
+        };
+        let (records, categorical) = bins.cells.split_at(self.n_hashes);
+        for group in categorical.chunks_exact(self.n_hashes) {
+            add_min(group, &self.cat_current, &self.cat_total);
         }
-
-        let mut rec_min_curr = f64::INFINITY;
-        let mut rec_min_tot = f64::INFINITY;
-        for cell in self.record_cells(&normalized, &categorical) {
-            let cell = cell?;
-            rec_min_curr = rec_min_curr.min(self.rec_current[cell]);
-            rec_min_tot = rec_min_tot.min(self.rec_total[cell]);
+        add_min(records, &self.rec_current, &self.rec_total);
+        if bins.reusable && self.preview.get().is_none() {
+            let _ = self
+                .preview
+                .set((values.iter().map(|x| x.to_bits()).collect(), bins));
         }
-        let rec_stat = log_anomaly_with_terms(
-            rec_min_tot + 1.0,
-            rec_min_curr * decay + 1.0,
-            inv_time,
-            log_time,
-            log1p_term,
-        );
-        acc = logaddexp(acc, rec_stat);
         Ok(acc)
     }
 
@@ -787,6 +798,58 @@ impl MStream {
 #[allow(clippy::float_cmp, reason = "exact round-trip checks")]
 mod tests {
     use super::*;
+
+    #[test]
+    fn learn_uses_the_incoming_zero_sign() {
+        let mut model = MStream::new(1, 4, 0.6, 42).unwrap();
+        model.learn(&[0.0], false, Some(&[0]), Some(&[])).unwrap();
+        model.score(&[-0.0], false, 1.0, 0.0, 0.0).unwrap();
+        model.learn(&[0.0], true, None, None).unwrap();
+        assert_eq!(model.numeric_min[0].to_bits(), 0);
+        assert_eq!(model.numeric_max[0].to_bits(), 0);
+    }
+
+    #[test]
+    fn a_projection_callback_can_fail_after_scoring() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        let mut model = MStream::new(1, 2, 0.6, 42).unwrap();
+        model
+            .learn_with_planes(&[0.0], false, Some(&[0]), Some(&[]), Some(vec![0.0]))
+            .unwrap();
+        model.resolve_cancellation_with(|_, _| {
+            if CALLS.fetch_add(1, Ordering::Relaxed) == 0 {
+                Ok(0.0)
+            } else {
+                Err(MStreamError::InvalidState("projection failed"))
+            }
+        });
+        let before = model.export();
+        model
+            .score(&[1.0], true, 0.5, 2_f64.ln(), 2_f64.ln())
+            .unwrap();
+        assert!(model.learn(&[1.0], true, None, None).is_err());
+        assert_eq!(model.export(), before);
+    }
+
+    #[test]
+    fn projections_ignore_the_rollover_but_follow_the_point_and_state() {
+        let mut a = MStream::new(2, 16, 0.7, 42).unwrap();
+        let mut b = a.clone();
+        for i in 0..40 {
+            let x = [f64::from(i), f64::from(i % 5)];
+            let query = if i % 2 == 0 { x } else { [1.0, -1.0] };
+            a.score(&query, false, 0.5, 2_f64.ln(), 2_f64.ln()).unwrap();
+            if i == 12 {
+                b.reset(17);
+                a.import(&b.export()).unwrap();
+            }
+            for model in [&mut a, &mut b] {
+                model.learn(&x, true, Some(&[0]), Some(&[1])).unwrap();
+            }
+            assert_eq!(a.export(), b.export());
+        }
+    }
 
     #[test]
     fn zero_record_sets_all_sign_bits_without_a_callback() {
