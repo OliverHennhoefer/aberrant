@@ -128,13 +128,11 @@ impl Node {
 
 fn union_into(target_min: &mut [f64], target_max: &mut [f64], min: &[f64], max: &[f64]) {
     // NumPy keeps the incoming bound on ties, including signed zeros.
-    for d in 0..target_min.len() {
-        if min[d] <= target_min[d] {
-            target_min[d] = min[d];
-        }
-        if max[d] >= target_max[d] {
-            target_max[d] = max[d];
-        }
+    for (lo, &x) in target_min.iter_mut().zip(min) {
+        *lo = if x <= *lo { x } else { *lo };
+    }
+    for (hi, &x) in target_max.iter_mut().zip(max) {
+        *hi = if x >= *hi { x } else { *hi };
     }
 }
 
@@ -239,17 +237,6 @@ impl Tree {
         }
     }
 
-    fn free_subtree(&mut self, root: u32) {
-        let mut stack = vec![root];
-        while let Some(idx) = stack.pop() {
-            let node = std::mem::replace(&mut self.nodes[idx as usize], Node::Free);
-            if let Node::Branch { children, .. } = node {
-                stack.extend(children);
-            }
-            self.free.push(idx);
-        }
-    }
-
     fn depth_limit(&mut self) -> f64 {
         let population = self.depth_limit_population;
         if let Some((cached_pop, limit)) = self.depth_limit_memo {
@@ -286,8 +273,7 @@ impl Tree {
         self.data_size += 1;
         self.depth_limit_population = self.data_size as f64;
         if self.root.is_none() {
-            let dim = point.len();
-            let root = self.recursive_build(point, 1, dim, 0);
+            let root = self.recursive_build(&[point], 0);
             self.root = Some(root);
             return;
         }
@@ -343,21 +329,20 @@ impl Tree {
         if self.is_full(leaf_size, leaf_depth) {
             let replacement = self.split_leaf(node_idx, parent);
             self.replace_child(parent, child_slot, replacement);
-            self.nodes[node_idx as usize] = Node::Free;
             self.free.push(node_idx);
         }
     }
 
     fn split_leaf(&mut self, leaf_idx: u32, parent: Option<u32>) -> u32 {
-        let (data_size, depth, min, max) = match &self.nodes[leaf_idx as usize] {
-            Node::Leaf {
-                data_size,
-                depth,
-                min,
-                max,
-                ..
-            } => (*data_size, *depth, min.clone(), max.clone()),
-            _ => unreachable!("split_leaf requires a Leaf"),
+        let Node::Leaf {
+            data_size,
+            depth,
+            min,
+            max,
+            ..
+        } = std::mem::replace(&mut self.nodes[leaf_idx as usize], Node::Free)
+        else {
+            unreachable!("split_leaf requires a Leaf")
         };
         let dim = min.len();
         let mut sampled = Vec::with_capacity(data_size * dim);
@@ -375,10 +360,14 @@ impl Tree {
                 }
             }
         }
-        self.recursive_build(&sampled, data_size, dim, depth)
+        let rows: Vec<_> = sampled.chunks_exact(dim).collect();
+        self.recursive_build(&rows, depth)
     }
 
-    fn recursive_build(&mut self, data: &[f64], n_rows: usize, dim: usize, depth: usize) -> u32 {
+    // Partition borrowed rows in arrival order, retaining the tie order
+    // of signed-zero bounds without copying coordinates at every split.
+    fn recursive_build(&mut self, data: &[&[f64]], depth: usize) -> u32 {
+        let n_rows = data.len();
         if n_rows == 0 {
             let idx = self.next_node_index;
             self.next_node_index += 1;
@@ -387,12 +376,13 @@ impl Tree {
                 node_index: idx,
             });
         }
+        let dim = data[0].len();
         if n_rows < split_threshold(self.kind, self.max_leaf_samples, depth)
             || (depth as f64) >= self.depth_limit()
         {
-            let mut min = data[..dim].to_vec();
-            let mut max = data[..dim].to_vec();
-            for row in data.chunks_exact(dim).skip(1) {
+            let mut min = data[0].to_vec();
+            let mut max = data[0].to_vec();
+            for &row in &data[1..] {
                 union_into(&mut min, &mut max, row, row);
             }
             let idx = self.next_node_index;
@@ -407,9 +397,9 @@ impl Tree {
         }
 
         let feature = self.rng.below(dim as u64) as usize;
-        let mut col_min = data[feature];
-        let mut col_max = data[feature];
-        for row in data.chunks_exact(dim).skip(1) {
+        let mut col_min = data[0][feature];
+        let mut col_max = col_min;
+        for &row in &data[1..] {
             let v = row[feature];
             if v < col_min {
                 col_min = v;
@@ -425,27 +415,15 @@ impl Tree {
         }
         split_values.sort_by(f64::total_cmp);
 
-        let mut buckets: Vec<Vec<f64>> = (0..self.branching_factor).map(|_| Vec::new()).collect();
-        for row in data.chunks_exact(dim) {
+        let mut buckets = vec![Vec::new(); self.branching_factor];
+        for &row in data {
             let slot = split_values.partition_point(|&s| s <= row[feature]);
-            buckets[slot].extend_from_slice(row);
+            buckets[slot].push(row);
         }
-
-        let mut children = Vec::with_capacity(self.branching_factor);
-        for bucket in buckets {
-            let count = bucket.len() / dim;
-            if count > 0 {
-                let child = self.recursive_build(&bucket, count, dim, depth + 1);
-                children.push(child);
-            } else {
-                let idx = self.next_node_index;
-                self.next_node_index += 1;
-                children.push(self.alloc(Node::EmptyLeaf {
-                    depth: depth + 1,
-                    node_index: idx,
-                }));
-            }
-        }
+        let children = buckets
+            .iter()
+            .map(|bucket| self.recursive_build(bucket, depth + 1))
+            .collect();
 
         let idx = self.next_node_index;
         self.next_node_index += 1;
@@ -460,36 +438,54 @@ impl Tree {
         })
     }
 
-    fn node_bounds(&self, root: u32) -> (Vec<f64>, Vec<f64>) {
-        let mut stack = vec![root];
-        let mut bounds: Option<(Vec<f64>, Vec<f64>)> = None;
-        while let Some(idx) = stack.pop() {
-            match &self.nodes[idx as usize] {
-                Node::EmptyLeaf { .. } | Node::Free => {}
-                Node::Leaf { min, max, .. } => {
-                    if let Some((b_min, b_max)) = bounds.as_mut() {
-                        union_into(b_min, b_max, min, max);
-                    } else {
-                        bounds = Some((min.clone(), max.clone()));
-                    }
-                }
+    // Consume the descendants once, folding their bounds in the same
+    // right-to-left traversal order as the reference. Reuse the first pair.
+    fn collapse(&mut self, root: u32) {
+        let Node::Branch {
+            data_size,
+            depth,
+            node_index,
+            mut split_bounds,
+            mut children,
+            ..
+        } = std::mem::replace(&mut self.nodes[root as usize], Node::Free)
+        else {
+            unreachable!()
+        };
+        while let Some(idx) = children.pop() {
+            self.free.push(idx);
+            let bounds = match std::mem::replace(&mut self.nodes[idx as usize], Node::Free) {
+                Node::Leaf { min, max, .. } => Some((min, max)),
                 Node::Branch {
-                    children,
+                    children: descendants,
                     split_bounds,
                     ..
                 } => {
-                    if let Some((s_min, s_max)) = split_bounds {
-                        if let Some((b_min, b_max)) = bounds.as_mut() {
-                            union_into(b_min, b_max, s_min, s_max);
-                        } else {
-                            bounds = Some((s_min.clone(), s_max.clone()));
-                        }
-                    }
-                    stack.extend(children.iter().copied());
+                    children.extend(descendants);
+                    split_bounds
+                }
+                Node::EmptyLeaf { .. } | Node::Free => None,
+            };
+            if let Some((min, max)) = bounds {
+                if let Some((lo, hi)) = &mut split_bounds {
+                    union_into(lo, hi, &min, &max);
+                } else {
+                    split_bounds = Some((min, max));
                 }
             }
         }
-        bounds.expect("non-empty branch has bounds")
+        self.nodes[root as usize] = if data_size == 0 {
+            Node::EmptyLeaf { depth, node_index }
+        } else {
+            let (min, max) = split_bounds.expect("non-empty branch has bounds");
+            Node::Leaf {
+                data_size,
+                depth,
+                node_index,
+                min,
+                max,
+            }
+        };
     }
 
     fn unlearn_point(&mut self, point: &[f64]) {
@@ -505,58 +501,25 @@ impl Tree {
         let Some(mut node_idx) = self.root else {
             return;
         };
-        let mut parent: Option<u32> = None;
-        let mut child_slot = 0usize;
         loop {
             match &mut self.nodes[node_idx as usize] {
                 Node::Branch {
                     data_size,
                     depth,
-                    node_index,
                     feature,
                     split_values,
                     split_bounds,
                     children,
+                    ..
                 } => {
                     *data_size -= 1;
-                    let cur_size = *data_size;
-                    let cur_depth = *depth;
-                    let cur_index = *node_index;
-                    if cur_size < split_threshold(self.kind, self.max_leaf_samples, cur_depth) {
-                        let collapsed = if cur_size == 0 {
-                            Node::EmptyLeaf {
-                                depth: cur_depth,
-                                node_index: cur_index,
-                            }
-                        } else {
-                            let (min, max) = self.node_bounds(node_idx);
-                            Node::Leaf {
-                                data_size: cur_size,
-                                depth: cur_depth,
-                                node_index: cur_index,
-                                min,
-                                max,
-                            }
-                        };
-                        let old_children = if let Node::Branch { children, .. } =
-                            &mut self.nodes[node_idx as usize]
-                        {
-                            std::mem::take(children)
-                        } else {
-                            Vec::new()
-                        };
-                        for child in old_children {
-                            self.free_subtree(child);
-                        }
-                        self.nodes[node_idx as usize] = collapsed;
+                    if *data_size < split_threshold(self.kind, self.max_leaf_samples, *depth) {
+                        self.collapse(node_idx);
                         return;
                     }
                     *split_bounds = None;
                     let slot = split_values.partition_point(|&s| s <= point[*feature]);
-                    let next = children[slot];
-                    parent = Some(node_idx);
-                    child_slot = slot;
-                    node_idx = next;
+                    node_idx = children[slot];
                 }
                 Node::Leaf {
                     data_size,
@@ -566,15 +529,10 @@ impl Tree {
                 } => {
                     *data_size -= 1;
                     if *data_size == 0 {
-                        let d = *depth;
-                        let n_idx = *node_index;
-                        let empty = self.alloc(Node::EmptyLeaf {
-                            depth: d,
-                            node_index: n_idx,
-                        });
-                        self.replace_child(parent, child_slot, empty);
-                        self.nodes[node_idx as usize] = Node::Free;
-                        self.free.push(node_idx);
+                        self.nodes[node_idx as usize] = Node::EmptyLeaf {
+                            depth: *depth,
+                            node_index: *node_index,
+                        };
                     }
                     return;
                 }
@@ -1133,25 +1091,24 @@ impl OnlineIsolationForest {
         if self.dim.is_none() {
             self.dim = Some(values.len());
         }
-        for tree in &mut self.trees {
-            tree.learn_point(&values);
-        }
-        self.data_size += 1;
-        self.data_window.push_back(values);
-        if self.data_size > self.window_size {
-            if let Some(oldest) = self.data_window.pop_front() {
-                for tree in &mut self.trees {
-                    tree.unlearn_point(&oldest);
-                }
-                self.data_size -= 1;
-            }
+        let expired = if self.data_size == self.window_size {
+            self.data_window.pop_front()
         } else {
+            self.data_size += 1;
             self.normalization_factor = random_path_length(
                 self.branching_factor,
                 self.max_leaf_samples,
                 (self.data_size as f64) * self.subsample,
             );
+            None
+        };
+        for tree in &mut self.trees {
+            tree.learn_point(&values);
+            if let Some(oldest) = &expired {
+                tree.unlearn_point(oldest);
+            }
         }
+        self.data_window.push_back(values);
         Ok(())
     }
 
@@ -1267,6 +1224,23 @@ mod tests {
         (0..n)
             .map(|_| (0..dim).map(|_| rng.standard_normal()).collect())
             .collect()
+    }
+
+    #[test]
+    fn collapse_skips_empty_children_and_keeps_signed_zero_bounds() {
+        let mut tree = Tree::new(2, TreeType::Fixed, 1., 3, Rng::new(13));
+        for x in [0., 0., 0., -0.] {
+            tree.learn_point(&[x, 2.]);
+        }
+        assert_eq!(tree.export().kind, [2, 0, 0, 1]);
+        for _ in 0..3 {
+            tree.unlearn_point(&[0., 2.]);
+        }
+        let state = tree.export();
+        assert_eq!(state.kind, [1]);
+        assert_eq!(state.node_size, [1]);
+        assert_eq!(state.bounds_min[0].to_bits(), (-0.0_f64).to_bits());
+        assert_eq!(state.bounds_max[0].to_bits(), (-0.0_f64).to_bits());
     }
 
     #[test]

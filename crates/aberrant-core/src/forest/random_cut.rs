@@ -93,20 +93,6 @@ impl Node {
     }
 }
 
-/// Where inserting a point into one tree would attach it.
-///
-/// The walk passes the branches in `path`, each with whether it goes left,
-/// and stops at `end`: a node that the sampled `cut` (dimension and value)
-/// separates from the point, or, without a cut, the leaf the point reaches.
-#[derive(Debug, Clone, Default)]
-struct Walk {
-    path: Vec<(u32, bool)>,
-    end: u32,
-    cut: Option<(usize, f64)>,
-    /// Running sums of spans, one per dimension.
-    sums: Vec<f64>,
-}
-
 /// One random cut tree over the points of the window.
 #[derive(Debug, Clone)]
 struct Tree {
@@ -174,9 +160,13 @@ impl Tree {
     /// Set the box of `target` to the box of `source` grown to hold `point`.
     fn set_grown_box(&mut self, target: u32, source: u32, point: &[f64]) {
         let (to, from, dim) = (self.start(target), self.start(source), self.dim);
-        for (j, &value) in point.iter().enumerate() {
-            self.boxes[to + j] = self.boxes[from + j].min(value);
-            self.boxes[to + dim + j] = self.boxes[from + dim + j].max(value);
+        if to != from {
+            self.boxes.copy_within(from..from + 2 * dim, to);
+        }
+        let (low, high) = self.boxes[to..to + 2 * dim].split_at_mut(dim);
+        for ((lo, hi), &value) in low.iter_mut().zip(high).zip(point) {
+            *lo = lo.min(value);
+            *hi = hi.max(value);
         }
     }
 
@@ -186,11 +176,10 @@ impl Tree {
     /// hold the point: a uniform offset along the spans laid end to end. A
     /// box without span draws nothing. The walk stops at the first cut that
     /// falls outside the branch's own box, or at a leaf.
-    fn walk(&mut self, point: &[f64], walk: &mut Walk) {
+    fn walk(&mut self, point: &[f64], sums: &mut [f64]) -> (u32, Option<(usize, f64)>) {
         let dim = self.dim;
-        walk.path.clear();
-        walk.cut = None;
-        walk.sums.resize(dim, 0.0);
+        let point = &point[..dim];
+        let sums = &mut sums[..dim];
         let mut node = self.root;
         while !self.node(node).is_leaf() {
             let start = self.start(node);
@@ -198,9 +187,11 @@ impl Tree {
             let high = &self.boxes[start + dim..start + 2 * dim];
             let mut total = 0.0;
             for j in 0..dim {
-                let span = high[j].max(point[j]) - low[j].min(point[j]);
-                total = if j == 0 { span } else { total + span };
-                walk.sums[j] = total;
+                let x = point[j];
+                let hi = if x > high[j] { x } else { high[j] };
+                let lo = if x < low[j] { x } else { low[j] };
+                total += hi - lo;
+                sums[j] = total;
             }
             let drawing = total > 0.0;
             let u = if drawing { self.rng.random() } else { 0.0 };
@@ -208,67 +199,45 @@ impl Tree {
             // The running sums are sorted, so this counts the sums at or
             // below the offset. A NaN offset, from a zero draw on an infinite
             // span, counts all of them, as NumPy's searchsorted does.
-            let cut_dim = walk
-                .sums
-                .iter()
-                .position(|&sum| sum > offset)
-                .unwrap_or(dim)
+            let cut_dim = sums
+                .partition_point(|&sum| sum <= offset || offset.is_nan())
                 .min(dim - 1);
-            let before = if cut_dim == 0 {
-                0.0
-            } else {
-                walk.sums[cut_dim - 1]
-            };
+            let before = if cut_dim == 0 { 0.0 } else { sums[cut_dim - 1] };
             let cut = low[cut_dim].min(point[cut_dim]) + (offset - before);
             if drawing && (cut <= low[cut_dim] || cut >= high[cut_dim]) {
-                walk.end = node;
-                walk.cut = Some((cut_dim, cut));
-                return;
+                return (node, Some((cut_dim, cut)));
             }
             let branch = self.node(node);
             let go_left = point[branch.cut_dim as usize] <= branch.cut;
-            walk.path.push((node, go_left));
             node = if go_left { branch.left } else { branch.right };
         }
-        walk.end = node;
+        (node, None)
     }
 
-    /// The collusive displacement `point` would have after the insertion `walk` describes.
-    ///
-    /// That is the largest ratio of a sibling's size to the size of the
-    /// subtree that holds the point, over the point's ancestors.
-    fn codisp(&self, point: &[f64], walk: &Walk) -> f64 {
-        let end = self.node(walk.end);
-        let mut largest = if end.is_leaf() && self.low(walk.end) == point {
+    /// The largest ratio of a sibling's size to the size of the subtree
+    /// that would hold the inserted point. Leave the generator unchanged.
+    fn score(&mut self, point: &[f64], sums: &mut [f64]) -> f64 {
+        let (state, increment) = self.rng.state();
+        let (index, _) = self.walk(point, sums);
+        self.rng.set_state(state, increment);
+        let mut child = self.node(index);
+        let mut largest = if child.is_leaf() && self.low(index) == point {
             // A duplicate joins the leaf it reaches.
             0.0
         } else {
-            // The point becomes a new leaf whose sibling is `end`.
-            f64::from(end.size)
+            f64::from(child.size)
         };
-        let mut size = end.size + 1;
-        for &(parent, go_left) in walk.path.iter().rev() {
-            let parent = self.node(parent);
-            let sibling = if go_left { parent.right } else { parent.left };
-            let ratio = f64::from(self.node(sibling).size) / f64::from(size);
-            if ratio > largest {
-                largest = ratio;
-            }
-            size = parent.size + 1;
+        while child.parent != NONE {
+            let parent = self.node(child.parent);
+            let sibling = parent.size - child.size;
+            largest = largest.max(f64::from(sibling) / f64::from(child.size + 1));
+            child = parent;
         }
         largest
     }
 
-    /// The collusive displacement of `point`, leaving the generator where it was.
-    fn score(&mut self, point: &[f64], walk: &mut Walk) -> f64 {
-        let (state, increment) = self.rng.state();
-        self.walk(point, walk);
-        self.rng.set_state(state, increment);
-        self.codisp(point, walk)
-    }
-
     /// Insert `point` as the newest window entry.
-    fn insert(&mut self, point: &[f64], walk: &mut Walk) -> Result<(), ForestError> {
+    fn insert(&mut self, point: &[f64], sums: &mut [f64]) -> Result<(), ForestError> {
         if self.root == NONE {
             self.dim = point.len();
             let leaf = self.new_leaf(point);
@@ -276,36 +245,31 @@ impl Tree {
             self.leaves.push_back(leaf);
             return Ok(());
         }
-        self.walk(point, walk);
-        let end = walk.end;
-        let node = if let Some((cut_dim, cut)) = walk.cut {
-            let leaf = self.new_leaf(point);
-            self.join(leaf, end, cut_dim, cut, point)
-        } else if self.low(end) == point {
+        let (end, cut) = self.walk(point, sums);
+        let mut parent = self.node(end).parent;
+        if cut.is_none() && self.low(end) == point {
             self.node_mut(end).size += 1;
             self.leaves.push_back(end);
-            end
         } else {
-            let (cut_dim, cut) = self.split(end, point, &mut walk.sums)?;
+            let (cut_dim, value) = match cut {
+                Some(cut) => cut,
+                None => self.split(end, point, sums)?,
+            };
             let leaf = self.new_leaf(point);
-            self.join(leaf, end, cut_dim, cut, point)
-        };
-
-        let Some(&(parent, go_left)) = walk.path.last() else {
-            self.root = node;
-            self.node_mut(node).parent = NONE;
-            return Ok(());
-        };
-        if go_left {
-            self.node_mut(parent).left = node;
-        } else {
-            self.node_mut(parent).right = node;
+            let branch = self.join(leaf, end, cut_dim, value, point);
+            self.node_mut(branch).parent = parent;
+            if parent == NONE {
+                self.root = branch;
+            } else if self.node(parent).left == end {
+                self.node_mut(parent).left = branch;
+            } else {
+                self.node_mut(parent).right = branch;
+            }
         }
-        self.node_mut(node).parent = parent;
-        // Each ancestor gains the point.
-        for &(ancestor, _) in &walk.path {
-            self.node_mut(ancestor).size += 1;
-            self.set_grown_box(ancestor, ancestor, point);
+        while parent != NONE {
+            self.node_mut(parent).size += 1;
+            self.set_grown_box(parent, parent, point);
+            parent = self.node(parent).parent;
         }
         Ok(())
     }
@@ -346,11 +310,7 @@ impl Tree {
         let dim = self.dim;
         let start = self.start(leaf);
         let existing = &self.boxes[start..start + dim];
-        let mut total = 0.0;
-        for j in 0..dim {
-            let diff = (existing[j] - point[j]).abs();
-            total = if j == 0 { diff } else { total + diff };
-        }
+        let total: f64 = existing.iter().zip(point).map(|(x, y)| (x - y).abs()).sum();
         if total <= 0.0 {
             return Ok((0, existing[0]));
         }
@@ -362,15 +322,13 @@ impl Tree {
         let mut sum = 0.0;
         for j in 0..dim {
             let prob = (existing[j] - point[j]).abs() / total;
-            sum = if j == 0 { prob } else { sum + prob };
+            sum += prob;
             cdf[j] = sum;
         }
         let last = cdf[dim - 1];
         let u = self.rng.random();
         let cut_dim = cdf[..dim]
-            .iter()
-            .position(|&value| value / last > u)
-            .unwrap_or(dim)
+            .partition_point(|&value| value / last <= u)
             .min(dim - 1);
 
         let (existing, new) = (existing[cut_dim], point[cut_dim]);
@@ -708,7 +666,7 @@ pub struct RandomCutForest {
     window: usize,
     inserted: usize,
     trees: Vec<Tree>,
-    walk: Walk,
+    sums: Vec<f64>,
     shingle: Vec<f64>,
 }
 
@@ -767,7 +725,7 @@ impl RandomCutForest {
             trees: (0..n_trees as u64)
                 .map(|i| Tree::new(root.child(&[i])))
                 .collect(),
-            walk: Walk::default(),
+            sums: Vec::new(),
             shingle: Vec::new(),
         })
     }
@@ -847,6 +805,7 @@ impl RandomCutForest {
             self.shingle.extend_from_slice(values);
         }
         self.shingle.extend_from_slice(point);
+        self.sums.resize(self.shingle.len(), 0.0);
     }
 
     // The total span of the root bounds every split in every tree. Check
@@ -906,15 +865,15 @@ impl RandomCutForest {
         if self.history.len() < self.shingle_size {
             return Ok(());
         }
-        if self.window >= self.sample_size {
-            for tree in &mut self.trees {
+        let evict = self.window == self.sample_size;
+        if !evict {
+            self.window += 1;
+        }
+        for tree in &mut self.trees {
+            if evict {
                 tree.remove_oldest();
             }
-            self.window -= 1;
-        }
-        self.window += 1;
-        for tree in &mut self.trees {
-            tree.insert(&self.shingle, &mut self.walk)?;
+            tree.insert(&self.shingle, &mut self.sums)?;
         }
         self.inserted += 1;
         Ok(())
@@ -938,7 +897,7 @@ impl RandomCutForest {
         // A plain left-to-right sum, as in Python.
         let mut total = 0.0;
         for tree in &mut self.trees {
-            total += tree.score(&self.shingle, &mut self.walk);
+            total += tree.score(&self.shingle, &mut self.sums);
         }
         Ok(total / self.trees.len() as f64)
     }
@@ -1107,6 +1066,19 @@ mod tests {
         }
         assert_eq!(forest.score(&[1.0, 2.0]).unwrap(), 0.0);
         assert_eq!(forest.score(&[1.0, 3.0]).unwrap(), 4.0);
+    }
+
+    #[test]
+    fn sibling_displacement_tracks_duplicate_evictions() {
+        let mut forest = RandomCutForest::new(1, 3, 1, Some(1), 11).unwrap();
+        for x in [0., 0., 1.] {
+            forest.learn(&[x]).unwrap();
+        }
+        assert_eq!(forest.score(&[0.]).unwrap(), 1. / 3.);
+        assert_eq!(forest.score(&[1.]).unwrap(), 1.);
+        forest.learn(&[1.]).unwrap();
+        assert_eq!(forest.score(&[0.]).unwrap(), 1.);
+        assert_eq!(forest.score(&[1.]).unwrap(), 1. / 3.);
     }
 
     #[test]
