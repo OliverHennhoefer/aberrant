@@ -105,6 +105,9 @@ Semantic Versioning.
   backends, avoiding temporary arrays. Some historical scalar normals can
   differ in the last few bits. Array draws, random words and generator
   positions are unchanged.
+- Reuse a matching distance row, projection bins or proposed graph update
+  when Rust LOF, LODA and StreamSpot learn a scored observation. These
+  temporary values stay out of checkpoints.
 - Keep the scores that enter `ScoreEnsemble` histories exact across
   backends, including tied LOF neighborhoods and logarithms in LODA and
   RSHash. Standalone scores can still differ by rounding.

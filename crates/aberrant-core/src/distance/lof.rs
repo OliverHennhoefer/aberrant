@@ -2,6 +2,7 @@
 //! `aberrant/model/distance/lof.py`.
 
 use super::{manhattan_distance, squared_distance};
+use crate::score_cache::ScoreCache;
 use std::fmt;
 
 // A distance and the physical slot of its point in the circular window.
@@ -80,6 +81,7 @@ pub struct LocalOutlierFactor {
     holders: Vec<Vec<usize>>,
     k_distances: Vec<f64>,
     complete: Vec<bool>,
+    scored: ScoreCache<f64>,
 }
 
 impl LocalOutlierFactor {
@@ -115,6 +117,7 @@ impl LocalOutlierFactor {
             holders: Vec::new(),
             k_distances: Vec::new(),
             complete: Vec::new(),
+            scored: ScoreCache::default(),
         })
     }
 
@@ -170,6 +173,12 @@ impl LocalOutlierFactor {
             return Err(LofError::NotFinite);
         }
         Ok(())
+    }
+
+    fn distances(&self, point: &[f64]) -> Vec<f64> {
+        let mut row = Vec::with_capacity(self.n_points() + 1);
+        self.compute_distances(point, &mut row);
+        row
     }
 
     fn compute_distances(&self, point: &[f64], out: &mut Vec<f64>) {
@@ -258,8 +267,15 @@ impl LocalOutlierFactor {
             (slot, Vec::new())
         };
 
-        let mut distances = Vec::with_capacity(self.n_points());
-        self.compute_distances(values, &mut distances);
+        let mut distances = if let Some(mut row) = self.scored.take(values) {
+            // Previous distances still name physical slots. Only the new
+            // point's own slot changed, whether appended or overwritten.
+            row.resize(self.n_points(), 0.0);
+            row[slot] = 0.0;
+            row
+        } else {
+            self.distances(values)
+        };
 
         let size = self.list_size;
         for (row, &dist) in distances.iter().enumerate() {
@@ -398,10 +414,8 @@ impl LocalOutlierFactor {
             return Ok(0.0);
         }
         let dim = values.len();
-        let mut distances = Vec::with_capacity(self.n_points());
-        self.compute_distances(values, &mut distances);
-
-        let mut sorted_d = distances.clone();
+        let distances = self.scored.get(values, || self.distances(values));
+        let mut sorted_d = distances.to_vec();
         let (_, k_dist_ref, _) = sorted_d.select_nth_unstable_by(self.k - 1, f64::total_cmp);
         let k_distance = *k_dist_ref;
 
@@ -473,6 +487,7 @@ impl LocalOutlierFactor {
             }
         };
 
+        self.scored = ScoreCache::default();
         self.dim = dim;
         self.oldest = 0;
         self.window.clone_from(&state.window);
@@ -497,6 +512,33 @@ impl LocalOutlierFactor {
 mod tests {
     use super::*;
     use crate::rng::Rng;
+
+    #[test]
+    fn scoring_different_queries_and_restoring_never_reuses_stale_distances() {
+        let mut model = LocalOutlierFactor::new(2, 5, DistanceMetric::Euclidean).unwrap();
+        let mut direct = model.clone();
+        for i in 0..20 {
+            let point = [f64::from(i)];
+            if i == 10 {
+                model.score(&point).unwrap();
+                let state = LofState {
+                    dim: Some(1),
+                    window: vec![20., 21., 22.],
+                };
+                model.import(&state).unwrap();
+                direct.import(&state).unwrap();
+            } else {
+                if i % 2 == 0 {
+                    model.score(&[-1.]).unwrap();
+                }
+                model.score(&point).unwrap();
+            }
+            model.learn(&point).unwrap();
+            direct.learn(&point).unwrap();
+            assert_eq!(model.near, direct.near);
+            assert_eq!(model.k_distances, direct.k_distances);
+        }
+    }
 
     #[test]
     fn large_k_allocates_only_for_present_neighbors() {
