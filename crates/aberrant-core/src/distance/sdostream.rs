@@ -8,6 +8,7 @@ use super::{manhattan_distance, squared_distance};
 use crate::reduction::{array_sum, map_sum, zip_sum};
 use crate::rng::Rng;
 use std::fmt;
+use std::sync::OnceLock;
 
 /// Distance metric supported by [`SDOStream`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -83,6 +84,15 @@ pub struct SdoState {
     pub time_touched: Vec<f64>,
 }
 
+#[derive(Clone, Debug)]
+struct Preview {
+    time: u64,
+    values: Vec<f64>,
+    counts: Vec<f64>,
+    // Only the inactive prefix can displace an observer in the sorted top k.
+    candidates: Vec<(f64, usize)>,
+}
+
 /// Streaming Density Observer (`SDOStream`) detector.
 #[derive(Clone, Debug)]
 pub struct SDOStream {
@@ -93,6 +103,8 @@ pub struct SDOStream {
     distance: SdoMetric,
     warm_up: usize,
     fading: f64,
+    decays: Vec<f64>,
+    preview: OnceLock<Preview>,
     sampling_prefactor: f64,
 
     rng: Rng,
@@ -179,6 +191,8 @@ impl SDOStream {
             distance,
             warm_up: resolved_warm_up,
             fading,
+            decays: Vec::new(),
+            preview: OnceLock::new(),
             sampling_prefactor,
             rng: Rng::new(seed),
             dim: None,
@@ -250,6 +264,7 @@ impl SDOStream {
 
     /// Reset all learned state and re-seed the internal RNG.
     pub fn reset(&mut self, seed: u64) {
+        self.preview.take();
         self.rng = Rng::new(seed);
         self.dim = None;
         self.observers.clear();
@@ -292,18 +307,25 @@ impl SDOStream {
     }
 
     #[inline]
+    #[allow(
+        clippy::float_cmp,
+        reason = "only exact integer ages use the lookup table"
+    )]
     fn decay_factor(&self, delta: f64) -> f64 {
-        if delta == 0.0 {
-            1.0
+        let age = delta as u32;
+        if delta == f64::from(age) && (age as usize) < self.decays.len() {
+            self.decays[age as usize]
         } else if self.fading == 0.0 {
-            0.0
+            f64::from(delta == 0.0)
         } else {
             // Match Python's float_power before comparing observer activity.
             self.fading.powf(delta)
         }
     }
 
-    fn distance_to(&self, obs: &[f64], query: &[f64]) -> f64 {
+    fn distance_to(&self, i: usize, query: &[f64]) -> f64 {
+        let dim = query.len();
+        let obs = &self.observers[i * dim..(i + 1) * dim];
         match self.distance {
             SdoMetric::Euclidean => squared_distance(obs, query, 0).sqrt(),
             SdoMetric::Manhattan => manhattan_distance(obs, query),
@@ -323,51 +345,55 @@ impl SDOStream {
         }
     }
 
-    /// Return the `count` smallest indices in deterministic ascending `(value, index)` order.
-    fn nearest_indices(values: &[f64], count: usize) -> Vec<usize> {
-        let n = values.len();
-        if n == 0 || count == 0 {
-            return Vec::new();
-        }
-        if count >= n {
-            return (0..n).collect();
-        }
-        let mut pairs: Vec<(f64, usize)> = values
-            .iter()
-            .copied()
-            .enumerate()
-            .map(|(i, v)| (v, i))
-            .collect();
-        pairs.select_nth_unstable_by(count - 1, |a, b| {
-            a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1))
-        });
-        pairs.truncate(count);
-        pairs.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        pairs.into_iter().map(|(_, idx)| idx).collect()
+    // Include the index in each key to reproduce stable sorting at ties.
+    fn compare(a: &(f64, usize), b: &(f64, usize)) -> std::cmp::Ordering {
+        a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1))
     }
 
-    fn active_indices(&self, current_time: f64) -> Vec<usize> {
+    // Rank the candidates, evaluating only the unknown prefix.
+    fn rank_neighbors(&self, values: &[f64], pairs: &mut [(f64, usize)], pending: usize) {
+        for (distance, i) in &mut pairs[..pending] {
+            *distance = self.distance_to(*i, values);
+        }
+        let k = self.n_neighbors;
+        if pairs.len() > k {
+            pairs.select_nth_unstable_by(k, Self::compare);
+        }
+        pairs[..k].sort_unstable_by(Self::compare);
+    }
+
+    fn neighbors(&self, values: &[f64], cached: Option<&mut Preview>) -> Vec<(f64, usize)> {
         let n = self.n_observers;
-        if n == 0 {
-            return Vec::new();
+        let k = self.n_neighbors;
+        // All neighbors are updated in physical order, as with np.arange.
+        if k >= n {
+            return (0..n).map(|i| (0.0, i)).collect();
         }
-        let quantile_count = ((1.0 - self.inactive_quantile) * (n as f64)) as usize;
-        let active_count = self.n_neighbors.max(quantile_count).min(n);
-        if active_count >= n {
-            return (0..n).collect();
+        let (mut pairs, pending) = match cached {
+            Some(p) if p.values == values => {
+                let inactive = p.candidates.len() - k;
+                (std::mem::take(&mut p.candidates), inactive)
+            }
+            _ => ((0..n).map(|i| (0.0, i)).collect(), n),
+        };
+        if pending != 0 {
+            self.rank_neighbors(values, &mut pairs, pending);
         }
-        let mut pairs: Vec<(f64, usize)> = (0..n)
-            .map(|i| {
-                let d =
-                    self.observations[i] * self.decay_factor(current_time - self.time_touched[i]);
-                (d, i)
-            })
-            .collect();
-        let threshold = n - active_count;
-        pairs.select_nth_unstable_by(threshold, |a, b| {
-            a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1))
-        });
-        pairs[threshold..].iter().map(|&(_, idx)| idx).collect()
+        pairs.truncate(k);
+        pairs
+    }
+
+    fn decayed(&self, current_time: f64) -> Vec<f64> {
+        let rows = self.observations[..self.n_observers]
+            .iter()
+            .zip(&self.time_touched);
+        if current_time.fract() != 0.0 && self.fading != 0.0 {
+            rows.map(|(&count, &time)| count * self.fading.powf(current_time - time))
+                .collect()
+        } else {
+            rows.map(|(&count, &time)| count * self.decay_factor(current_time - time))
+                .collect()
+        }
     }
 
     fn replace_observer(&mut self, index: usize, values: &[f64], current_time: f64) {
@@ -406,7 +432,6 @@ impl SDOStream {
         self.validate_inputs(values, current_time)?;
         let dim = values.len();
         self.ensure_arrays(dim);
-
         if self.n_observers == 0 {
             self.replace_observer(0, values, current_time);
             self.n_observers = 1;
@@ -416,28 +441,26 @@ impl SDOStream {
             return Ok(());
         }
 
-        let n = self.n_observers;
-        let current_index = self.sample_index as i64;
-        let mut distances = Vec::with_capacity(n);
-        for i in 0..n {
-            let obs = &self.observers[i * dim..(i + 1) * dim];
-            distances.push(self.distance_to(obs, values));
+        // Fill at most one more integer age per observation. Compute each
+        // power independently to match the reference rounding.
+        let age = self.decays.len();
+        if age < self.max_observers.min(512) && current_time.fract() == 0.0 {
+            self.decays.push(self.fading.powf(age as f64));
         }
 
-        let nn_count = self.n_neighbors.min(n);
-        let nn_idx = Self::nearest_indices(&distances, nn_count);
-
-        for &idx in &nn_idx {
-            let delta = current_time - self.time_touched[idx];
-            self.observations[idx] = self.observations[idx] * self.decay_factor(delta) + 1.0;
+        let current_index = self.sample_index as i64;
+        let mut preview = self.preview.take();
+        let neighbors = self.neighbors(values, preview.as_mut());
+        let mut decayed = preview
+            .filter(|p| p.time == current_time.to_bits() && !p.counts.is_empty())
+            .map_or_else(|| self.decayed(current_time), |p| p.counts);
+        for &(_, idx) in &neighbors {
+            decayed[idx] += 1.0;
+            self.observations[idx] = decayed[idx];
             self.time_touched[idx] = current_time;
         }
-
-        let decayed: Vec<f64> = (0..n)
-            .map(|i| self.observations[i] * self.decay_factor(current_time - self.time_touched[i]))
-            .collect();
         let obs_sum = array_sum(&decayed, 0);
-        let nn_obs_sum = map_sum(&nn_idx, 0, |idx| self.observations[idx]);
+        let nn_obs_sum = map_sum(&neighbors, 0, |(_, idx)| self.observations[idx]);
 
         let lhs = self.rng.random() * obs_sum * ((current_index - self.last_added_index) as f64);
         let rhs = self.sampling_prefactor * nn_obs_sum * (current_time - self.last_added_time);
@@ -467,38 +490,42 @@ impl SDOStream {
     /// width, or if `current_time` is non-finite.
     pub fn score(&self, values: &[f64], current_time: f64) -> Result<f64, SdoError> {
         self.validate_inputs(values, current_time)?;
-        if self.n_observers < self.warm_up || self.dim.is_none() {
+        if !self.ready() {
             return Ok(0.0);
         }
-        let dim = values.len();
-        let active_idx = self.active_indices(current_time);
-        if active_idx.len() < self.n_neighbors {
-            return Ok(0.0);
-        }
-
-        let mut distances = Vec::with_capacity(active_idx.len());
-        for &idx in &active_idx {
-            let obs = &self.observers[idx * dim..(idx + 1) * dim];
-            distances.push(self.distance_to(obs, values));
-        }
-
+        let n = self.n_observers;
         let k = self.n_neighbors;
-        if distances.len() > k {
-            distances.select_nth_unstable_by(k - 1, f64::total_cmp);
-            distances.truncate(k);
-        }
-        distances.sort_by(f64::total_cmp);
-        let median = if k % 2 == 1 {
-            distances[k / 2]
+        let count = ((1.0 - self.inactive_quantile) * n as f64) as usize;
+        let inactive = n - k.max(count);
+
+        let mut counts = Vec::new();
+        let mut pairs: Vec<_> = if inactive == 0 {
+            (0..n).map(|i| (0.0, i)).collect()
         } else {
-            #[allow(
-                clippy::manual_midpoint,
-                reason = "matches NumPy median (a + b) / 2.0 and MSRV 1.85"
-            )]
-            {
-                0.5 * (distances[k / 2 - 1] + distances[k / 2])
-            }
+            counts = self.decayed(current_time);
+            let mut ranked: Vec<_> = counts.iter().copied().zip(0..).collect();
+            ranked.select_nth_unstable_by(inactive, Self::compare);
+            ranked
         };
+        let active = &mut pairs[inactive..];
+        self.rank_neighbors(values, active, active.len());
+        let mid = k / 2;
+        let median = if k % 2 == 1 {
+            active[mid].0
+        } else {
+            #[allow(clippy::manual_midpoint, reason = "match NumPy overflow and rounding")]
+            let mean = 0.5 * (active[mid - 1].0 + active[mid].0);
+            mean
+        };
+        if self.preview.get().is_none() {
+            pairs.truncate(inactive + k);
+            let _ = self.preview.set(Preview {
+                time: current_time.to_bits(),
+                values: values.to_vec(),
+                counts,
+                candidates: pairs,
+            });
+        }
         Ok(if median > 0.0 { median } else { 0.0 })
     }
 
@@ -606,6 +633,7 @@ impl SDOStream {
         self.sample_index = state.sample_index;
         self.last_added_index = state.last_added_index;
         self.last_added_time = state.last_added_time;
+        self.preview.take();
         Ok(())
     }
 }
@@ -614,6 +642,66 @@ impl SDOStream {
 #[allow(clippy::float_cmp, reason = "exact round-trip checks")]
 mod tests {
     use super::*;
+
+    #[test]
+    fn integer_and_fractional_ages_match_direct_powers() {
+        for scale in [0.001, 512.0] {
+            let mut model =
+                SDOStream::new(600, scale, 0.3, 4, SdoMetric::Euclidean, None, 42).unwrap();
+            assert_eq!(model.decay_factor(0.0), 1.0);
+            for i in 0..600 {
+                model.learn(&[0.0], f64::from(i)).unwrap();
+            }
+            for age in [
+                -0.0, 0.125, 1.0, 32.0, 255.0, 255.5, 256.0, 511.0, 512.0, 1e6,
+            ] {
+                assert_eq!(model.decay_factor(age), model.fading.powf(age));
+            }
+        }
+    }
+
+    #[test]
+    fn preview_matches_point_and_clock_independently() {
+        let mut a = SDOStream::new(8, 3.0, 0.5, 2, SdoMetric::Euclidean, None, 42).unwrap();
+        let mut b = a.clone();
+        for i in 0..80 {
+            let time = f64::from(i) * 0.375;
+            let x = [f64::from(i % 7)];
+            let query = if i % 2 == 0 { x } else { [-1.0] };
+            let clock = if i % 3 == 0 { time } else { time - 0.125 };
+            a.score(&query, clock).unwrap();
+            assert_eq!(
+                a.score(&x, time).unwrap(),
+                b.clone().score(&x, time).unwrap()
+            );
+            if i == 30 {
+                b.reset(17);
+                a.import(&b.export()).unwrap();
+            } else if i == 60 {
+                a.reset(7);
+                b.reset(7);
+            }
+            a.learn(&x, time).unwrap();
+            b.learn(&x, time).unwrap();
+            assert_eq!(a.export(), b.export());
+        }
+    }
+
+    #[test]
+    fn inactive_neighbors_can_displace_active_ones_even_at_a_tie() {
+        let mut model = SDOStream::new(6, 8.0, 0.5, 2, SdoMetric::Euclidean, None, 42).unwrap();
+        model.ensure_arrays(1);
+        model.n_observers = 6;
+        for (i, x) in [0.0, 1.0, -1.0, 1.0, 3.0, 4.0].into_iter().enumerate() {
+            model.replace_observer(i, &[x], 0.0);
+        }
+        // Tied counts keep the last three active. Learning ranks all six.
+        let state = model.export();
+        assert_eq!(model.score(&[0.0], 0.0).unwrap(), 2.0);
+        assert_eq!(model.export(), state);
+        model.learn(&[0.0], 0.0).unwrap();
+        assert_eq!(model.observations, [2.0, 2.0, 1.0, 1.0, 1.0, 1.0]);
+    }
 
     #[test]
     fn imported_state_continues_exactly() {
