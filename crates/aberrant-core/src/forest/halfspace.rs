@@ -83,7 +83,6 @@ pub struct HalfSpaceTrees {
     nodes_per_tree: usize,
     dim: Option<usize>,
     rng: Rng,
-    initialized: bool,
     samples_in_window: usize,
     reference_window_size: usize,
     workspaces_lower: Vec<f64>,
@@ -139,7 +138,6 @@ impl HalfSpaceTrees {
             nodes_per_tree,
             dim: None,
             rng: Rng::new(seed),
-            initialized: false,
             samples_in_window: 0,
             reference_window_size: 0,
             workspaces_lower: Vec::new(),
@@ -172,7 +170,7 @@ impl HalfSpaceTrees {
     /// Whether the first reference window has completed.
     #[must_use]
     pub fn ready(&self) -> bool {
-        self.initialized && self.reference_window_size > 0
+        self.reference_window_size > 0
     }
 
     /// `(ready, observed, required)` matching Python's `Readiness`.
@@ -205,107 +203,63 @@ impl HalfSpaceTrees {
         Ok(())
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "passes reusable scratch slices through preorder recursion"
-    )]
     fn build_subtree(
         rng: &mut Rng,
-        dim: usize,
-        height: usize,
-        ibase: usize,
         idx: usize,
-        depth: usize,
         lower: &mut [f64],
         upper: &mut [f64],
         features: &mut [u32],
         thresholds: &mut [f64],
     ) {
-        if depth >= height {
+        let feature = rng.below(lower.len() as u64) as usize;
+        #[allow(clippy::manual_midpoint, reason = "match Python rounding")]
+        let mid = (lower[feature] + upper[feature]) / 2.0;
+        features[idx] = feature as u32;
+        thresholds[idx] = mid;
+        if 2 * idx + 1 >= features.len() {
             return;
         }
-        let feature = rng.below(dim as u64) as usize;
-        #[allow(
-            clippy::manual_midpoint,
-            reason = "must match Python's (lower + upper) / 2.0 rounding"
-        )]
-        let threshold = (lower[feature] + upper[feature]) / 2.0;
-        features[ibase + idx] = feature as u32;
-        thresholds[ibase + idx] = threshold;
-
-        let saved_upper = upper[feature];
-        upper[feature] = threshold;
-        Self::build_subtree(
-            rng,
-            dim,
-            height,
-            ibase,
-            2 * idx + 1,
-            depth + 1,
-            lower,
-            upper,
-            features,
-            thresholds,
-        );
-        upper[feature] = saved_upper;
-
-        let saved_lower = lower[feature];
-        lower[feature] = threshold;
-        Self::build_subtree(
-            rng,
-            dim,
-            height,
-            ibase,
-            2 * idx + 2,
-            depth + 1,
-            lower,
-            upper,
-            features,
-            thresholds,
-        );
-        lower[feature] = saved_lower;
+        // The children share this tree's bounds. Restore each split before returning.
+        let hi = std::mem::replace(&mut upper[feature], mid);
+        Self::build_subtree(rng, 2 * idx + 1, lower, upper, features, thresholds);
+        upper[feature] = hi;
+        let lo = std::mem::replace(&mut lower[feature], mid);
+        Self::build_subtree(rng, 2 * idx + 2, lower, upper, features, thresholds);
+        lower[feature] = lo;
     }
 
     fn initialize_trees(&mut self, dim: usize) {
-        let total_internal = self.n_trees * self.internal_per_tree;
-        let total_nodes = self.n_trees * self.nodes_per_tree;
-        let mut workspaces_lower = Vec::with_capacity(self.n_trees * dim);
-        let mut workspaces_upper = Vec::with_capacity(self.n_trees * dim);
-        let mut features = vec![0u32; total_internal];
-        let mut thresholds = vec![0.0f64; total_internal];
-        let mut lower = vec![0.0f64; dim];
-        let mut upper = vec![0.0f64; dim];
-
-        for t in 0..self.n_trees {
-            for f in 0..dim {
+        let width = self.internal_per_tree;
+        let size = self.n_trees * width;
+        self.features = vec![0; size];
+        self.thresholds = vec![0.0; size];
+        self.workspaces_lower.reserve(self.n_trees * dim);
+        self.workspaces_upper.reserve(self.n_trees * dim);
+        for (features, thresholds) in self
+            .features
+            .chunks_exact_mut(width)
+            .zip(self.thresholds.chunks_exact_mut(width))
+        {
+            let start = self.workspaces_lower.len();
+            for _ in 0..dim {
                 let center = self.rng.uniform(0.0, 1.0);
-                let half_width = 2.0 * center.max(1.0 - center);
-                lower[f] = center - half_width;
-                upper[f] = center + half_width;
+                let half = 2.0 * center.max(1.0 - center);
+                self.workspaces_lower.push(center - half);
+                self.workspaces_upper.push(center + half);
             }
-            workspaces_lower.extend_from_slice(&lower);
-            workspaces_upper.extend_from_slice(&upper);
             Self::build_subtree(
                 &mut self.rng,
-                dim,
-                self.height,
-                t * self.internal_per_tree,
                 0,
-                0,
-                &mut lower,
-                &mut upper,
-                &mut features,
-                &mut thresholds,
+                &mut self.workspaces_lower[start..],
+                &mut self.workspaces_upper[start..],
+                features,
+                thresholds,
             );
         }
-
-        self.workspaces_lower = workspaces_lower;
-        self.workspaces_upper = workspaces_upper;
-        self.features = features;
-        self.thresholds = thresholds;
-        self.l_mass = vec![0u64; total_nodes];
-        self.r_mass = vec![0u64; total_nodes];
-        self.initialized = true;
+        let nodes = self.n_trees * self.nodes_per_tree;
+        self.l_mass = vec![0; nodes];
+        self.r_mass = vec![0; nodes];
+        self.dim = Some(dim);
     }
 
     /// Update mass counters along each tree's path to `values`, pivoting at
@@ -317,16 +271,13 @@ impl HalfSpaceTrees {
     pub fn learn(&mut self, values: &[f64]) -> Result<(), HstError> {
         self.validate_values(values)?;
         if self.dim.is_none() {
-            self.dim = Some(values.len());
-        }
-        if !self.initialized {
             self.initialize_trees(values.len());
         }
 
         for t in 0..self.n_trees {
             let base = t * self.nodes_per_tree;
             let mut idx = 0;
-            for _ in 0..self.height {
+            while idx < self.internal_per_tree {
                 self.l_mass[base + idx] += 1;
                 (_, idx) = self.branch(values, t, idx);
             }
@@ -374,7 +325,7 @@ impl HalfSpaceTrees {
             let base = t * self.nodes_per_tree;
             let mut idx = 0;
             let mut weight = 1.0;
-            for _ in 0..self.height {
+            while idx < self.internal_per_tree {
                 let mass = self.r_mass[base + idx] as f64;
                 if mass <= size_limit {
                     break;
@@ -431,7 +382,7 @@ impl HalfSpaceTrees {
         ForestState {
             dim: self.dim,
             rng: self.rng.state(),
-            initialized: self.initialized,
+            initialized: self.dim.is_some(),
             samples_in_window: self.samples_in_window,
             reference_window_size: self.reference_window_size,
             workspaces_lower: self.workspaces_lower.clone(),
@@ -469,7 +420,6 @@ impl HalfSpaceTrees {
             }
             self.dim = None;
             self.rng.set_state(state.rng.0, state.rng.1);
-            self.initialized = false;
             self.samples_in_window = 0;
             self.reference_window_size = 0;
             self.workspaces_lower.clear();
@@ -532,7 +482,6 @@ impl HalfSpaceTrees {
 
         self.dim = Some(d);
         self.rng.set_state(state.rng.0, state.rng.1);
-        self.initialized = true;
         self.samples_in_window = state.samples_in_window;
         self.reference_window_size = state.reference_window_size;
         self.workspaces_lower.clone_from(&state.workspaces_lower);
@@ -577,6 +526,28 @@ mod tests {
                 HalfSpaceTrees::new(1, height, 1, 0),
                 Err(HstError::InvalidParameter("height is too large"))
             ));
+        }
+    }
+
+    #[test]
+    fn splits_restore_the_workspace_before_export_and_reinitialization() {
+        let mut forest = HalfSpaceTrees::new(1, 3, 1, 42).unwrap();
+        let empty = forest.export();
+        let center = Rng::new(42).uniform(0.0, 1.0);
+        let half = 2.0 * center.max(1.0 - center);
+        for _ in 0..2 {
+            assert!(!forest.ready());
+            forest.learn(&[0.0]).unwrap();
+            let state = forest.export();
+            assert!(state.initialized && forest.ready());
+            assert_eq!(state.workspaces_lower, [center - half]);
+            assert_eq!(state.workspaces_upper, [center + half]);
+            // Repeated splits on one feature visit every saved bound.
+            let cuts = &state.thresholds;
+            for i in 0..3 {
+                assert!(cuts[2 * i + 1] < cuts[i] && cuts[i] < cuts[2 * i + 2]);
+            }
+            forest.import(&empty).unwrap();
         }
     }
 

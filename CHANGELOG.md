@@ -165,6 +165,8 @@ Semantic Versioning.
   `RandomCutForest`, and `XStream`) sum spans, extension weights, kurtosis
   weights, tree path lengths, and chain scores left to right instead of with
   NumPy's pairwise sums, so that Rust ports add in the same order.
+- Speed up Rust `HalfSpaceTrees` initialization by building each tree
+  in its own workspace and skipping recursion into leaves.
 - `RandomCutForest` rejects a window whose total span overflows before it
   evicts points or changes the checkpoint. Uniform draws between finite
   bounds now stay finite even when the width overflows.
