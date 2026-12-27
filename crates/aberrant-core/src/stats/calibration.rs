@@ -57,14 +57,21 @@ impl Calibration {
         }
         history.recent.push_back(score);
         if let Some(window) = &mut history.ordered {
-            window.insert(window.partition_point(|&v| v < score), score);
-            if window.len() > history.size {
+            let expired = if window.len() == history.size {
                 let old = history.recent[history.recent.len() - history.size - 1];
-                let index = window.partition_point(|&v| v < old);
-                if window.get(index) == Some(&old) {
-                    window.remove(index);
+                // On an exact tie the freshly inserted score would be removed.
+                #[allow(
+                    clippy::float_cmp,
+                    reason = "exact equality includes both signed zeros"
+                )]
+                if old == score {
+                    return Ok(maximum.max(score.abs()));
                 }
-            }
+                Some(window.partition_point(|&v| v < old))
+            } else {
+                None
+            };
+            super::insert_sorted(window, score, expired, |&v| v < score);
         }
         Ok(maximum.max(score.abs()))
     }
@@ -192,17 +199,17 @@ impl Weighted {
         if !score.is_finite() {
             return Err("score must be finite");
         }
-        if self.slots.len() == self.size {
-            let expired = self.slots[self.next];
+        let expired = if self.slots.len() == self.size {
+            let old = std::mem::replace(&mut self.slots[self.next], score);
             // The outgoing score is the oldest among its ties.
-            let end = self.sorted.partition_point(|&(x, _)| x <= expired);
-            self.sorted.remove(end - 1);
-            self.slots[self.next] = score;
+            Some(self.sorted.partition_point(|&(x, _)| x <= old) - 1)
         } else {
             self.slots.push(score);
-        }
-        let index = self.sorted.partition_point(|&(x, _)| x < score);
-        self.sorted.insert(index, (score, self.next));
+            None
+        };
+        super::insert_sorted(&mut self.sorted, (score, self.next), expired, |&(x, _)| {
+            x < score
+        });
         self.next = (self.next + 1) % self.size;
         Ok(())
     }

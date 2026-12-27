@@ -88,6 +88,28 @@ pub fn median(sorted: &[f64]) -> Option<f64> {
     }
 }
 
+// Find the insertion point before changing the sorted window. A replacement
+// moves only the values between the two positions, each by one slot.
+fn insert_sorted<T: Copy>(
+    row: &mut Vec<T>,
+    value: T,
+    expired: Option<usize>,
+    before: impl Fn(&T) -> bool,
+) {
+    let at = row.partition_point(before);
+    match expired {
+        None => row.insert(at, value),
+        Some(old) if old < at => {
+            row.copy_within(old + 1..at, old);
+            row[at - 1] = value;
+        }
+        Some(old) => {
+            row.copy_within(at..old, at + 1);
+            row[at] = value;
+        }
+    }
+}
+
 // The k closest values form a contiguous block in sorted order. Move
 // right while the next value is closer than the left endpoint.
 fn deviation(sorted: &[f64], center: f64, rank: usize) -> f64 {
@@ -132,6 +154,7 @@ pub struct History {
     recent: VecDeque<f64>,
     ordered: Option<Vec<f64>>,
     scale: Option<f64>,
+    saw_nan: bool,
 }
 
 impl History {
@@ -149,6 +172,7 @@ impl History {
             recent: VecDeque::new(),
             ordered: ordered.then(Vec::new),
             scale: None,
+            saw_nan: false,
         })
     }
 
@@ -156,13 +180,24 @@ impl History {
     /// on the right, matching `bisect.insort`.
     pub fn add(&mut self, value: f64) {
         if let Some(ordered) = &mut self.ordered {
-            if ordered.len() == self.size {
+            self.saw_nan |= value.is_nan();
+            let expired = if ordered.len() == self.size {
                 let old = self.recent[self.recent.len() - self.size];
-                let index = ordered.partition_point(|&v| v < old);
-                ordered.remove(index.min(ordered.len() - 1));
-            }
-            let i = ordered.partition_point(|&v| value.partial_cmp(&v) != Some(Ordering::Less));
-            ordered.insert(i, value);
+                let index = ordered.partition_point(|&v| v < old).min(ordered.len() - 1);
+                // With NaNs the insertion search depends on the exact slice
+                // length. Follow Python's remove-then-bisect order in that case.
+                if self.saw_nan {
+                    ordered.remove(index);
+                    None
+                } else {
+                    Some(index)
+                }
+            } else {
+                None
+            };
+            insert_sorted(ordered, value, expired, |&v| {
+                value.partial_cmp(&v) != Some(Ordering::Less)
+            });
         }
         if self.recent.len() == self.lookback {
             self.recent.pop_front();
@@ -191,7 +226,11 @@ impl History {
             return None;
         }
         let below = sorted.partition_point(|&v| v < x);
-        let through = sorted.partition_point(|&v| x.partial_cmp(&v) != Some(Ordering::Less));
+        let through = if self.saw_nan || x.is_nan() || sorted.get(below) == Some(&x) {
+            sorted.partition_point(|&v| x.partial_cmp(&v) != Some(Ordering::Less))
+        } else {
+            below
+        };
         Some((below as f64 + through as f64) * 0.5 / sorted.len() as f64)
     }
 
@@ -386,5 +425,18 @@ mod tests {
         assert_eq!(w.recent().len(), 5);
         assert_eq!(w.rank(2.), Some(0.5));
         assert_eq!(w.mad_score(3., 1.), Some(1.0));
+    }
+
+    #[test]
+    fn nan_preserves_remove_then_bisect_order() {
+        let mut w = History::new(3, 3, true).unwrap();
+        for x in [1., 2., f64::NAN, 1.] {
+            w.add(x);
+        }
+        let values = w.ordered();
+        assert!(values[1].is_nan());
+        assert_eq!([values[0], values[2]], [2., 1.]);
+        assert_eq!(w.rank(1.), Some(0.5));
+        assert_eq!(w.rank(f64::NAN), Some(0.5));
     }
 }

@@ -142,16 +142,16 @@ impl Peaks {
             return Ok(Some(false));
         };
         let mut changed = state.initial.is_none_or(|threshold| value > threshold);
-        if state.window.len() == self.size {
-            if let Some(leaving) = state.window.pop_front() {
-                let index = state.ordered.partition_point(|&x| x < leaving);
-                state.ordered.remove(index);
+        let expired = if state.window.len() == self.size {
+            state.window.pop_front().map(|leaving| {
                 changed |= state.initial.is_none_or(|threshold| leaving > threshold);
-            }
-        }
+                state.ordered.partition_point(|&x| x < leaving)
+            })
+        } else {
+            None
+        };
         state.window.push_back(value);
-        let index = state.ordered.partition_point(|&x| x < value);
-        state.ordered.insert(index, value);
+        super::insert_sorted(&mut state.ordered, value, expired, |&x| x < value);
         state.since += 1;
         if state.initial.is_none() || state.since >= self.size {
             let n = state.ordered.len();

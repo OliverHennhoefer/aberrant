@@ -72,10 +72,12 @@ pub fn differences(
         return Err("invalid query width");
     }
     standardize(&mut query, mean, std)?;
-    standardize(data, mean, std)?;
+    if data.len() % mean.len() != 0 {
+        return Err("invalid feature dimensions");
+    }
     for row in data.chunks_exact_mut(mean.len()) {
-        for (v, &q) in row.iter_mut().zip(&query) {
-            *v = q - *v;
+        for (((v, &q), &center), &scale) in row.iter_mut().zip(&query).zip(mean).zip(std) {
+            *v = q - (*v - center) / scale;
         }
     }
     Ok(())
@@ -151,14 +153,25 @@ pub fn near_pairs(
     Ok(output)
 }
 
-/// Compute rho from the decision values, propagating NaN like `np.median`.
+/// Partition decision values in place to compute rho, propagating NaN like `np.median`.
 #[must_use]
 pub fn rho(values: &mut [f64]) -> Option<f64> {
     if values.iter().any(|v| v.is_nan()) {
         return Some(f64::NAN);
     }
-    values.sort_unstable_by(f64::total_cmp);
-    median(values)
+    // On short inputs sorting costs less than selecting and rescanning.
+    let n = values.len();
+    if n <= 16 {
+        values.sort_unstable_by(f64::total_cmp);
+        return median(values);
+    }
+    let (left, high, _) = values.select_nth_unstable_by(n / 2, f64::total_cmp);
+    if n % 2 == 1 {
+        return Some(*high);
+    }
+    // The lower middle value is the maximum of the lower partition.
+    let low = left.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    median(&[low, *high])
 }
 
 /// The oldest, least influential vector according to the heuristic.
@@ -219,6 +232,39 @@ mod tests {
     fn tied_scores_evict_first_maximum() {
         assert_eq!(eviction(&[1., 2., 1.], &[3., 2., 3.]), Ok(0));
         assert!(eviction(&[1.], &[]).is_err());
+    }
+
+    #[test]
+    fn median_keeps_ties_signed_zeros_and_nonfinite_results() {
+        assert_eq!(rho(&mut []), None);
+        assert_eq!(rho(&mut [3., 1., 3., -2., 5.]), Some(3.));
+        assert_eq!(rho(&mut [5., -4., 1., -3.]), Some(-1.));
+        assert!(rho(&mut [1., -0., -0., -1.]).unwrap().is_sign_negative());
+        assert_eq!(rho(&mut [f64::MAX; 2]), Some(f64::INFINITY));
+        assert!(rho(&mut [1., f64::NAN, 2.]).unwrap().is_nan());
+    }
+
+    #[test]
+    fn selected_medians_match_sorted_values() {
+        let pattern = [
+            -0.,
+            0.,
+            1.,
+            -2.,
+            -0.,
+            0.,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            1.,
+        ];
+        for n in 17..=128 {
+            let mut values: Vec<_> = pattern.into_iter().cycle().take(n).collect();
+            let selected = rho(&mut values).unwrap();
+            values.sort_unstable_by(f64::total_cmp);
+            assert_eq!(selected.to_bits(), median(&values).unwrap().to_bits());
+        }
+        assert!(rho(&mut [-0.; 32]).unwrap().is_sign_negative());
+        assert_eq!(rho(&mut [f64::MAX; 32]), Some(f64::INFINITY));
     }
 
     #[test]
