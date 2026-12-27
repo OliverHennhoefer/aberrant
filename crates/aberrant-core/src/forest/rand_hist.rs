@@ -132,14 +132,6 @@ fn fold_moments_into(points: &[f64], dim: usize, out: &mut Vec<[f64; 5]>) {
     }
 }
 
-fn updated_moments_into(moments: &[[f64; 5]], point: &[f64], out: &mut Vec<[f64; 5]>) {
-    out.clear();
-    out.extend_from_slice(moments);
-    for (m, &v) in out.iter_mut().zip(point.iter()) {
-        step_moment(m, v);
-    }
-}
-
 #[inline]
 fn kurtosis_weight(m: &[f64; 5]) -> f64 {
     let m2 = m[1];
@@ -199,34 +191,17 @@ struct Scratch {
 /// Match `np.searchsorted(np.cumsum(weights), feature_random * total, side="left")`
 /// including `NumPy`'s `finite < +inf < NaN` total ordering.
 fn select_feature(weights: &[f64], feature_random: f64) -> Option<usize> {
-    if weights.is_empty() {
-        return None;
-    }
-    let mut total = 0.0f64;
-    for &w in weights {
-        total += w;
-    }
+    let total: f64 = weights.iter().sum();
     if total <= 0.0 {
         return None;
     }
     let target = feature_random * total;
-    let mut running = 0.0f64;
-    if target.is_nan() {
-        for (i, &w) in weights.iter().enumerate() {
-            running += w;
-            if running.is_nan() {
-                return Some(i);
-            }
-        }
-    } else {
-        for (i, &w) in weights.iter().enumerate() {
-            running += w;
-            if running.is_nan() || running >= target {
-                return Some(i);
-            }
-        }
-    }
-    Some(weights.len() - 1)
+    let mut running = 0.0;
+    let index = weights.iter().position(|&w| {
+        running += w;
+        running.is_nan() || running >= target
+    });
+    Some(index.unwrap_or(weights.len() - 1))
 }
 
 #[derive(Debug, Clone)]
@@ -241,10 +216,10 @@ enum Node {
         depth: usize,
         node_id: NodeId,
         moments: Vec<[f64; 5]>,
+        feature_random: f64,
         split_feature: usize,
         split_value: f64,
-        left: Box<Self>,
-        right: Box<Self>,
+        children: Box<[Self; 2]>,
     },
 }
 
@@ -262,21 +237,16 @@ impl Node {
     }
 
     fn collect_points<'a>(&'a self, out: &mut Vec<f64>, stack: &mut Vec<&'a Self>) {
-        match self {
-            Self::Leaf { points, .. } => out.extend_from_slice(points),
-            Self::Branch { left, right, .. } => {
-                stack.clear();
-                stack.push(right);
-                stack.push(left);
-                while let Some(node) = stack.pop() {
-                    match node {
-                        Self::Leaf { points, .. } => out.extend_from_slice(points),
-                        Self::Branch { left, right, .. } => {
-                            stack.push(right);
-                            stack.push(left);
-                        }
-                    }
-                }
+        if let Self::Leaf { points, .. } = self {
+            out.extend_from_slice(points);
+            return;
+        }
+        stack.clear();
+        stack.push(self);
+        while let Some(node) = stack.pop() {
+            match node {
+                Self::Leaf { points, .. } => out.extend_from_slice(points),
+                Self::Branch { children, .. } => stack.extend(children.iter().rev()),
             }
         }
     }
@@ -289,15 +259,10 @@ impl Node {
                 Self::Branch {
                     split_feature,
                     split_value,
-                    left,
-                    right,
+                    children,
                     ..
                 } => {
-                    node = if point[*split_feature] <= *split_value {
-                        left
-                    } else {
-                        right
-                    };
+                    node = &children[usize::from(point[*split_feature] > *split_value)];
                 }
             }
         }
@@ -306,9 +271,11 @@ impl Node {
 
 #[derive(Debug, Clone)]
 struct Insertion {
-    path: Vec<(bool, Vec<[f64; 5]>)>,
-    subtree: Node,
-    draws: HashMap<NodeId, (f64, f64)>,
+    updates: Vec<[f64; 5]>,
+    // A terminal leaf only needs an append when the preview is committed.
+    subtree: Option<Node>,
+    leaf_size: usize,
+    draws: Vec<(NodeId, (f64, f64))>,
 }
 
 #[derive(Debug, Clone)]
@@ -331,52 +298,39 @@ impl Tree {
         }
     }
 
-    fn random_values(
-        rng: &Rng,
-        cache: &HashMap<NodeId, (f64, f64)>,
-        draws: &mut HashMap<NodeId, (f64, f64)>,
-        node_id: &NodeId,
-    ) -> (f64, f64) {
-        if let Some(&v) = cache.get(node_id) {
+    fn random_values(&self, draws: &mut Vec<(NodeId, (f64, f64))>, node_id: &NodeId) -> (f64, f64) {
+        if let Some(&v) = self.node_random.get(node_id) {
             return v;
         }
-        if let Some(&v) = draws.get(node_id) {
-            return v;
-        }
+        // Each heap index occurs only once in a newly built subtree.
         let mut child_rng = match node_id {
-            NodeId::Small(v) => rng.child(&[1, *v]),
+            NodeId::Small(v) => self.rng.child(&[1, *v]),
             NodeId::Big(words) => {
                 let mut path = Vec::with_capacity(1 + words.len());
                 path.push(words.len() as u64);
                 path.extend_from_slice(words);
-                rng.child(&path)
+                self.rng.child(&path)
             }
         };
         let v0 = child_rng.uniform(OPEN_UNIT_LOW, 1.0);
         let v1 = child_rng.uniform(OPEN_UNIT_LOW, 1.0);
         let pair = (v0, v1);
-        draws.insert(node_id.clone(), pair);
+        draws.push((node_id.clone(), pair));
         pair
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "recursive builder threads immutable cache, separate preview draws, and reusable scratch"
-    )]
     fn build_node(
-        rng: &Rng,
-        max_depth: usize,
-        dim: usize,
-        cache: &HashMap<NodeId, (f64, f64)>,
-        draws: &mut HashMap<NodeId, (f64, f64)>,
+        &self,
+        draws: &mut Vec<(NodeId, (f64, f64))>,
         points: &mut [f64],
         depth: usize,
         node_id: NodeId,
         precomputed: Option<(&[[f64; 5]], &[f64])>,
         scratch: &mut BuildScratch,
     ) -> Node {
+        let dim = self.dim;
         let n_points = points.len() / dim;
-        if n_points <= 1 || depth >= max_depth {
+        if n_points <= 1 || depth >= self.max_depth {
             return Node::Leaf {
                 depth,
                 node_id,
@@ -392,23 +346,16 @@ impl Tree {
             fold_moments_into(points, dim, &mut scratch.moments);
             kurtosis_weights_into(&scratch.moments, &mut scratch.weights);
         }
-        let total: f64 = scratch.weights.iter().copied().fold(0.0, |acc, w| acc + w);
-        if total <= 0.0 {
+        // A constant node must not add an entry to the random draw table.
+        if scratch.weights.iter().all(|&w| w == 0.0) {
             return Node::Leaf {
                 depth,
                 node_id,
                 points: points.to_vec(),
             };
         }
-        let (feature_random, split_random) = Self::random_values(rng, cache, draws, &node_id);
-        let Some(feature) = select_feature(&scratch.weights, feature_random) else {
-            return Node::Leaf {
-                depth,
-                node_id,
-                points: points.to_vec(),
-            };
-        };
-
+        let (feature_random, split_random) = self.random_values(draws, &node_id);
+        let feature = select_feature(&scratch.weights, feature_random).expect("nonzero weights");
         let (minimum, maximum) = feature_bounds(points, dim, feature);
         if maximum <= minimum {
             return Node::Leaf {
@@ -445,38 +392,16 @@ impl Tree {
 
         let left_id = node_id.child(1);
         let right_id = node_id.child(2);
-        let left = Self::build_node(
-            rng,
-            max_depth,
-            dim,
-            cache,
-            draws,
-            left_points,
-            depth + 1,
-            left_id,
-            None,
-            scratch,
-        );
-        let right = Self::build_node(
-            rng,
-            max_depth,
-            dim,
-            cache,
-            draws,
-            right_points,
-            depth + 1,
-            right_id,
-            None,
-            scratch,
-        );
+        let left = self.build_node(draws, left_points, depth + 1, left_id, None, scratch);
+        let right = self.build_node(draws, right_points, depth + 1, right_id, None, scratch);
         Node::Branch {
             depth,
             node_id,
             moments,
+            feature_random,
             split_feature: feature,
             split_value,
-            left: Box::new(left),
-            right: Box::new(right),
+            children: Box::new([left, right]),
         }
     }
 
@@ -486,14 +411,10 @@ impl Tree {
         precomputed: Option<(&[[f64; 5]], &[f64])>,
         scratch: &mut Scratch,
     ) {
-        let mut draws = HashMap::new();
+        let mut draws = Vec::new();
         scratch.points.clear();
         scratch.points.extend_from_slice(points);
-        let root = Self::build_node(
-            &self.rng,
-            self.max_depth,
-            self.dim,
-            &self.node_random,
+        let root = self.build_node(
             &mut draws,
             &mut scratch.points,
             0,
@@ -511,46 +432,46 @@ impl Tree {
         scratch: &mut Scratch,
         stack: &mut Vec<&'a Node>,
     ) -> Insertion {
-        let mut path: Vec<(bool, Vec<[f64; 5]>)> = Vec::new();
+        // One contiguous row per unchanged split. Cap speculative capacity
+        // since a tree may be much shallower than its configured maximum.
+        let mut updates = Vec::with_capacity(self.max_depth.min(8) * self.dim);
         let mut current = self.root.as_ref().expect("tree is built");
-        loop {
-            match current {
-                Node::Leaf { .. } => break,
-                Node::Branch {
-                    node_id,
-                    moments,
-                    split_feature,
-                    split_value,
-                    left,
-                    right,
-                    ..
-                } => {
-                    updated_moments_into(moments, point, &mut scratch.build.moments);
-                    kurtosis_weights_into(&scratch.build.moments, &mut scratch.build.weights);
-                    let feature_random = self
-                        .node_random
-                        .get(node_id)
-                        .expect("existing branch has cached random values")
-                        .0;
-                    let selected = select_feature(&scratch.build.weights, feature_random);
-                    if selected != Some(*split_feature) {
-                        break;
-                    }
-                    let go_left = point[*split_feature] <= *split_value;
-                    path.push((go_left, scratch.build.moments.clone()));
-                    current = if go_left { left } else { right };
-                }
+        while let Node::Branch {
+            feature_random,
+            moments,
+            split_feature,
+            split_value,
+            children,
+            ..
+        } = current
+        {
+            let start = updates.len();
+            updates.extend(moments.iter().copied().zip(point).map(|(mut m, &v)| {
+                step_moment(&mut m, v);
+                m
+            }));
+            kurtosis_weights_into(&updates[start..], &mut scratch.build.weights);
+            if select_feature(&scratch.build.weights, *feature_random) != Some(*split_feature) {
+                updates.truncate(start);
+                break;
+            }
+            current = &children[usize::from(point[*split_feature] > *split_value)];
+        }
+        if let Node::Leaf { depth, points, .. } = current {
+            if *depth >= self.max_depth {
+                return Insertion {
+                    updates,
+                    leaf_size: points.len() / self.dim + 1,
+                    subtree: None,
+                    draws: Vec::new(),
+                };
             }
         }
         scratch.points.clear();
         current.collect_points(&mut scratch.points, stack);
         scratch.points.extend_from_slice(point);
-        let mut draws = HashMap::new();
-        let subtree = Self::build_node(
-            &self.rng,
-            self.max_depth,
-            self.dim,
-            &self.node_random,
+        let mut draws = Vec::new();
+        let subtree = self.build_node(
             &mut draws,
             &mut scratch.points,
             current.depth(),
@@ -559,41 +480,35 @@ impl Tree {
             &mut scratch.build,
         );
         Insertion {
-            path,
-            subtree,
+            updates,
+            leaf_size: subtree.leaf_size(point, self.dim),
+            subtree: Some(subtree),
             draws,
         }
     }
 
-    fn apply(&mut self, insertion: Insertion) {
+    fn apply(&mut self, insertion: Insertion, point: &[f64]) {
         self.node_random.extend(insertion.draws);
-        if insertion.path.is_empty() {
-            self.root = Some(insertion.subtree);
-            return;
-        }
         let mut slot = self.root.as_mut().expect("tree is built");
-        let last_idx = insertion.path.len() - 1;
-        for (idx, (go_left, moments)) in insertion.path.into_iter().enumerate() {
-            match slot {
-                Node::Branch {
-                    moments: branch_moments,
-                    left,
-                    right,
-                    ..
-                } => {
-                    *branch_moments = moments;
-                    if idx == last_idx {
-                        if go_left {
-                            **left = insertion.subtree;
-                        } else {
-                            **right = insertion.subtree;
-                        }
-                        return;
-                    }
-                    slot = if go_left { left } else { right };
-                }
-                Node::Leaf { .. } => unreachable!("path follows existing branches"),
-            }
+        for updated in insertion.updates.chunks_exact(self.dim) {
+            let Node::Branch {
+                moments,
+                split_feature,
+                split_value,
+                children,
+                ..
+            } = slot
+            else {
+                unreachable!("path follows existing branches")
+            };
+            moments.copy_from_slice(updated);
+            slot = &mut children[usize::from(point[*split_feature] > *split_value)];
+        }
+        if let Some(subtree) = insertion.subtree {
+            *slot = subtree;
+        } else if let Node::Leaf { points, .. } = slot {
+            points.reserve_exact(point.len());
+            points.extend_from_slice(point);
         }
     }
 }
@@ -809,33 +724,30 @@ impl RHF {
         }
 
         let previewed = self.previewed.take();
-        let insertions = match previewed {
-            Some((prev_pt, ins))
-                if prev_pt.len() == values.len()
-                    && prev_pt
-                        .iter()
-                        .zip(values.iter())
-                        .all(|(a, b)| a.to_bits() == b.to_bits()) =>
-            {
-                ins
-            }
-            _ => {
-                let mut stack = Vec::new();
-                self.trees
-                    .iter()
-                    .map(|tree| tree.plan_insertion(values, &mut self.scratch, &mut stack))
-                    .collect()
-            }
-        };
-        for (tree, ins) in self.trees.iter_mut().zip(insertions) {
-            tree.apply(ins);
-        }
-        self.forest_size += 1;
         self.current_window.extend_from_slice(values);
         if self.current_window.len() == self.window_size * dim {
+            // The new forest is seeded independently of the discarded trees.
             let points = std::mem::take(&mut self.current_window);
             self.build_forest(&points);
+            return Ok(());
         }
+        let mut planned = previewed
+            .filter(|(point, _)| {
+                point
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .eq(values.iter().map(|x| x.to_bits()))
+            })
+            .map(|(_, insertions)| insertions)
+            .unwrap_or_default()
+            .into_iter();
+        for tree in &mut self.trees {
+            let insertion = planned
+                .next()
+                .unwrap_or_else(|| tree.plan_insertion(values, &mut self.scratch, &mut Vec::new()));
+            tree.apply(insertion, values);
+        }
+        self.forest_size += 1;
         Ok(())
     }
 
@@ -852,7 +764,6 @@ impl RHF {
         if self.trees.is_empty() {
             return Ok(0.0);
         }
-        let dim = values.len();
         let candidate_size = (self.forest_size + 1) as f64;
         let mut stack = Vec::new();
         let insertions: Vec<Insertion> = self
@@ -862,7 +773,7 @@ impl RHF {
             .collect();
         let mut score = 0.0f64;
         for ins in &insertions {
-            let leaf_size = ins.subtree.leaf_size(values, dim);
+            let leaf_size = ins.leaf_size;
             if leaf_size > 0 {
                 score += (candidate_size / (leaf_size as f64)).ln();
             }
@@ -925,8 +836,8 @@ impl RHF {
                         moments: m,
                         split_feature: sf,
                         split_value: sv,
-                        left,
-                        right,
+                        children,
+                        ..
                     } => {
                         is_branch.push(1);
                         depth.push(*d);
@@ -936,8 +847,7 @@ impl RHF {
                         for row in m {
                             moments.extend_from_slice(row);
                         }
-                        stack.push(right);
-                        stack.push(left);
+                        stack.extend(children.iter().rev());
                     }
                 }
             }
@@ -1073,13 +983,16 @@ impl RHF {
                     let right = built.pop().ok_or(invalid("missing right child"))?;
                     let left = built.pop().ok_or(invalid("missing left child"))?;
                     built.push(Node::Branch {
+                        feature_random: node_random
+                            .get(&node_id)
+                            .ok_or(invalid("branch missing cached node_random"))?
+                            .0,
                         depth,
                         node_id,
                         moments,
                         split_feature,
                         split_value,
-                        left: Box::new(left),
-                        right: Box::new(right),
+                        children: Box::new([left, right]),
                     });
                 }
                 ImportFrame::Visit => {
@@ -1132,9 +1045,6 @@ impl RHF {
                             moments.push([chunk[0], chunk[1], chunk[2], chunk[3], chunk[4]]);
                         }
                         branch_cursor += 1;
-                        if !node_random.contains_key(&nid) {
-                            return Err(invalid("branch missing cached node_random"));
-                        }
                         work.push(ImportFrame::AssembleBranch {
                             depth: d,
                             node_id: nid,
@@ -1226,6 +1136,32 @@ mod tests {
                 orig.learn(p).unwrap();
                 restored.learn(p).unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn terminal_previews_leave_state_unchanged_until_learning() {
+        let mut queried = RHF::new(2, 1, 4, 17).unwrap();
+        let mut learned = queried.clone();
+        for i in 0..12 {
+            let p = [f64::from(i)];
+            if i % 2 == 0 {
+                queried.score(&p).unwrap();
+            } else {
+                queried.score(&[-1.0]).unwrap();
+            }
+            if queried.ready() {
+                let a = queried.export();
+                let b = learned.export();
+                assert_eq!(a.forest_size, b.forest_size);
+                for (u, v) in a.trees.iter().zip(b.trees) {
+                    assert_eq!(u.moments, v.moments);
+                    assert_eq!(u.leaf_points, v.leaf_points);
+                    assert_eq!(u.node_random, v.node_random);
+                }
+            }
+            queried.learn(&p).unwrap();
+            learned.learn(&p).unwrap();
         }
     }
 

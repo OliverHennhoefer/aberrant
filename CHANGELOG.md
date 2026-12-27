@@ -116,6 +116,9 @@ Semantic Versioning.
   updates on both backends.
 - `StreamSpot` sums squared distances in the same pairwise order on every
   backend. This can change ties for wide sketches on NumPy 2.2.
+- Reduce Rust ASD retraining and RHF insertion costs. Dense sampling
+  uses the same partial shuffle for more sample sizes, preserving the
+  random draws and generator position.
 - **Breaking for seeded results:** every seeded draw now comes from one
   random stream that aberrant specifies itself instead of NumPy's samplers.
   The generator is PCG64-DXSM, seeded through a SplitMix64 hash of the seed;
