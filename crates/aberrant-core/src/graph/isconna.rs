@@ -60,7 +60,6 @@ impl Cell {
             return;
         }
         // A power of decay can round differently from repeated multiplication.
-        // Likewise, batch the additions only for exactly representable integers.
         if self.frequency_current > 0.0 && decay < 1.0 {
             // A subnormal count can round back to itself indefinitely.
             let next = self.frequency_current * decay;
@@ -71,10 +70,13 @@ impl Cell {
                 }
             }
         }
-        if self.gap_current <= (1_u64 << 53) as f64 - f64::from(steps)
-            && self.gap_current.fract() == 0.0
-        {
-            self.gap_current += f64::from(steps);
+        // Up to 2^53, subtracting these whole steps from the result is exact.
+        // If that recovers the gap, every intermediate +1 is representable too.
+        let elapsed = f64::from(steps);
+        let end = self.gap_current + elapsed;
+        #[allow(clippy::float_cmp, reason = "only batch exact additions")]
+        if end <= (1_u64 << 53) as f64 && end - elapsed == self.gap_current {
+            self.gap_current = end;
         } else {
             for _ in 0..steps {
                 self.gap_current += 1.0;
@@ -319,6 +321,23 @@ impl Isconna {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fractional_and_large_gaps_match_individual_increments() {
+        let limit = (1_u64 << 53) as f64;
+        for gap in [0.125, 0.7, 7.25, 127.9, limit - 3.0, limit, limit + 2.0] {
+            let mut expected = gap;
+            for steps in 1..=128 {
+                expected += 1.0;
+                let mut cell = Cell {
+                    gap_current: gap,
+                    ..Cell::EMPTY
+                };
+                cell.advance_to(steps, 0.7);
+                assert_eq!(cell.gap_current.to_bits(), expected.to_bits());
+            }
+        }
+    }
 
     #[test]
     fn deferred_updates_match_each_rollover_across_counter_wrap() {
