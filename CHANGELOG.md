@@ -97,6 +97,9 @@ Semantic Versioning.
 
 ### Changed
 
+- Speed up updates in the Rust Mondrian, Online Isolation and Random Cut
+  forests by reusing tree paths, bounds and rows during insertions and
+  evictions.
 - Reduce Rust checkpoint size for Mondrian, Online Isolation Forest,
   Random Cut Forest and RHF by sharing field names across trees.
 - Keep learning filters and labeled rankings in `PrequentialEvaluator`

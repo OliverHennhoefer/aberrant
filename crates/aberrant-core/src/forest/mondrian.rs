@@ -89,6 +89,14 @@ impl Node {
         }
     }
 
+    fn child(self, value: f64) -> u32 {
+        if value <= self.split_threshold {
+            self.left
+        } else {
+            self.right
+        }
+    }
+
     fn is_leaf(self) -> bool {
         self.split_feature == LEAF
     }
@@ -98,10 +106,7 @@ impl Node {
 struct Scratch {
     projected: Vec<f64>,
     path: Vec<u32>,
-    weights: Vec<f64>,
-    sums: Vec<f64>,
-    below: Vec<bool>,
-    above: Vec<bool>,
+    rates: Vec<(f64, bool, bool)>,
 }
 
 /// Serializable state of one Mondrian tree, in preorder.
@@ -144,7 +149,7 @@ pub struct ForestState {
 
 #[derive(Debug, Clone)]
 struct Tree {
-    selected_indices: Vec<usize>,
+    selected_indices: Box<[usize]>,
     sub: usize,
     lifetime: f64,
     rng: Rng,
@@ -159,7 +164,7 @@ impl Tree {
     fn new(selected_indices: Vec<usize>, lifetime: f64, rng: Rng) -> Self {
         let sub = selected_indices.len();
         Self {
-            selected_indices,
+            selected_indices: selected_indices.into_boxed_slice(),
             sub,
             lifetime,
             rng,
@@ -240,198 +245,144 @@ impl Tree {
         index
     }
 
-    fn project(&self, point: &[f64], out: &mut Vec<f64>) {
-        out.clear();
-        for &idx in &self.selected_indices {
-            out.push(point[idx]);
-        }
-    }
-
-    fn walk(&self, projected: &[f64], path: &mut Vec<u32>) {
-        path.clear();
+    fn insert(&mut self, full_point: &[f64], scratch: &mut Scratch) {
+        scratch.projected.clear();
+        scratch
+            .projected
+            .extend(self.selected_indices.iter().map(|&i| full_point[i]));
+        self.n_samples += 1;
         let Some(mut node_idx) = self.root else {
+            self.root = Some(self.alloc_leaf(&scratch.projected));
             return;
         };
-        path.push(node_idx);
+        let path = &mut scratch.path;
+        path.clear();
         loop {
+            path.push(node_idx);
             let node = self.nodes[node_idx as usize];
             if node.is_leaf() {
                 break;
             }
-            node_idx = if projected[node.split_feature as usize] <= node.split_threshold {
-                node.left
-            } else {
-                node.right
-            };
-            path.push(node_idx);
+            node_idx = node.child(scratch.projected[node.split_feature as usize]);
         }
-    }
 
-    fn compute_extension_rates(&self, scratch: &mut Scratch) -> usize {
-        let depth = scratch.path.len();
-        let sub = self.sub;
-        scratch.weights.clear();
-        scratch.sums.clear();
-        scratch.below.clear();
-        scratch.above.clear();
-        let mut first = depth;
-        for level in (0..depth).rev() {
-            let node_idx = scratch.path[level];
+        // Once a box contains the point all its ancestors do too. Only
+        // the suffix outside the boxes can consume exponential draws.
+        scratch.rates.clear();
+        for &node_idx in path.iter().rev() {
             let min = self.min_slice(node_idx);
             let max = self.max_slice(node_idx);
-            let mut sum = 0.0;
-            let mut has_below = false;
-            let mut has_above = false;
-            let row_start = scratch.weights.len();
-            for d in 0..sub {
-                let x = scratch.projected[d];
-                let lower = (min[d] - x).max(0.0);
-                let upper = (x - max[d]).max(0.0);
-                if lower > 0.0 {
-                    has_below = true;
-                }
-                if upper > 0.0 {
-                    has_above = true;
-                }
+            let (mut below, mut above) = (false, false);
+            let mut extension_rate = 0.0;
+            for ((&lo, &hi), &x) in min.iter().zip(max).zip(&scratch.projected) {
+                let lower = (lo - x).max(0.0);
+                let upper = (x - hi).max(0.0);
+                below |= lower > 0.0;
+                above |= upper > 0.0;
                 let weight = lower + upper;
-                scratch.weights.push(weight);
-                sum += weight;
+                extension_rate += weight;
             }
-            if sum > 0.0 {
-                first = level;
-                scratch.sums.push(sum);
-                scratch.below.push(has_below);
-                scratch.above.push(has_above);
-            } else {
-                scratch.weights.truncate(row_start);
+            if extension_rate == 0.0 {
                 break;
             }
+            scratch.rates.push((extension_rate, below, above));
         }
-        first
-    }
-
-    fn insert(&mut self, full_point: &[f64], scratch: &mut Scratch) {
-        self.project(full_point, &mut scratch.projected);
-        if self.root.is_none() {
-            let leaf = self.alloc_leaf(&scratch.projected);
-            self.root = Some(leaf);
-            self.n_samples += 1;
+        let first = path.len() - scratch.rates.len();
+        for &idx in &path[..first] {
+            self.nodes[idx as usize].count += 1;
+        }
+        // Even a duplicate refreshes the leaf's signed-zero bounds.
+        if scratch.rates.is_empty() {
+            self.grow(node_idx, &scratch.projected, true, true);
             return;
         }
-        self.walk(&scratch.projected, &mut scratch.path);
-        let depth = scratch.path.len();
-        let sub = self.sub;
-        let first = self.compute_extension_rates(scratch);
-
-        let mut stop = depth - 1;
-        let mut split_occurred = false;
-        let mut parent_split_time = if first > 0 {
-            self.nodes[scratch.path[first - 1] as usize].split_time
-        } else {
-            0.0
-        };
-        for level in first..depth {
-            let rev_idx = depth - 1 - level;
-            let node_idx = scratch.path[level];
-            let node_split_time = self.nodes[node_idx as usize].split_time;
-            let extension_rate = scratch.sums[rev_idx];
+        for (level, &(extension_rate, below, above)) in (first..).zip(scratch.rates.iter().rev()) {
+            let node_idx = path[level];
+            let node = self.nodes[node_idx as usize];
+            let parent_split_time = if level == 0 {
+                0.0
+            } else {
+                self.nodes[path[level - 1] as usize].split_time
+            };
             let split_time =
                 parent_split_time + (1.0 / extension_rate) * self.rng.standard_exponential();
-            if split_time < node_split_time {
-                let row_start = rev_idx * sub;
-                let row = &scratch.weights[row_start..row_start + sub];
-                let split_feature = sample_split_feature(&mut self.rng, row, extension_rate);
-                let value = scratch.projected[split_feature];
-                let lower = self.min_slice(node_idx)[split_feature];
-                let upper = self.max_slice(node_idx)[split_feature];
-                let split_threshold = if value > upper {
-                    self.rng.uniform(upper, value)
-                } else if value < lower {
-                    self.rng.uniform(value, lower)
-                } else {
-                    value
-                };
-                let new_leaf = self.alloc_leaf(&scratch.projected);
-                let (left, right) = if value <= split_threshold {
-                    (new_leaf, node_idx)
-                } else {
-                    (node_idx, new_leaf)
-                };
-                let branch = self.alloc_branch(
-                    left,
-                    right,
-                    u32::try_from(split_feature).expect("feature index fits u32"),
-                    split_threshold,
-                    split_time,
-                );
-                if level == 0 {
-                    self.root = Some(branch);
-                } else {
-                    let parent_idx = scratch.path[level - 1];
-                    let parent = &mut self.nodes[parent_idx as usize];
-                    if scratch.projected[parent.split_feature as usize] <= parent.split_threshold {
-                        parent.left = branch;
+            if split_time < node.split_time {
+                let branch = self.split(node_idx, &scratch.projected, extension_rate, split_time);
+                if level > 0 {
+                    let p = &mut self.nodes[path[level - 1] as usize];
+                    if p.left == node_idx {
+                        p.left = branch;
                     } else {
-                        parent.right = branch;
+                        p.right = branch;
                     }
+                } else {
+                    self.root = Some(branch);
                 }
-                stop = level;
-                split_occurred = true;
-                break;
+                return;
             }
-            parent_split_time = node_split_time;
+            self.nodes[node_idx as usize].count += 1;
+            self.grow(
+                node_idx,
+                &scratch.projected,
+                below || node.is_leaf(),
+                above || node.is_leaf(),
+            );
         }
-
-        self.update_ancestors(scratch, first, stop, split_occurred);
-        self.n_samples += 1;
     }
 
-    fn update_ancestors(
-        &mut self,
-        scratch: &Scratch,
-        first: usize,
-        stop: usize,
-        split_occurred: bool,
-    ) {
-        let depth = scratch.path.len();
-        let sub = self.sub;
-        if !split_occurred {
-            let leaf_idx = scratch.path[stop];
-            self.nodes[leaf_idx as usize].count += 1;
-            let (min, max) = self.bounds_mut(leaf_idx);
-            for d in 0..sub {
-                let x = scratch.projected[d];
-                if x <= min[d] {
-                    min[d] = x;
-                }
-                if x >= max[d] {
-                    max[d] = x;
+    // Recompute individual weights only for the node we split. Keeping
+    // them at every level would require a depth-by-width scratch matrix.
+    fn split(&mut self, node_idx: u32, point: &[f64], extension_rate: f64, split_time: f64) -> u32 {
+        let offset = self.rng.random() * extension_rate;
+        let mut cumulative = 0.0;
+        let split_feature = self
+            .min_slice(node_idx)
+            .iter()
+            .zip(self.max_slice(node_idx))
+            .zip(point)
+            .position(|((&lo, &hi), &x)| {
+                cumulative += (lo - x).max(0.0) + (x - hi).max(0.0);
+                offset <= cumulative
+            })
+            .unwrap_or(self.sub - 1);
+        let value = point[split_feature];
+        let lower = self.min_slice(node_idx)[split_feature];
+        let upper = self.max_slice(node_idx)[split_feature];
+        let split_threshold = if value > upper {
+            self.rng.uniform(upper, value)
+        } else if value < lower {
+            self.rng.uniform(value, lower)
+        } else {
+            value
+        };
+        let new_leaf = self.alloc_leaf(point);
+        let (left, right) = if value <= split_threshold {
+            (new_leaf, node_idx)
+        } else {
+            (node_idx, new_leaf)
+        };
+        self.alloc_branch(
+            left,
+            right,
+            u32::try_from(split_feature).expect("feature index fits u32"),
+            split_threshold,
+            split_time,
+        )
+    }
+
+    fn grow(&mut self, node_idx: u32, point: &[f64], below: bool, above: bool) {
+        let (min, max) = self.bounds_mut(node_idx);
+        if below {
+            for (lo, &x) in min.iter_mut().zip(point) {
+                if x <= *lo {
+                    *lo = x;
                 }
             }
         }
-        for &node_idx in &scratch.path[..stop] {
-            self.nodes[node_idx as usize].count += 1;
-        }
-        for level in first..stop {
-            let rev_idx = depth - 1 - level;
-            let node_idx = scratch.path[level];
-            let do_below = scratch.below[rev_idx];
-            let do_above = scratch.above[rev_idx];
-            if do_below || do_above {
-                let (min, max) = self.bounds_mut(node_idx);
-                if do_below {
-                    for d in 0..sub {
-                        if scratch.projected[d] <= min[d] {
-                            min[d] = scratch.projected[d];
-                        }
-                    }
-                }
-                if do_above {
-                    for d in 0..sub {
-                        if scratch.projected[d] >= max[d] {
-                            max[d] = scratch.projected[d];
-                        }
-                    }
+        if above {
+            for (hi, &x) in max.iter_mut().zip(point) {
+                if x >= *hi {
+                    *hi = x;
                 }
             }
         }
@@ -448,11 +399,7 @@ impl Tree {
                 return (depth as f64) + average_path_length(node.count);
             }
             let value = full_point[self.selected_indices[node.split_feature as usize]];
-            node_idx = if value <= node.split_threshold {
-                node.left
-            } else {
-                node.right
-            };
+            node_idx = node.child(value);
             depth += 1;
         }
     }
@@ -494,7 +441,7 @@ impl Tree {
         }
         TreeState {
             rng: self.rng.state(),
-            selected_indices: self.selected_indices.clone(),
+            selected_indices: self.selected_indices.to_vec(),
             n_samples: self.n_samples,
             split_feature,
             split_threshold,
@@ -617,21 +564,6 @@ impl Tree {
         }
         Ok(tree)
     }
-}
-
-fn sample_split_feature(rng: &mut Rng, weights: &[f64], total: f64) -> usize {
-    if total <= 0.0 {
-        return 0;
-    }
-    let offset = rng.random() * total;
-    let mut cumulative = 0.0;
-    for (idx, &weight) in weights.iter().enumerate() {
-        cumulative += weight;
-        if offset <= cumulative {
-            return idx;
-        }
-    }
-    weights.len() - 1
 }
 
 /// Online Mondrian isolation forest.
@@ -935,6 +867,23 @@ mod tests {
             assert!((0.0..=1.0).contains(&s));
             forest.learn(point).unwrap();
         }
+    }
+
+    #[test]
+    fn contained_duplicate_updates_counts_and_leaf_bounds_without_a_draw() {
+        let mut tree = Tree::new(vec![0], f64::INFINITY, Rng::new(19));
+        let mut scratch = Scratch::default();
+        for x in [0., 10.] {
+            tree.insert(&[x], &mut scratch);
+        }
+        let before = tree.rng.state();
+        tree.insert(&[-0.], &mut scratch);
+        let state = tree.export();
+        assert_eq!(state.rng, before);
+        assert_eq!(state.count, [3, 2, 1]);
+        assert_eq!(state.min[0].to_bits(), 0.0_f64.to_bits());
+        assert_eq!(state.min[1].to_bits(), (-0.0_f64).to_bits());
+        assert_eq!(state.max[1].to_bits(), (-0.0_f64).to_bits());
     }
 
     #[test]
