@@ -3,13 +3,17 @@
 from __future__ import annotations
 
 import math
-from typing import Any
+from typing import Any, ClassVar
 
 import numpy as np
 
 from aberrant._utils.backend import Backend, reduction_block
 from aberrant._utils.validation import coerce_finite_number, coerce_integer_count
-from aberrant.forecast._regression import ScaledRegressor, seeded_rng
+from aberrant.forecast._regression import (
+    ScaledRegressor,
+    _CheckedUpdate,
+    seeded_rng,
+)
 from aberrant.forecast.linear import rls_update, with_intercept
 
 
@@ -130,6 +134,8 @@ class RandomFourierRegressor(ScaledRegressor):
         _, weights, covariance = rls_update(
             self._weights, self._covariance, z, target, self.forgetting, rust=self._rust
         )
+        if self._rust is not None:
+            return _CheckedUpdate(_weights=weights, _covariance=covariance)
         return {"_weights": weights, "_covariance": covariance}
 
 
@@ -203,7 +209,7 @@ class PassiveAggressiveRegressor(ScaledRegressor):
                 (self.epsilon, self.C),
                 updated,
             )
-            return {"_weights": updated}
+            return _CheckedUpdate(_weights=updated)
         loss = max(0.0, abs(error) - self.epsilon)
         step = loss / (float(design @ design) + 1 / (2 * self.C))
         return {"_weights": self._weights + math.copysign(step, error) * design}
@@ -284,7 +290,7 @@ class SGDRegressor(ScaledRegressor):
                 (self.learning_rate, self.huber, self.l2),
                 (params, accum),
             )
-            return {"_weights": params, "_squares": accum}
+            return _CheckedUpdate(_weights=params, _squares=accum)
         slope = max(-self.huber, min(self.huber, error))
         gradient = slope * design
         gradient[:-1] += self.l2 * self._weights[:-1]
@@ -318,6 +324,8 @@ class KNNRegressor(ScaledRegressor):
         each prediction costs O(window_size * d).
     """
 
+    _transient: ClassVar[tuple[str, ...]] = ("_dist_buf",)
+
     def __init__(
         self,
         *,
@@ -345,6 +353,7 @@ class KNNRegressor(ScaledRegressor):
         self._targets = np.zeros(0)
         self._size = 0
         self._next = 0
+        self._dist_buf: np.ndarray | None = None
 
     def _start(self, features: int) -> None:
         if self._rust is not None:
@@ -367,6 +376,7 @@ class KNNRegressor(ScaledRegressor):
     def __setstate__(self, state: dict[str, Any]) -> None:
         super().__setstate__(state)
         self._neighbors = None
+        self._dist_buf = None
         if self._rust is not None and self._center is not None:
             self._neighbors = self._rust.KnnWindow(self.window_size)
             cursor = self._size if self._size < self.window_size else self._next
@@ -379,7 +389,15 @@ class KNNRegressor(ScaledRegressor):
             return 0.0
         targets = self._targets[:size]
         if self._neighbors is not None:
-            sq_distances = np.empty(size, dtype=np.float64)
+            buf = self._dist_buf
+            if buf is None or buf.size < size:
+                capacity = min(
+                    self.window_size,
+                    max(size, 0 if buf is None else buf.size * 2),
+                )
+                buf = np.empty(capacity, dtype=np.float64)
+                self._dist_buf = buf
+            sq_distances = buf[:size]
             self._neighbors.squared_distances(
                 z.tolist(), sq_distances, reduction_block()
             )

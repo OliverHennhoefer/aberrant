@@ -314,7 +314,12 @@ class MStream(BaseModel):
         if self._rust is not None:
             self._rust.import_state(state)
             if not state["initialized"]:
+                self._first_bucket = None
+                self._current_bucket = None
                 self._set_rng_state(state["rng"])
+            elif self._first_bucket is None:
+                self._first_bucket = 1
+                self._current_bucket = 1
             return
         required = (
             "initialized",
@@ -813,7 +818,7 @@ class MStream(BaseModel):
     def learn_one(self, x: dict[str, float]) -> None:
         """Update model state with a single sample."""
         if self._rust is not None:
-            if self._rust.initialized:
+            if self._first_bucket is not None:
                 timestamp, values = self._boundary.preview_values(x)
                 bucket = int(timestamp.value)
                 assert self._current_bucket is not None
@@ -884,7 +889,7 @@ class MStream(BaseModel):
     def score_one(self, x: dict[str, float]) -> float:
         """Compute the candidate-inclusive anomaly score without mutation."""
         if self._rust is not None:
-            if not self._rust.initialized:
+            if self._first_bucket is None:
                 event = self._boundary.preview(x)
                 numeric_indices, categorical_indices = self._schema_indices(
                     event.features
@@ -897,7 +902,7 @@ class MStream(BaseModel):
                 return 0.0
             timestamp, values = self._boundary.preview_values(x)
             bucket = int(timestamp.value)
-            assert self._first_bucket is not None and self._current_bucket is not None
+            assert self._current_bucket is not None
             rollover = bucket > self._current_bucket
             time_index = bucket - self._first_bucket + 1
             inv_time = 1 / time_index
@@ -908,7 +913,7 @@ class MStream(BaseModel):
                     values, rollover, inv_time, log_time, log1p_term
                 )
             )
-            if not self.readiness.ready:
+            if self._current_bucket - self._first_bucket < self.warm_up:
                 return 0.0
             return score
 

@@ -8,12 +8,59 @@ use pyo3::buffer::PyBuffer;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyFrozenSet, PyTuple};
 
-type Transition<'py> = Option<(Bound<'py, PyTuple>, Vec<f64>)>;
+enum Op {
+    Seasonal,
+    Smooth,
+    Lags,
+    Difference,
+    Percent,
+    Despike,
+    Statistic(&'static str),
+    Unknown,
+}
+
+impl Op {
+    fn from_name(name: &str) -> Self {
+        match name {
+            "seasonal" => Self::Seasonal,
+            "smooth" => Self::Smooth,
+            "lags" => Self::Lags,
+            "difference" => Self::Difference,
+            "percent" => Self::Percent,
+            "despike" => Self::Despike,
+            "sum" => Self::Statistic("sum"),
+            "mean" => Self::Statistic("mean"),
+            "std" => Self::Statistic("std"),
+            "min" => Self::Statistic("min"),
+            "max" => Self::Statistic("max"),
+            "range" => Self::Statistic("range"),
+            "median" => Self::Statistic("median"),
+            "quantile" => Self::Statistic("quantile"),
+            "iqr" => Self::Statistic("iqr"),
+            "mad" => Self::Statistic("mad"),
+            "slope" => Self::Statistic("slope"),
+            "zscore" => Self::Statistic("zscore"),
+            "robust_zscore" => Self::Statistic("robust_zscore"),
+            "rank" => Self::Statistic("rank"),
+            "rms" => Self::Statistic("rms"),
+            "skewness" => Self::Statistic("skewness"),
+            "kurtosis" => Self::Statistic("kurtosis"),
+            _ => Self::Unknown,
+        }
+    }
+}
+
+enum Output {
+    Scalar(f64),
+    Many(Vec<f64>),
+}
+
+type Transition<'py> = Option<(Bound<'py, PyTuple>, Output)>;
 type Event<'py> = Option<(Bound<'py, PyDict>, Bound<'py, PyDict>)>;
 
 #[pyclass(module = "aberrant_rs", frozen)]
 struct SequenceKernel {
-    name: String,
+    op: Op,
     size: usize,
     parameter: f64,
     lags: Vec<usize>,
@@ -53,7 +100,7 @@ impl SequenceKernel {
             }
             Ok(())
         })?;
-        self.array.bind(py).call1(("d", bytes))
+        self.array.bind(py).call1((pyo3::intern!(py, "d"), bytes))
     }
 
     fn seasonal<'py>(&self, state: &Bound<'py, PyTuple>, value: f64) -> PyResult<Transition<'py>> {
@@ -87,26 +134,28 @@ impl SequenceKernel {
             replaced(&counts, i, pos.into_pyobject(py)?.as_any())?,
         )
             .into_pyobject(py)?;
-        Ok(Some((stored, vec![out])))
+        Ok(Some((stored, Output::Scalar(out))))
     }
 
     fn advance<'py>(&self, state: &Bound<'py, PyTuple>, value: f64) -> PyResult<Transition<'py>> {
         let py = state.py();
-        if self.name == "seasonal" {
-            return self.seasonal(state, value);
-        }
-        if self.name == "smooth" {
-            let previous = if state.is_empty() {
-                None
-            } else {
-                Some(state.get_item(0)?.extract()?)
-            };
-            let level = sequence::smooth(previous, value, self.parameter);
-            return if level.is_finite() {
-                Ok(Some(((level,).into_pyobject(py)?, vec![level])))
-            } else {
-                Ok(None)
-            };
+        match self.op {
+            Op::Seasonal => return self.seasonal(state, value),
+            Op::Smooth => {
+                let previous = if state.is_empty() {
+                    None
+                } else {
+                    Some(state.get_item(0)?.extract()?)
+                };
+                let level = sequence::smooth(previous, value, self.parameter);
+                return if level.is_finite() {
+                    Ok(Some(((level,).into_pyobject(py)?, Output::Scalar(level))))
+                } else {
+                    Ok(None)
+                };
+            }
+            Op::Unknown => return Ok(None),
+            _ => {}
         }
         let mut window = history(&state.get_item(0)?)?;
         let mut sorted = if state.len() == 2 {
@@ -114,33 +163,45 @@ impl SequenceKernel {
         } else {
             None
         };
-        let outputs = match self.name.as_str() {
-            "lags" => sequence::lagged(&window, &self.lags, value),
-            "difference" | "percent" => {
-                sequence::difference(&window, value, self.size, self.name == "percent")
-                    .map(|v| vec![v])
+        let pre = match self.op {
+            Op::Lags => sequence::lagged(&window, &self.lags, value).map(Output::Many),
+            Op::Difference => {
+                sequence::difference(&window, value, self.size, false).map(Output::Scalar)
+            }
+            Op::Percent => {
+                sequence::difference(&window, value, self.size, true).map(Output::Scalar)
             }
             _ => None,
         };
         if !sequence::push(&mut window, sorted.as_mut(), self.size, value) {
             return Ok(None);
         }
-        let output = if let Some(v) = outputs {
+        let output = if let Some(v) = pre {
             v
-        } else if self.name == "despike" {
-            let Some(row) = &sorted else {
-                return Ok(None);
-            };
-            vec![sequence::despike(row, value, self.parameter)]
         } else {
-            let Some(v) =
-                sequence::statistic(&self.name, &window, sorted.as_deref(), self.parameter)
-            else {
-                return Ok(None);
-            };
-            vec![v]
+            match self.op {
+                Op::Despike => {
+                    let Some(row) = &sorted else {
+                        return Ok(None);
+                    };
+                    Output::Scalar(sequence::despike(row, value, self.parameter))
+                }
+                Op::Statistic(name) => {
+                    let Some(v) =
+                        sequence::statistic(name, &window, sorted.as_deref(), self.parameter)
+                    else {
+                        return Ok(None);
+                    };
+                    Output::Scalar(v)
+                }
+                _ => return Ok(None),
+            }
         };
-        if !output.iter().all(|v| v.is_finite()) {
+        let all_finite = match &output {
+            Output::Scalar(v) => v.is_finite(),
+            Output::Many(vs) => vs.iter().all(|v| v.is_finite()),
+        };
+        if !all_finite {
             return Ok(None);
         }
         let history = self.doubles(py, &window)?;
@@ -158,18 +219,21 @@ impl SequenceKernel {
     #[new]
     fn new(
         py: Python<'_>,
-        name: String,
+        name: &str,
         size: usize,
         parameter: f64,
         lags: Vec<usize>,
         memory: u128,
     ) -> PyResult<Self> {
+        let op = Op::from_name(name);
         check(
-            size > 0 && memory > 0 && (name != "lags" || (!lags.is_empty() && !lags.contains(&0))),
+            size > 0
+                && memory > 0
+                && (!matches!(op, Op::Lags) || (!lags.is_empty() && !lags.contains(&0))),
         )?;
         let array = py.import("array")?.getattr("array")?.unbind();
         Ok(Self {
-            name,
+            op,
             size,
             parameter,
             lags,
@@ -186,7 +250,11 @@ impl SequenceKernel {
         let Some((next, outputs)) = self.advance(state, value)? else {
             return Ok(None);
         };
-        Ok(Some((next, PyTuple::new(state.py(), outputs)?)))
+        let out_tuple = match outputs {
+            Output::Scalar(v) => (v,).into_pyobject(state.py())?,
+            Output::Many(vs) => PyTuple::new(state.py(), vs)?,
+        };
+        Ok(Some((next, out_tuple)))
     }
 
     fn outputs<'py>(
@@ -216,16 +284,22 @@ impl SequenceKernel {
                 return Ok(None);
             };
             states.set_item(&key, following)?;
-            if self.name == "lags" {
-                let Ok(name) = key.extract::<String>() else {
-                    return Ok(None);
-                };
-                result.set_item(key, value)?;
-                for (lag, val) in self.lags.iter().zip(outputs) {
-                    appended.push((format!("{name}_lag{lag}"), val));
+            match (&self.op, outputs) {
+                (Op::Lags, Output::Many(vs)) => {
+                    let Ok(name) = key.extract::<String>() else {
+                        return Ok(None);
+                    };
+                    result.set_item(key, value)?;
+                    for (lag, val) in self.lags.iter().zip(vs) {
+                        appended.push((format!("{name}_lag{lag}"), val));
+                    }
                 }
-            } else {
-                result.set_item(key, outputs[0])?;
+                (_, Output::Scalar(v)) => {
+                    result.set_item(key, v)?;
+                }
+                (_, Output::Many(vs)) => {
+                    result.set_item(key, vs[0])?;
+                }
             }
         }
         for (key, val) in appended {

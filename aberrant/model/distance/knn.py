@@ -47,7 +47,7 @@ class KNN(BaseModel):
         https://doi.org/10.1145/335191.335437
     """
 
-    _transient = ("_faiss_module", "_index", "_rust")
+    _transient = ("_faiss_module", "_index", "_rust", "_dist_buf")
 
     def __init__(
         self,
@@ -74,6 +74,7 @@ class KNN(BaseModel):
         self._count = 0
         self._next = 0
         self._index: Any = None
+        self._dist_buf: np.ndarray | None = None
         self._init_backend()
 
     def _init_backend(self) -> None:
@@ -159,7 +160,15 @@ class KNN(BaseModel):
             values = self._schema.preview_values(x)
             if self._count < self.k:
                 return 0.0
-            sq_distances = np.empty(self._count)
+            buf = self._dist_buf
+            if buf is None or buf.size < self._count:
+                capacity = min(
+                    self.window_size,
+                    max(self._count, 0 if buf is None else buf.size * 2),
+                )
+                buf = np.empty(capacity, dtype=np.float64)
+                self._dist_buf = buf
+            sq_distances = buf[: self._count]
             self._rust.squared_distances(values, sq_distances, reduction_block())
         else:
             prepared = self._schema.preview(x)

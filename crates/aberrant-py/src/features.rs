@@ -144,17 +144,24 @@ fn observed_values<'py>(
         if raw.is_none() {
             continue;
         }
-        if !raw.is_exact_instance_of::<PyFloat>() && !raw.is_exact_instance_of::<PyInt>() {
+        if let Ok(py_float) = raw.cast_exact::<PyFloat>() {
+            let number = py_float.value();
+            if number.is_nan() {
+                continue;
+            }
+            if !number.is_finite() {
+                return Ok(None);
+            }
+            out.set_item(name, &raw)?;
+        } else if raw.is_exact_instance_of::<PyInt>() {
+            let number = raw.extract::<f64>()?;
+            if !number.is_finite() {
+                return Ok(None);
+            }
+            out.set_item(name, number)?;
+        } else {
             return Ok(None);
         }
-        let number = raw.extract::<f64>()?;
-        if number.is_nan() {
-            continue;
-        }
-        if !number.is_finite() {
-            return Ok(None);
-        }
-        out.set_item(name, number)?;
     }
     Ok(Some(out))
 }
@@ -235,7 +242,10 @@ fn category<'py>(value: &Bound<'py, PyAny>) -> Result<Option<Bound<'py, PyString
     if value.is_none() {
         return Ok(None);
     }
-    if value.is_exact_instance_of::<PyString>() || value.is_exact_instance_of::<PyInt>() {
+    if let Ok(text) = value.cast_exact::<PyString>() {
+        return Ok(Some(text.clone()));
+    }
+    if value.is_exact_instance_of::<PyInt>() {
         return value.str().map(Some).map_err(|_| ());
     }
     if let Ok(number) = value.cast_exact::<PyFloat>() {
@@ -275,8 +285,13 @@ fn one_hot<'py>(
             };
             out.update(template.cast::<PyDict>()?.as_mapping())?;
             if let Some(text) = label {
-                let Some(column) = mapping.get_item(text)?.or(other.get_item(&key)?) else {
-                    return Ok(None);
+                let column = if let Some(col) = mapping.get_item(text)? {
+                    col
+                } else {
+                    let Some(col) = other.get_item(&key)? else {
+                        return Ok(None);
+                    };
+                    col
                 };
                 out.set_item(column, 1.)?;
             }
