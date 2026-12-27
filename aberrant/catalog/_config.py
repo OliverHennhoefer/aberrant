@@ -299,22 +299,25 @@ class _ResolvedComponent:
     ]
     loc: Location
 
-    def build(self, backend: Backend) -> object:
+    def build(self, backend: Backend, *, force_python: bool = False) -> object:
         # Build dependencies once. Copying their entire configuration trees
         # first would discard those copies as soon as the instances replace them.
         params: dict[str, object] = {}
         for name, dependency in self.dependencies:
             params[name] = (
-                [item.build(backend) for item in dependency]
+                [item.build(backend, force_python=force_python) for item in dependency]
                 if isinstance(dependency, tuple)
-                else dependency.build(backend)
+                else dependency.build(backend, force_python=force_python)
             )
         for name, value in self.params.items():
             if name not in params:
                 params[name] = copy_parameter(value)
         # A runtime default never overrides a pinned component or changes
-        # the canonical configuration.
-        if params.get("backend") == "auto":
+        # the canonical configuration. Metadata inspection forces known
+        # optional backends to Python without masking invalid values.
+        if force_python and params.get("backend") in ("auto", "rust", "faiss"):
+            params["backend"] = "python"
+        elif not force_python and params.get("backend") == "auto":
             params["backend"] = backend
         try:
             return self.constructor.component(**params)
@@ -428,8 +431,10 @@ def _check_backend(backend: Backend) -> None:
         resolve_backend(backend)
 
 
-def _model_instance(component: _ResolvedComponent, backend: Backend) -> ModelProtocol:
-    model = component.build(backend)
+def _model_instance(
+    component: _ResolvedComponent, backend: Backend, *, force_python: bool = False
+) -> ModelProtocol:
+    model = component.build(backend, force_python=force_python)
     if not isinstance(model, ModelProtocol):  # pragma: no cover - catalog invariant
         raise RuntimeError(
             f"Catalog model '{component.spec.id}' has an invalid interface"
@@ -634,6 +639,8 @@ def _capabilities_with_model(
     model: _ResolvedComponent,
     transformers: tuple[_ResolvedComponent, ...],
     backend: Backend,
+    *,
+    force_python: bool = False,
 ) -> tuple[ModelCapabilities, ModelProtocol]:
     feature_count: int | None = None
     for transformer in transformers:
@@ -646,7 +653,7 @@ def _capabilities_with_model(
     assert isinstance(model.spec, ModelSpec)
     with _at((*model.loc, "params")):
         capabilities = model.spec._resolved_capabilities(model.params)
-    instance = _model_instance(model, backend)
+    instance = _model_instance(model, backend, force_python=force_python)
     capabilities = _with_warm_up(capabilities, instance)
     if feature_count is not None and not capabilities.feature_count.accepts(
         feature_count
@@ -695,8 +702,10 @@ def model_capabilities(
     )
     capabilities = spec._resolved_capabilities(resolved)
     try:
-        # Metadata inspection should not import the optional extension.
-        model = create_model(component_id, params, backend="python")
+        # Metadata inspection should not import optional runtimes.
+        model = _model_instance(
+            _runtime_component(spec, params), "python", force_python=True
+        )
     except ConfigurationError:
         return capabilities
     return _with_warm_up(capabilities, model)
@@ -727,7 +736,9 @@ def resolve_detector_config(
 ) -> ResolvedDetectorConfig:
     """Resolve a reusable configuration, building the model once for its warm-up."""
     normalized, model, transformers = _resolve_components(config)
-    capabilities, _ = _capabilities_with_model(model, transformers, "python")
+    capabilities, _ = _capabilities_with_model(
+        model, transformers, "python", force_python=True
+    )
     return ResolvedDetectorConfig(normalized, capabilities, model, transformers)
 
 
