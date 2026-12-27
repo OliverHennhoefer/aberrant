@@ -234,7 +234,9 @@ impl Rng {
         if size as u128 > n as u128 {
             return None;
         }
-        let dense = size > 1 && n <= size.saturating_mul(4) as u64;
+        // At up to eight words per draw, swapping positions directly avoids
+        // hashing while keeping scratch space proportional to the sample.
+        let dense = size > 1 && n <= size.saturating_mul(8) as u64;
         let mut positions = Vec::new();
         positions
             .try_reserve_exact(if dense { n as usize } else { size })
@@ -447,7 +449,7 @@ mod tests {
     fn dense_and_sparse_sampling_agree() {
         // The dense path stores every position, the sparse one only the
         // touched ones; both run the same shuffle.
-        for (n, size) in [(10, 3), (40, 10), (41, 10), (1000, 999)] {
+        for (n, size) in [(10, 3), (40, 10), (41, 10), (80, 10), (81, 10), (1000, 999)] {
             let mut dense = Rng::new(n);
             let mut positions: Vec<u64> = (0..n).collect();
             for i in 0..size {

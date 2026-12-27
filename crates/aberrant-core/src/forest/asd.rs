@@ -225,9 +225,7 @@ impl ASDIsolationForest {
     /// Returns [`AsdError`] if empty, non-finite, or mismatched in width.
     pub fn learn(&mut self, values: &[f64]) -> Result<(), AsdError> {
         self.validate_values(values)?;
-        if self.dim.is_none() {
-            self.dim = Some(values.len());
-        }
+        self.dim.get_or_insert(values.len());
         self.window.push(values);
         self.samples_since_retrain += 1;
 
@@ -245,49 +243,29 @@ impl ASDIsolationForest {
         if n <= 1 {
             return;
         }
-        let dim = self.dim.expect("dim established before fit");
         let sample_size = self.max_samples.min(n);
         let max_height = (usize::BITS - (sample_size.max(2) - 1).leading_zeros()) as usize;
 
-        // Column-major copy of the current window for cache-local scans.
-        let mut cols = vec![0.0f64; dim * n];
-        for (row_idx, row) in self.window.iter().enumerate() {
-            for f in 0..dim {
-                cols[f * n + row_idx] = row[f];
-            }
-        }
+        // Scan each column contiguously, omitting features that cannot
+        // split any sample drawn from this window.
+        let columns: Vec<_> = (0..self.dim.expect("nonempty window"))
+            .filter_map(|f| {
+                let col: Vec<_> = self.window.iter().map(|row| row[f]).collect();
+                #[allow(clippy::float_cmp, reason = "exact constant columns do not split")]
+                col.iter().any(|&v| v != col[0]).then_some((f, col))
+            })
+            .collect();
 
         self.roots.clear();
         self.roots.reserve(self.n_trees);
         self.nodes.clear();
         self.nodes
             .reserve(self.n_trees.saturating_mul(2 * sample_size));
-        let mut variable_features = Vec::with_capacity(dim);
-        let mut lows = vec![0.0f64; dim];
-        let mut highs = vec![0.0f64; dim];
-
+        let mut features = Vec::with_capacity(columns.len());
         for _ in 0..self.n_trees {
-            let mut indices: Vec<usize> = self
-                .rng
-                .sample(n as u64, sample_size)
-                .into_iter()
-                .map(|i| i as usize)
-                .collect();
-            let root = self.nodes.len();
-            self.roots.push(root);
-            Self::build_node(
-                &cols,
-                n,
-                dim,
-                &mut indices,
-                max_height,
-                0,
-                &mut self.rng,
-                &mut self.nodes,
-                &mut variable_features,
-                &mut lows,
-                &mut highs,
-            );
+            let mut indices = self.rng.sample(n as u64, sample_size);
+            self.roots.push(self.nodes.len());
+            self.build_node(&columns, &mut indices, max_height, 0, &mut features);
         }
 
         self.c_n = average_path_length(sample_size as u64);
@@ -295,105 +273,66 @@ impl ASDIsolationForest {
         self.fits_completed += 1;
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "passes reusable scratch buffers through recursion without allocating"
-    )]
     fn build_node(
-        cols: &[f64],
-        n_rows: usize,
-        dim: usize,
-        indices: &mut [usize],
+        &mut self,
+        columns: &[(usize, Vec<f64>)],
+        indices: &mut [u64],
         max_height: usize,
         depth: usize,
-        rng: &mut Rng,
-        nodes: &mut Vec<Node>,
-        variable_features: &mut Vec<usize>,
-        lows: &mut [f64],
-        highs: &mut [f64],
+        features: &mut Vec<usize>,
     ) -> u32 {
         let count = indices.len();
         if count <= 1 || depth >= max_height {
-            return Node::push_leaf(nodes, depth, average_path_length(count as u64));
+            return Node::push_leaf(&mut self.nodes, depth, average_path_length(count as u64));
         }
 
-        variable_features.clear();
-        for f in 0..dim {
-            let col = &cols[f * n_rows..(f + 1) * n_rows];
-            let first = col[indices[0]];
-            let mut lo = first;
-            let mut hi = first;
-            for &r in &indices[1..] {
-                let v = col[r];
-                if v < lo {
-                    lo = v;
-                }
-                if v > hi {
-                    hi = v;
-                }
-            }
-            lows[f] = lo;
-            highs[f] = hi;
-            if hi > lo {
-                variable_features.push(f);
+        // A feature is eligible as soon as one value differs. Only
+        // the chosen feature needs its full range for the split draw.
+        features.clear();
+        for (f, (_, col)) in columns.iter().enumerate() {
+            let first = col[indices[0] as usize];
+            #[allow(clippy::float_cmp, reason = "exact constant columns do not split")]
+            if indices[1..].iter().any(|&i| col[i as usize] != first) {
+                features.push(f);
             }
         }
-
-        if variable_features.is_empty() {
-            return Node::push_leaf(nodes, depth, average_path_length(count as u64));
+        if features.is_empty() {
+            return Node::push_leaf(&mut self.nodes, depth, average_path_length(count as u64));
         }
 
-        let pick = rng.below(variable_features.len() as u64) as usize;
-        let feature = variable_features[pick];
-        let split_value = rng.uniform(lows[feature], highs[feature]);
-
-        let col = &cols[feature * n_rows..(feature + 1) * n_rows];
-        let mut split_pos = 0usize;
-        for i in 0..indices.len() {
-            if col[indices[i]] < split_value {
+        let pick = features[self.rng.below(features.len() as u64) as usize];
+        let (feature, col) = &columns[pick];
+        let mut lo = col[indices[0] as usize];
+        let mut hi = lo;
+        for &i in &indices[1..] {
+            let v = col[i as usize];
+            if v < lo {
+                lo = v;
+            }
+            if v > hi {
+                hi = v;
+            }
+        }
+        let split_value = self.rng.uniform(lo, hi);
+        let mut split_pos = 0;
+        for i in 0..count {
+            if col[indices[i] as usize] < split_value {
                 indices.swap(split_pos, i);
                 split_pos += 1;
             }
         }
-        let (left_idx, right_idx) = indices.split_at_mut(split_pos);
-
-        let id = nodes.len() as u32;
-        nodes.push(Node {
-            feature: feature as u32,
-            left: id,
-            right: id,
+        let (left, right) = indices.split_at_mut(split_pos);
+        let id = self.nodes.len();
+        self.nodes.push(Node {
+            feature: *feature as u32,
+            left: 0,
+            right: 0,
             value: split_value,
             correction: 0.0,
         });
-        let left_id = Self::build_node(
-            cols,
-            n_rows,
-            dim,
-            left_idx,
-            max_height,
-            depth + 1,
-            rng,
-            nodes,
-            variable_features,
-            lows,
-            highs,
-        );
-        let right_id = Self::build_node(
-            cols,
-            n_rows,
-            dim,
-            right_idx,
-            max_height,
-            depth + 1,
-            rng,
-            nodes,
-            variable_features,
-            lows,
-            highs,
-        );
-        nodes[id as usize].left = left_id;
-        nodes[id as usize].right = right_id;
-        id
+        self.nodes[id].left = self.build_node(columns, left, max_height, depth + 1, features);
+        self.nodes[id].right = self.build_node(columns, right, max_height, depth + 1, features);
+        id as u32
     }
 
     /// Score one point without modifying state.
@@ -577,6 +516,24 @@ impl ASDIsolationForest {
 #[allow(clippy::float_cmp, reason = "exact round-trip checks")]
 mod tests {
     use super::*;
+
+    #[test]
+    fn constant_columns_keep_feature_numbers_and_draw_order() {
+        let mut wide = ASDIsolationForest::new(4, 8, 16, 5, 42).unwrap();
+        let mut narrow = wide.clone();
+        for i in 0..30 {
+            let x = f64::from(i % 5);
+            let y = f64::from(i % 3);
+            wide.learn(&[0., x, -0., y]).unwrap();
+            narrow.learn(&[x, y]).unwrap();
+        }
+        let (wide, narrow) = (wide.export(), narrow.export());
+        assert_eq!(wide.rng, narrow.rng);
+        assert_eq!(wide.node_value, narrow.node_value);
+        for (f, g) in wide.node_feature.iter().zip(narrow.node_feature) {
+            assert_eq!(*f, 2 * g + 1);
+        }
+    }
 
     #[test]
     fn imported_state_continues_exactly() {
