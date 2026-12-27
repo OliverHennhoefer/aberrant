@@ -1,8 +1,9 @@
 //! Bindings for the reproducible random stream and its array fills.
 
+use crate::buffers::writable;
 use aberrant_core::rng as core;
 use pyo3::buffer::{Element, PyBuffer};
-use pyo3::exceptions::{PyBufferError, PyMemoryError, PyValueError};
+use pyo3::exceptions::{PyMemoryError, PyValueError};
 use pyo3::prelude::*;
 
 const TWO_64: i128 = 1 << 64;
@@ -49,9 +50,7 @@ impl Rng {
         output: &PyBuffer<T>,
         draw: impl Fn(&mut core::Rng) -> T,
     ) -> PyResult<()> {
-        if output.readonly() {
-            return Err(PyBufferError::new_err("cannot write to read-only buffer"));
-        }
+        writable(output)?;
         let (state, increment) = self.inner.state();
         let values = self.many(output.item_count(), draw)?;
         output.copy_from_slice(py, &values).inspect_err(|_| {

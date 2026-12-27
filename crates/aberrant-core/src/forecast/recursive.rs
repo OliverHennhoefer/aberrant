@@ -1,5 +1,6 @@
 //! Recursive design vectors and inversion of ordinary and seasonal differences.
 
+use crate::NumericError;
 use crate::stats::precise_sum;
 
 /// A temporary forward path for one origin. It contains previous observations
@@ -68,25 +69,51 @@ impl Path {
 }
 
 /// Add the drive and bias before the shared hyperbolic tangent.
-pub fn drive(projected: &mut [f64], inputs: &[f64], biases: &[f64], u: f64) {
+///
+/// # Errors
+/// Reject unequal vector lengths.
+pub fn drive(
+    projected: &mut [f64],
+    inputs: &[f64],
+    biases: &[f64],
+    u: f64,
+) -> Result<(), NumericError> {
+    super::same_width(projected, [inputs, biases])?;
     for ((x, w), b) in projected.iter_mut().zip(inputs).zip(biases) {
         *x = (*x + w * u) + b;
     }
+    Ok(())
 }
 
 /// Blend old and driven state and append the current input and intercept.
-#[must_use]
-pub fn readout(mut state: Vec<f64>, driven: &[f64], leak: f64, u: f64) -> Vec<f64> {
+///
+/// # Errors
+/// Reject unequal vector lengths.
+pub fn readout(
+    mut state: Vec<f64>,
+    driven: &[f64],
+    leak: f64,
+    u: f64,
+) -> Result<Vec<f64>, NumericError> {
+    super::same_width(&state, [driven])?;
     for (x, d) in state.iter_mut().zip(driven) {
         *x = (1. - leak) * *x + leak * d;
     }
     state.extend([u, 1.0]);
-    state
+    Ok(state)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn echo_state_needs_a_complete_row() {
+        let mut row = [2., 4.];
+        assert!(drive(&mut row, &[3.], &[2., 3.], 4.).is_err());
+        assert_eq!(row, [2., 4.]);
+        assert!(readout(row.to_vec(), &[1.], 0.5, 2.).is_err());
+    }
+
     #[test]
     fn second_difference_and_recursive_lags() {
         let mut path = Path::new(

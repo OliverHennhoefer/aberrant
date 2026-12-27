@@ -1,7 +1,7 @@
 //! Per-origin autoregressive designs and reservoir transitions.
 
 #![allow(clippy::needless_pass_by_value, reason = "PyO3 buffer arguments")]
-use crate::buffers::check;
+use crate::buffers::{check, vectors, writable};
 use aberrant_core::forecast::recursive::{self, Path};
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyOverflowError, PyValueError};
@@ -54,13 +54,11 @@ fn echo_drive(
     biases: PyBuffer<f64>,
     u: f64,
 ) -> PyResult<()> {
-    check(
-        projected.dimensions() == 1
-            && projected.shape() == inputs.shape()
-            && inputs.shape() == biases.shape(),
-    )?;
+    check(vectors(&projected, [&inputs, &biases]))?;
+    writable(&projected)?;
     let mut z = projected.to_vec(py)?;
-    recursive::drive(&mut z, &inputs.to_vec(py)?, &biases.to_vec(py)?, u);
+    recursive::drive(&mut z, &inputs.to_vec(py)?, &biases.to_vec(py)?, u)
+        .map_err(crate::numeric_error)?;
     projected.copy_from_slice(py, &z)
 }
 
@@ -73,12 +71,10 @@ fn echo_readout(
     u: f64,
     out: PyBuffer<f64>,
 ) -> PyResult<()> {
-    check(
-        state.dimensions() == 1
-            && state.shape() == driven.shape()
-            && out.shape() == [state.item_count().saturating_add(2)],
-    )?;
-    let next = recursive::readout(state.to_vec(py)?, &driven.to_vec(py)?, leak, u);
+    check(vectors(&state, [&driven]) && out.shape() == [state.item_count().saturating_add(2)])?;
+    writable(&out)?;
+    let next = recursive::readout(state.to_vec(py)?, &driven.to_vec(py)?, leak, u)
+        .map_err(crate::numeric_error)?;
     out.copy_from_slice(py, &next)
 }
 
