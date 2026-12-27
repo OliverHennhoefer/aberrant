@@ -74,10 +74,8 @@ impl Submatrix {
 
     fn copy_from(&mut self, other: &Self) {
         self.total = other.total;
-        self.rows.clear();
-        self.rows.extend_from_slice(&other.rows);
-        self.cols.clear();
-        self.cols.extend_from_slice(&other.cols);
+        self.rows.clone_from(&other.rows);
+        self.cols.clone_from(&other.cols);
     }
 
     fn decay(&mut self, factor: f64) {

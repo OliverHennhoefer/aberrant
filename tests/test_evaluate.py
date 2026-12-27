@@ -350,7 +350,7 @@ def test_missing_optional_dependency_is_actionable_and_disabled_mode_works(monke
 
     monkeypatch.setattr("aberrant.evaluate._metrics.import_module", missing)
     with pytest.raises(MissingOptionalDependencyError, match="eval"):
-        PrequentialEvaluator(NullModel(), metrics=True)
+        PrequentialEvaluator(NullModel(), metrics=True, backend="python")
     result = PrequentialEvaluator(NullModel()).evaluate([({"x": 1.0}, 1)])
     assert result.average_precision is result.roc_auc is None
 

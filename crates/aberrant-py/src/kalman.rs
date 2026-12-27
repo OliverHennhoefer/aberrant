@@ -1,7 +1,7 @@
 //! Buffer boundaries for staged Kalman state and derivative updates.
 
 #![allow(clippy::needless_pass_by_value, reason = "PyO3 extracts owned buffers")]
-use crate::buffers::check;
+use crate::buffers::{check, vectors};
 use aberrant_core::forecast::kalman::{self, Ratios, Tangents};
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyValueError, PyZeroDivisionError};
@@ -29,12 +29,10 @@ fn kalman_ratios(
     out: Pair,
 ) -> PyResult<()> {
     check_shapes(&params, &out)?;
-    check(
-        params.0.dimensions() == 1
-            && params.0.shape() == params.1.shape()
-            && derivatives.0.shape() == params.0.shape()
-            && derivatives.1.shape() == params.0.shape(),
-    )?;
+    check(vectors(
+        &params.0,
+        [&params.1, &derivatives.0, &derivatives.1],
+    ))?;
     if innovation.1 * innovation.2 == 0.0 {
         return Err(PyZeroDivisionError::new_err("float division by zero"));
     }
@@ -67,8 +65,7 @@ fn kalman_tangents(
     check_shapes(&tangents, &out)?;
     check(
         m.dimensions() == 1
-            && d_f.dimensions() == 1
-            && d_error.shape() == [p]
+            && vectors(&d_f, [&d_error])
             && d_m.shape() == [p, d]
             && tangents.0.shape() == [p, d]
             && tangents.1.shape() == [p, d, d],
@@ -99,7 +96,7 @@ fn kalman_correct(
 ) -> PyResult<()> {
     check_shapes(&prior, &out)?;
     let d = m.item_count();
-    check(m.dimensions() == 1 && prior.0.shape() == [d] && prior.1.shape() == [d, d])?;
+    check(vectors(&m, [&prior.0]) && prior.1.shape() == [d, d])?;
     let mut state = prior.0.to_vec(py)?;
     let mut matrix = prior.1.to_vec(py)?;
     kalman::correct(&mut state, &mut matrix, &m.to_vec(py)?, error, f)

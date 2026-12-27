@@ -282,6 +282,13 @@ def test_integer_edges_and_buckets_beyond_machine_ranges(model, params):
         {"src": ids[i % len(ids)], "dst": -ids[-i % len(ids)], "t": t}
         for i, t in enumerate(times)
     ]
+    # A mixed-width MIDAS edge uses a variable-length pair, but one
+    # endpoint still hashes as a signed 64-bit integer.
+    limit = -(2**63)
+    events.extend(
+        {"src": u, "dst": v, "t": times[-1]}
+        for u, v in [(limit, limit - 1), (limit - 1, limit), (127, big), (-129, big)]
+    )
     py = model(**params, seed=31, backend="python")
     rs = model(**params, seed=31, backend="rust")
     for x in events:
