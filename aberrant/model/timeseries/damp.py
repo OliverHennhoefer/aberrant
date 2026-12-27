@@ -294,6 +294,9 @@ class DAMP(BackendSupport, BaseModel):
                 products = np.fft.ifft(np.fft.fft(centered) * np.fft.fft(padded)).real[
                     m - 1 : n
                 ]
+                # Packing longer views avoids a slower strided buffer copy in Rust.
+                if n - m >= 48:
+                    products = products.copy()
                 minimum = self._rust.mass_minimum(products, deviations, query_std, m)
                 if minimum is not None:
                     return float(minimum)

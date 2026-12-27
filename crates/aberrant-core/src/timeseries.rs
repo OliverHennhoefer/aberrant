@@ -7,7 +7,22 @@ pub mod profile;
 use crate::reduction::array_sum;
 
 fn max_abs(data: &[f64]) -> f64 {
-    data.iter().fold(0.0_f64, |largest, x| largest.max(x.abs()))
+    // Independent maxima keep the scan vectorizable. As with f64::max,
+    // a NaN never replaces a finite maximum.
+    let mut peaks = [0.0; 4];
+    let mut groups = data.chunks_exact(peaks.len());
+    for row in &mut groups {
+        for j in 0..peaks.len() {
+            let x = row[j].abs();
+            if x > peaks[j] {
+                peaks[j] = x;
+            }
+        }
+    }
+    peaks
+        .into_iter()
+        .chain(groups.remainder().iter().map(|x| x.abs()))
+        .fold(0., f64::max)
 }
 
 // frexp exponent of the greatest finite magnitude, including subnormals.
@@ -31,7 +46,17 @@ fn pow2(shift: i32) -> f64 {
 // Multiply by an exact power of two, even when the factor alone would
 // underflow or overflow. Leave at least 54 bits for the final downward
 // step so a subnormal result is rounded only once.
-fn scale(mut value: f64, shift: i32) -> f64 {
+#[inline]
+fn scale(value: f64, shift: i32) -> f64 {
+    if (-1022..=1023).contains(&shift) {
+        value * pow2(shift)
+    } else {
+        scale_extreme(value, shift)
+    }
+}
+
+#[cold]
+fn scale_extreme(mut value: f64, shift: i32) -> f64 {
     let mut remaining = shift.clamp(-2200, 2200);
     while remaining > 1023 {
         value *= pow2(1023);
@@ -65,6 +90,20 @@ pub fn center(values: &mut [f64], block: usize) -> Result<(i32, f64), &'static s
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peak_handles_short_windows_and_partial_groups() {
+        for n in 1..16 {
+            let mut values = vec![f64::NAN; n];
+            for i in 0..n {
+                values[i] = -f64::MAX;
+                assert_eq!(max_abs(&values).to_bits(), f64::MAX.to_bits());
+                values[i] = -0.0;
+            }
+            assert_eq!(max_abs(&values).to_bits(), 0);
+        }
+    }
+
     #[test]
     fn exact_power_of_two_rescaling() {
         for (x, e) in [

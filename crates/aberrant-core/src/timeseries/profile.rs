@@ -212,17 +212,15 @@ impl Screen {
 // includes a possible rounding error in each operation. Keep zero at zero.
 fn rescale(lower: f64, upper: f64, exp: i32) -> (f64, f64) {
     fn down(v: f64) -> f64 {
-        if v > 0.0 && v.is_finite() {
-            f64::from_bits(v.to_bits() - 1)
+        if v.is_finite() {
+            f64::from_bits(v.abs().to_bits().saturating_sub(1))
         } else {
             0.0
         }
     }
     fn up(v: f64) -> f64 {
-        if v == 0.0 {
-            f64::from_bits(1)
-        } else if v.is_finite() {
-            f64::from_bits(v.to_bits() + 1)
+        if v.is_finite() {
+            f64::from_bits(v.abs().to_bits() + 1)
         } else {
             f64::INFINITY
         }
@@ -250,6 +248,13 @@ mod tests {
         assert_eq!(history.rows(1, 1).unwrap(), vec![5., 6.]);
         assert!(history.rows(1, 2).is_err());
     }
+
+    #[test]
+    fn joint_bounds_enclose_zero_and_overflow() {
+        assert_eq!(rescale(-0., -0., 0), (0., f64::from_bits(2)));
+        assert_eq!(rescale(1., f64::MAX, 1024), (0., f64::INFINITY));
+    }
+
     #[test]
     fn invalid_fft_products_keep_candidates() {
         let mut series = [1., 2., 3.];

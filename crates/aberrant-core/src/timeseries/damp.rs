@@ -57,24 +57,27 @@ pub fn prepare(
         return Ok(None);
     }
     subtract_mean(&mut series, block);
-    let mut prefix = Vec::with_capacity(n + 1);
+    // Advance the two prefix sums m samples apart. Each sees the same
+    // additions in the same order as cumsum, without storing n pairs.
     let (mut sum, mut energy) = (0.0, 0.0);
-    prefix.push((sum, energy));
+    let (mut prior, mut prior_energy) = (0.0, 0.0);
     let mut deviations = Vec::with_capacity(n - m + 1);
-    for (i, &value) in series.iter().enumerate() {
+    for &value in &series[..m - 1] {
         sum += value;
         energy += value * value;
-        prefix.push((sum, energy));
-        if i + 1 >= m {
-            let (prior, squares) = prefix[i + 1 - m];
-            let mean = (sum - prior) / m as f64;
-            let variance = (energy - squares) / m as f64 - mean * mean;
-            let deviation = variance.max(0.0).sqrt();
-            if deviation <= eps {
-                return Ok(None);
-            }
-            deviations.push(deviation);
+    }
+    for (&value, &leaving) in series[m - 1..].iter().zip(&series) {
+        sum += value;
+        energy += value * value;
+        let mean = (sum - prior) / m as f64;
+        let variance = (energy - prior_energy) / m as f64 - mean * mean;
+        let deviation = variance.max(0.0).sqrt();
+        if deviation <= eps {
+            return Ok(None);
         }
+        deviations.push(deviation);
+        prior += leaving;
+        prior_energy += leaving * leaving;
     }
     query.reverse();
     query.resize(n, 0.0);
@@ -100,20 +103,74 @@ pub fn minimum(
     if products.is_empty() || products.len() != deviations.len() || length < 2 {
         return Err("invalid MASS products");
     }
-    let mut best = f64::INFINITY;
-    for (&dot, &std) in products.iter().zip(deviations) {
-        let normalized = dot / (std * query_std);
-        if !normalized.is_finite() {
+    // Maximize the normalized product before computing the distance. Four
+    // independent maxima let the compiler vectorize the divisions and checks.
+    let mut peaks = [f64::NEG_INFINITY; 4];
+    let mut dots = products.chunks_exact(peaks.len());
+    let mut devs = deviations.chunks_exact(peaks.len());
+    for (xs, ys) in dots.by_ref().zip(devs.by_ref()) {
+        let ratios = [0, 1, 2, 3].map(|i| xs[i] / (ys[i] * query_std));
+        if !ratios.into_iter().all(f64::is_finite) {
             return Ok(None);
         }
-        best = best.min((2.0 * (length as f64 - normalized)).max(0.0));
+        for (best, ratio) in peaks.iter_mut().zip(ratios) {
+            if ratio > *best {
+                *best = ratio;
+            }
+        }
     }
-    Ok(Some(best.sqrt()))
+    let mut best = peaks.into_iter().fold(f64::NEG_INFINITY, f64::max);
+    for (&dot, &std) in dots.remainder().iter().zip(devs.remainder()) {
+        let ratio = dot / (std * query_std);
+        if !ratio.is_finite() {
+            return Ok(None);
+        }
+        best = best.max(ratio);
+    }
+    Ok(Some((2.0 * (length as f64 - best)).max(0.0).sqrt()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rolling_deviations_use_sequential_prefixes() {
+        let series = vec![0.2, 1.3, -0.7, 0.1, 0.3, -2.0, 0.5];
+        for m in 2..=series.len() {
+            let mass = prepare(series.clone(), series[..m].to_vec(), 0., 0)
+                .unwrap()
+                .unwrap();
+            let mut sums = vec![(0., 0.)];
+            for x in mass.series {
+                let (s, e) = sums[sums.len() - 1];
+                sums.push((s + x, e + x * x));
+            }
+            let expected: Vec<_> = sums
+                .windows(m + 1)
+                .map(|p| {
+                    let mean = (p[m].0 - p[0].0) / m as f64;
+                    ((p[m].1 - p[0].1) / m as f64 - mean * mean).sqrt()
+                })
+                .collect();
+            assert_eq!(mass.deviations, expected);
+        }
+    }
+
+    #[test]
+    fn minimum_checks_every_ratio_even_after_finding_zero() {
+        for i in 0..19 {
+            let mut products = [1.; 19];
+            products[i] = 3.;
+            assert_eq!(minimum(&products, &[1.; 19], 1., 5), Ok(Some(2.)));
+            products[0] = 5.;
+            for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                products[i] = invalid;
+                assert_eq!(minimum(&products, &[1.; 19], 1., 5), Ok(None));
+            }
+        }
+    }
+
     #[test]
     fn mass_detects_unreliable_windows() {
         let x = vec![1., 2., 3., 4.];
