@@ -158,6 +158,10 @@ def test_evaluation_helpers_reject_invalid_shapes_and_thresholds():
     out = np.ones(4)
     with pytest.raises(ValueError):
         curves.curve(1, out, out, np.empty(2))
+    precision = np.empty(3)
+    precision.flags.writeable = False
+    with pytest.raises(ValueError):
+        curves.curve(1, out, out, precision)
     np.testing.assert_array_equal(out, np.ones(4))
 
 

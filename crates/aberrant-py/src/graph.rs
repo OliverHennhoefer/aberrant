@@ -7,7 +7,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyInt, PyList};
 
-use crate::aberrant_rs::{encode, float_bytes, floats, required};
+use crate::checkpoint::{encode, float_bytes, floats, required};
 
 pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Midas>()?;
@@ -16,86 +16,61 @@ pub(super) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<StreamSpot>()
 }
 
-enum EdgePayloads {
-    Inline {
-        edge: [u8; 17],
-        src: [u8; 9],
-        dst: [u8; 9],
-    },
-    Heap {
-        edge: Vec<u8>,
-        src: Vec<u8>,
-        dst: Vec<u8>,
-    },
+fn endpoint(tag: u8, value: i64) -> [u8; 9] {
+    let mut bytes = [tag; 9];
+    bytes[1..].copy_from_slice(&value.to_le_bytes());
+    bytes
 }
 
-fn py_int_bytes(value: &Bound<'_, PyInt>) -> PyResult<Vec<u8>> {
-    let bit_len: usize = value.call_method0("bit_length")?.extract()?;
-    let nbytes = bit_len / 8 + 1;
-    let kwargs = PyDict::new(value.py());
-    kwargs.set_item("signed", true)?;
-    value
-        .call_method("to_bytes", (nbytes, "little"), Some(&kwargs))?
-        .extract()
-}
-
-fn tagged_payload(tag_i64: u8, tag_big: u8, raw: Option<i64>, big_bytes: &[u8]) -> Vec<u8> {
-    if let Some(value) = raw {
-        let mut buf = Vec::with_capacity(9);
-        buf.push(tag_i64);
-        buf.extend_from_slice(&value.to_le_bytes());
-        buf
-    } else {
-        let mut buf = Vec::with_capacity(1 + big_bytes.len());
-        buf.push(tag_big);
-        buf.extend_from_slice(big_bytes);
-        buf
+// The common case uses fixed-width stack buffers. For a mixed pair the
+// edge needs two variable-width integers, but each endpoint keeps its own tag.
+fn with_payloads<'py, T>(
+    src: &Bound<'py, PyInt>,
+    dst: &Bound<'py, PyInt>,
+    apply: impl FnOnce([&[u8]; 3]) -> T,
+) -> PyResult<T> {
+    let src_i64 = src.extract::<i64>().ok();
+    let dst_i64 = dst.extract::<i64>().ok();
+    if let (Some(s), Some(d)) = (src_i64, dst_i64) {
+        let source = endpoint(b's', s);
+        let destination = endpoint(b'd', d);
+        let mut edge = [b'e'; 17];
+        edge[1..9].copy_from_slice(&source[1..]);
+        edge[9..].copy_from_slice(&destination[1..]);
+        return Ok(apply([&edge, &source, &destination]));
     }
-}
-
-impl EdgePayloads {
-    fn from_py(src: &Bound<'_, PyInt>, dst: &Bound<'_, PyInt>) -> PyResult<Self> {
-        let src_i64 = src.extract::<i64>().ok();
-        let dst_i64 = dst.extract::<i64>().ok();
-        if let (Some(s), Some(d)) = (src_i64, dst_i64) {
-            let s_bytes = s.to_le_bytes();
-            let d_bytes = d.to_le_bytes();
-            let mut edge = [0u8; 17];
-            edge[0] = b'e';
-            edge[1..9].copy_from_slice(&s_bytes);
-            edge[9..17].copy_from_slice(&d_bytes);
-            let mut src_buf = [0u8; 9];
-            src_buf[0] = b's';
-            src_buf[1..9].copy_from_slice(&s_bytes);
-            let mut dst_buf = [0u8; 9];
-            dst_buf[0] = b'd';
-            dst_buf[1..9].copy_from_slice(&d_bytes);
-            return Ok(Self::Inline {
-                edge,
-                src: src_buf,
-                dst: dst_buf,
-            });
-        }
-        let s_var = py_int_bytes(src)?;
-        let d_var = py_int_bytes(dst)?;
-        let mut edge = Vec::with_capacity(1 + 20 + 1 + s_var.len() + d_var.len());
-        edge.push(b'E');
-        let _ = write!(edge, "{}:", s_var.len());
-        edge.extend_from_slice(&s_var);
-        edge.extend_from_slice(&d_var);
-        Ok(Self::Heap {
-            edge,
-            src: tagged_payload(b's', b'S', src_i64, &s_var),
-            dst: tagged_payload(b'd', b'D', dst_i64, &d_var),
-        })
-    }
-
-    fn as_slices(&self) -> [&[u8]; 3] {
-        match self {
-            Self::Inline { edge, src, dst } => [edge, src, dst],
-            Self::Heap { edge, src, dst } => [edge, src, dst],
-        }
-    }
+    let py = src.py();
+    let kwargs = PyDict::new(py);
+    kwargs.set_item(pyo3::intern!(py, "signed"), true)?;
+    let variable = |value: &Bound<'py, PyInt>| -> PyResult<Bound<'py, PyBytes>> {
+        let bits: usize = value
+            .call_method0(pyo3::intern!(py, "bit_length"))?
+            .extract()?;
+        let result = value.call_method(
+            pyo3::intern!(py, "to_bytes"),
+            (bits / 8 + 1, pyo3::intern!(py, "little")),
+            Some(&kwargs),
+        )?;
+        // An int subclass can return another sequence of bytes.
+        result
+            .cast_into_exact()
+            .or_else(|other| Ok(PyBytes::new(py, &other.into_inner().extract::<Vec<u8>>()?)))
+    };
+    let (a, b) = (variable(src)?, variable(dst)?);
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let mut edge = Vec::with_capacity(22 + a.len() + b.len());
+    write!(edge, "E{}:", a.len())?;
+    edge.extend_from_slice(a);
+    edge.extend_from_slice(b);
+    let tagged = |tag: u8, small, bytes: &[u8]| match small {
+        Some(value) => endpoint(tag, value).to_vec(),
+        None => [&[tag.to_ascii_uppercase()][..], bytes].concat(),
+    };
+    Ok(apply([
+        &edge,
+        &tagged(b's', src_i64, a),
+        &tagged(b'd', dst_i64, b),
+    ]))
 }
 
 #[pyclass(module = "aberrant_rs", name = "MIDAS")]
@@ -131,9 +106,7 @@ impl Midas {
         dst: &Bound<'_, PyInt>,
         rollover: bool,
     ) -> PyResult<()> {
-        let payloads = EdgePayloads::from_py(src, dst)?;
-        self.inner.learn(payloads.as_slices(), rollover);
-        Ok(())
+        with_payloads(src, dst, |payloads| self.inner.learn(payloads, rollover))
     }
 
     fn score_edge(
@@ -144,12 +117,13 @@ impl Midas {
         index: f64,
         elapsed: f64,
     ) -> PyResult<f64> {
-        let payloads = EdgePayloads::from_py(src, dst)?;
-        Ok(self.inner.score(
-            payloads.as_slices(),
-            rollover,
-            midas::TimeIndex::Ordinary { index, elapsed },
-        ))
+        with_payloads(src, dst, |payloads| {
+            self.inner.score(
+                payloads,
+                rollover,
+                midas::TimeIndex::Ordinary { index, elapsed },
+            )
+        })
     }
 
     fn score_long_gap(
@@ -160,12 +134,13 @@ impl Midas {
         inverse: f64,
         log_index: f64,
     ) -> PyResult<f64> {
-        let payloads = EdgePayloads::from_py(src, dst)?;
-        Ok(self.inner.score(
-            payloads.as_slices(),
-            rollover,
-            midas::TimeIndex::Large { inverse, log_index },
-        ))
+        with_payloads(src, dst, |payloads| {
+            self.inner.score(
+                payloads,
+                rollover,
+                midas::TimeIndex::Large { inverse, log_index },
+            )
+        })
     }
 
     fn export_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {

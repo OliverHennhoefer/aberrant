@@ -4,11 +4,18 @@
 //! Python. In particular, the two stages of the Joseph update are separated
 //! by one matrix-vector product.
 
+use crate::NumericError;
+
 /// Subtract the center and divide by the fixed warm-up spread.
-pub fn standardize(values: &mut [f64], center: &[f64], spread: &[f64]) {
+///
+/// # Errors
+/// Reject unequal vector lengths.
+pub fn standardize(values: &mut [f64], center: &[f64], spread: &[f64]) -> Result<(), NumericError> {
+    super::same_width(values, [center, spread])?;
     for ((x, m), d) in values.iter_mut().zip(center).zip(spread) {
         *x = (*x - m) / d;
     }
+    Ok(())
 }
 
 /// First rank-one subtraction in a Joseph update.
@@ -55,6 +62,9 @@ pub fn finish(
 }
 
 /// Passive-aggressive II update including the intercept.
+///
+/// # Errors
+/// Reject unequal vector lengths.
 pub fn passive(
     weights: &mut [f64],
     design: &[f64],
@@ -62,16 +72,21 @@ pub fn passive(
     norm_squared: f64,
     epsilon: f64,
     cap: f64,
-) {
+) -> Result<(), NumericError> {
+    super::same_width(weights, [design])?;
     let loss = (error.abs() - epsilon).max(0.0);
     let step = (loss / (norm_squared + 1.0 / (2.0 * cap))).copysign(error);
     for (w, x) in weights.iter_mut().zip(design) {
         *w += step * x;
     }
+    Ok(())
 }
 
 /// One adaptive Huber gradient step. The final parameter is the intercept
 /// and is exempt from the squared-weight penalty.
+///
+/// # Errors
+/// Reject unequal vector lengths.
 pub fn sgd(
     weights: &mut [f64],
     squares: &mut [f64],
@@ -80,7 +95,8 @@ pub fn sgd(
     rate: f64,
     huber: f64,
     l2: f64,
-) {
+) -> Result<(), NumericError> {
+    super::same_width(weights, [squares, design])?;
     let slope = huber.min(error).max(-huber);
     let n = weights.len();
     for (i, ((w, s), &x)) in weights.iter_mut().zip(squares).zip(design).enumerate() {
@@ -92,6 +108,7 @@ pub fn sgd(
         let step = rate / (if *s > 0.0 { *s } else { 1.0 }).sqrt();
         *w -= step * gradient;
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -106,10 +123,21 @@ mod tests {
         assert!(finish(&mut matrix, &[1.], &[], 1.).is_err());
     }
     #[test]
+    fn mismatches_never_change_a_prefix() {
+        let mut row = [2., 4.];
+        let mut squares = [1., 2.];
+        assert!(standardize(&mut row, &[1., 0.], &[2.]).is_err());
+        assert!(passive(&mut row, &[1.], 2., 1., 0., 1.).is_err());
+        assert!(sgd(&mut row, &mut squares, &[1., 2., 3.], 1., 1., 1., 1.).is_err());
+        assert_eq!(row, [2., 4.]);
+        assert_eq!(squares, [1., 2.]);
+    }
+
+    #[test]
     fn l2_does_not_change_intercept() {
         let mut w = [2., 4.];
         let mut s = [0., 0.];
-        sgd(&mut w, &mut s, &[2., 1.], 0., 0.25, 1.35, 1.);
+        sgd(&mut w, &mut s, &[2., 1.], 0., 0.25, 1.35, 1.).unwrap();
         assert_eq!(w, [1.75, 4.]);
         assert_eq!(s, [4., 0.]);
     }

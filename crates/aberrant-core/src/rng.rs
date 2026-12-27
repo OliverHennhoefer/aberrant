@@ -192,10 +192,12 @@ impl Rng {
     #[inline]
     pub fn below(&mut self, n: u64) -> u64 {
         assert!(n > 0, "below needs n > 0");
-        let threshold = n.wrapping_neg() % n;
         loop {
             let product = (self.next_u64() as u128) * (n as u128);
-            if (product as u64) >= threshold {
+            // The threshold is below n. Skip the division for small spans,
+            // where the extra low-word comparison is predictable.
+            let low = product as u64;
+            if (u32::try_from(n).is_ok() && low >= n) || low >= n.wrapping_neg() % n {
                 return (product >> 64) as u64;
             }
         }
@@ -220,29 +222,43 @@ impl Rng {
     ///
     /// # Panics
     ///
-    /// If `size > n`.
+    /// If `size > n` or the shuffle cannot be allocated.
     pub fn sample(&mut self, n: u64, size: usize) -> Vec<u64> {
-        assert!(size as u128 <= n as u128, "sample needs size <= n");
-        if n <= 4 * size as u64 {
-            let mut positions: Vec<u64> = (0..n).collect();
+        self.try_sample(n, size)
+            .expect("sample needs size <= n and available storage")
+    }
+
+    /// Fallible [`Self::sample`]. Check the size and reserve both collections
+    /// before the first draw so errors never consume part of the stream.
+    pub fn try_sample(&mut self, n: u64, size: usize) -> Option<Vec<u64>> {
+        if size as u128 > n as u128 {
+            return None;
+        }
+        let dense = size > 1 && n <= size.saturating_mul(4) as u64;
+        let mut positions = Vec::new();
+        positions
+            .try_reserve_exact(if dense { n as usize } else { size })
+            .ok()?;
+        if size == 1 {
+            positions.push(self.below(n));
+        } else if dense {
+            positions.extend(0..n);
             for i in 0..size {
                 let j = i + self.below(n - i as u64) as usize;
                 positions.swap(i, j);
             }
             positions.truncate(size);
-            return positions;
-        }
-        // Only the touched positions are stored, so n can be huge.
-        let mut moved: HashMap<u64, u64> = HashMap::with_capacity(2 * size);
-        (0..size as u64)
-            .map(|i| {
+        } else {
+            // One insertion per draw. The previous occupant is the selected item.
+            let mut moved = HashMap::new();
+            moved.try_reserve(size).ok()?;
+            for i in 0..size as u64 {
                 let j = i + self.below(n - i);
-                let picked = moved.get(&j).copied().unwrap_or(j);
                 let displaced = moved.get(&i).copied().unwrap_or(i);
-                moved.insert(j, displaced);
-                picked
-            })
-            .collect()
+                positions.push(moved.insert(j, displaced).unwrap_or(j));
+            }
+        }
+        Some(positions)
     }
 
     /// Box-Muller on two uniforms `u1, u2`, keeping
@@ -408,6 +424,26 @@ mod tests {
     }
 
     #[test]
+    fn failed_sample_does_not_consume_draws() {
+        let mut rng = Rng::new(3);
+        let before = rng.state();
+        assert_eq!(rng.try_sample(0, 0), Some(Vec::new()));
+        assert!(rng.try_sample(2, 3).is_none());
+        assert!(rng.try_sample(u64::MAX, usize::MAX).is_none());
+        assert_eq!(rng.state(), before);
+    }
+
+    #[test]
+    fn one_sample_draws_even_from_a_singleton() {
+        let mut sample = Rng::new(67);
+        let mut expected = sample.clone();
+        for n in [1, 4, 5, (1 << 63) + 1, u64::MAX] {
+            assert_eq!(sample.sample(n, 1), [expected.below(n)]);
+            assert_eq!(sample.state(), expected.state());
+        }
+    }
+
+    #[test]
     fn dense_and_sparse_sampling_agree() {
         // The dense path stores every position, the sparse one only the
         // touched ones; both run the same shuffle.
@@ -419,7 +455,9 @@ mod tests {
                 positions.swap(i, j);
             }
             positions.truncate(size);
-            assert_eq!(Rng::new(n).sample(n, size), positions, "n={n} size={size}");
+            let mut sampled = Rng::new(n);
+            assert_eq!(sampled.sample(n, size), positions, "n={n} size={size}");
+            assert_eq!(sampled.state(), dense.state());
         }
     }
 
