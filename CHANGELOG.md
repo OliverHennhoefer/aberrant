@@ -114,6 +114,9 @@ Semantic Versioning.
 - `AnoEdgeL`, `ISCONNA` and `MIDAS` convert NumPy scalar decay factors to
   Python floats so score previews use the same precision as the sketch
   updates on both backends.
+- Reuse the nearest active observers when Rust `SDOStream` learns a
+  point it just scored. Integer ages reuse decay factors without changing
+  the order of tied observers or the checkpoint format.
 - `StreamSpot` sums squared distances in the same pairwise order on every
   backend. This can change ties for wide sketches on NumPy 2.2.
 - **Breaking for seeded results:** every seeded draw now comes from one
