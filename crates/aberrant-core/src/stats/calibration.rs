@@ -75,14 +75,28 @@ impl Calibration {
         self.0.ordered()
     }
 
+    /// Whether the calibration window has no scores.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.ordered().is_empty()
+    }
+
+    /// Number of scores currently in the calibration window.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.ordered().len()
+    }
+
+    /// Tail of the history in arrival order without allocating.
+    pub fn recent_iter(&self, n: usize) -> impl ExactSizeIterator<Item = f64> + '_ {
+        let values = self.0.recent();
+        values.range(values.len().saturating_sub(n)..).copied()
+    }
+
     /// Tail of the history in arrival order.
     #[must_use]
     pub fn recent(&self, n: usize) -> Vec<f64> {
-        let values = self.0.recent();
-        values
-            .range(values.len().saturating_sub(n)..)
-            .copied()
-            .collect()
+        self.recent_iter(n).collect()
     }
 
     /// Either the spread or the maximum absolute score over the last n arrivals.
@@ -333,5 +347,24 @@ mod tests {
         assert_eq!(h.quantile(&[1.; 4], 0.5).unwrap(), 2.);
         assert!(h.quantile(&[1.; 3], 0.5).is_err());
         assert!(h.push(f64::NAN).is_err());
+    }
+
+    #[test]
+    fn recent_iter_and_len_track_window() {
+        let mut h = Calibration::new(2, 4).unwrap();
+        assert!(h.is_empty());
+        assert_eq!(h.len(), 0);
+        assert_eq!(h.recent_iter(3).len(), 0);
+        assert_eq!(h.recent_iter(3).collect::<Vec<_>>(), Vec::<f64>::new());
+        for v in [1., 2., 3., 4., 5.] {
+            h.push(v, v).unwrap();
+        }
+        assert!(!h.is_empty());
+        assert_eq!(h.len(), 2);
+        let tail = h.recent_iter(3);
+        assert_eq!(tail.len(), 3);
+        assert_eq!(tail.collect::<Vec<_>>(), [3., 4., 5.]);
+        assert_eq!(h.recent_iter(0).collect::<Vec<_>>(), Vec::<f64>::new());
+        assert_eq!(h.recent_iter(10).collect::<Vec<_>>(), [1., 2., 3., 4., 5.]);
     }
 }

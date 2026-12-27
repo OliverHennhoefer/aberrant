@@ -1,7 +1,7 @@
 //! Bounded histories and the native steps on either side of the FFT.
 
 #![allow(clippy::needless_pass_by_value, reason = "PyO3 extracts owned buffers")]
-use crate::buffers::check;
+use crate::buffers::{check, vectors};
 use aberrant_core::timeseries::{
     self, damp,
     profile::{self, Query, Screen},
@@ -44,7 +44,7 @@ fn profile_center(
     out: PyBuffer<f64>,
     block: usize,
 ) -> PyResult<(i32, f64)> {
-    check(values.dimensions() == 1 && values.shape() == out.shape())?;
+    check(vectors(&values, [&out]))?;
     let mut row = values.to_vec(py)?;
     let result = timeseries::center(&mut row, block).map_err(PyValueError::new_err)?;
     out.copy_from_slice(py, &row)?;
@@ -64,10 +64,8 @@ fn profile_transform(
     out: Pair,
 ) -> PyResult<(i32, usize, f64, f64)> {
     check(
-        series.dimensions() == 1
-            && query.dimensions() == 1
-            && series.shape() == out.0.shape()
-            && query.shape() == out.1.shape()
+        vectors(&series, [&out.0])
+            && vectors(&query, [&out.1])
             && !out.0.readonly()
             && !out.1.readonly(),
     )?;
@@ -97,10 +95,8 @@ fn profile_bounds(
     let (centered, stats, products) = inputs;
     check(
         centered.dimensions() == 1
-            && products.dimensions() == 1
+            && vectors(&products, [&out.0, &out.1])
             && stats.shape() == [products.item_count(), 3]
-            && products.shape() == out.0.shape()
-            && products.shape() == out.1.shape()
             && !out.0.readonly()
             && !out.1.readonly(),
     )?;
@@ -140,12 +136,10 @@ fn mass_prepare(
 ) -> PyResult<Option<f64>> {
     let (centered, padded, std) = out;
     check(
-        series.dimensions() == 1
+        vectors(&series, [&centered, &padded])
             && query.dimensions() == 1
             && query.item_count() >= 2
             && series.item_count() >= query.item_count()
-            && series.shape() == centered.shape()
-            && series.shape() == padded.shape()
             && std.shape() == [series.item_count() - query.item_count() + 1]
             && !centered.readonly()
             && !padded.readonly()
@@ -170,7 +164,7 @@ fn mass_minimum(
     query_std: f64,
     length: usize,
 ) -> PyResult<Option<f64>> {
-    check(products.dimensions() == 1 && std.shape() == products.shape())?;
+    check(vectors(&products, [&std]))?;
     damp::minimum(&products.to_vec(py)?, &std.to_vec(py)?, query_std, length)
         .map_err(PyValueError::new_err)
 }

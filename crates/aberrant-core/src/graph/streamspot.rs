@@ -1,9 +1,11 @@
 //! Signed edge-shingle sketches with online Euclidean centroids.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use crate::blake2b::KeyedHash;
 use crate::distance::squared_distance;
+use crate::reduction::indexed_sum;
 use crate::rng::Rng;
 
 /// One graph's learned state.
@@ -79,30 +81,45 @@ impl StreamSpot {
         self.graphs.len()
     }
 
-    fn shingle(&self, graph: Option<&Graph>, token: &[u8]) -> Option<(usize, f64)> {
-        let mut payload = Vec::new();
-        let data = if self.shingle_size == 1 {
-            token
+    fn shingle_parts(
+        index_hash: &KeyedHash,
+        sign_hash: &KeyedHash,
+        dim: usize,
+        shingle_size: usize,
+        graph: Option<&Graph>,
+        token: &[u8],
+    ) -> Option<(usize, f64)> {
+        let (index_bits, sign_bits) = if shingle_size == 1 {
+            (index_hash.hash(token), sign_hash.hash(token))
         } else {
             let tail = &graph?.tail;
-            if tail.len() < self.shingle_size - 1 {
+            if tail.len() < shingle_size - 1 {
                 return None;
             }
-            payload.reserve((token.len() + 1) * self.shingle_size);
-            for part in tail {
-                payload.extend_from_slice(part);
-                payload.push(0x1f);
-            }
-            payload.extend_from_slice(token);
-            &payload
+            let chunks = || {
+                tail.iter()
+                    .flat_map(|part| [part.as_slice(), &[0x1f][..]])
+                    .chain(std::iter::once(token))
+            };
+            (
+                index_hash.hash_chunks(chunks()),
+                sign_hash.hash_chunks(chunks()),
+            )
         };
-        let index = (self.index_hash.hash(data) % self.dim as u64) as usize;
-        let sign = if self.sign_hash.hash(data) & 1 == 0 {
-            1.0
-        } else {
-            -1.0
-        };
+        let index = (index_bits % dim as u64) as usize;
+        let sign = if sign_bits & 1 == 0 { 1.0 } else { -1.0 };
         Some((index, sign))
+    }
+
+    fn shingle(&self, graph: Option<&Graph>, token: &[u8]) -> Option<(usize, f64)> {
+        Self::shingle_parts(
+            &self.index_hash,
+            &self.sign_hash,
+            self.dim,
+            self.shingle_size,
+            graph,
+            token,
+        )
     }
 
     fn nearest(centers: &[f64], sketch: &[f64]) -> (usize, f64) {
@@ -119,18 +136,101 @@ impl StreamSpot {
         best
     }
 
+    fn squared_distance_with_override(
+        center: &[f64],
+        sketch: &[f64],
+        ov_idx: usize,
+        sign: f64,
+    ) -> f64 {
+        let n = center.len();
+        if n > 128 {
+            let mid = (n / 2) & !7;
+            return if ov_idx < mid {
+                Self::squared_distance_with_override(&center[..mid], &sketch[..mid], ov_idx, sign)
+                    + squared_distance(&center[mid..], &sketch[mid..], 0)
+            } else {
+                squared_distance(&center[..mid], &sketch[..mid], 0)
+                    + Self::squared_distance_with_override(
+                        &center[mid..],
+                        &sketch[mid..],
+                        ov_idx - mid,
+                        sign,
+                    )
+            };
+        }
+        indexed_sum(n, 0, |i| {
+            let val = if i == ov_idx {
+                sketch[i] + sign
+            } else {
+                sketch[i]
+            };
+            let d = center[i] - val;
+            d * d
+        })
+    }
+
+    fn nearest_with_override(
+        centers: &[f64],
+        dim: usize,
+        sketch: Option<&[f64]>,
+        override_entry: Option<(usize, f64)>,
+    ) -> (usize, f64) {
+        let mut best = (0, f64::INFINITY);
+        match (sketch, override_entry) {
+            (Some(sketch), None) => return Self::nearest(centers, sketch),
+            (Some(sketch), Some((ov_idx, sign))) => {
+                for (index, center) in centers.chunks_exact(dim).enumerate() {
+                    let distance =
+                        Self::squared_distance_with_override(center, sketch, ov_idx, sign);
+                    if distance < best.1 {
+                        best = (index, distance);
+                    }
+                }
+            }
+            (None, None) => {
+                for (index, center) in centers.chunks_exact(dim).enumerate() {
+                    let distance = indexed_sum(dim, 0, |i| {
+                        let d = center[i] - 0.0;
+                        d * d
+                    });
+                    if distance < best.1 {
+                        best = (index, distance);
+                    }
+                }
+            }
+            (None, Some((ov_idx, sign))) => {
+                for (index, center) in centers.chunks_exact(dim).enumerate() {
+                    let distance = indexed_sum(dim, 0, |i| {
+                        let val = if i == ov_idx { sign } else { 0.0 };
+                        let d = center[i] - val;
+                        d * d
+                    });
+                    if distance < best.1 {
+                        best = (index, distance);
+                    }
+                }
+            }
+        }
+        if !best.1.is_finite() {
+            best.1 = 0.0;
+        }
+        best
+    }
+
     /// Score a tagged edge token without allocating a graph or touching
     /// its eviction order. The caller handles the active-graph warm-up.
     #[must_use]
     pub fn score(&self, graph_id: f64, token: &[u8]) -> f64 {
         let graph = self.graphs.get(&key(graph_id));
-        let mut sketch = graph.map_or_else(|| vec![0.0; self.dim], |g| g.sketch.clone());
-        let mut novelty = 0.0;
-        if let Some((index, sign)) = self.shingle(graph, token) {
-            novelty = 1.0 / ((sketch[index] * sign).max(0.0) + 1.0);
-            sketch[index] += sign;
-        }
-        let distance = Self::nearest(&self.centers, &sketch).1.sqrt();
+        let update = self.shingle(graph, token);
+        let sketch = graph.map(|g| g.sketch.as_slice());
+        let novelty = update.map_or(0.0, |(index, sign)| {
+            let current = sketch.map_or(0.0, |s| s[index]);
+            1.0 / ((current * sign).max(0.0) + 1.0)
+        });
+        let distance = Self::nearest_with_override(&self.centers, self.dim, sketch, update)
+            .1
+            .sqrt();
         distance / (1.0 + distance) + novelty
     }
 
@@ -152,24 +252,41 @@ impl StreamSpot {
                 self.order.len()
             }
         };
-        let update = self.shingle(self.graphs.get(&id), token);
-        let graph = self.graphs.entry(id).or_insert_with(|| Graph {
-            id: graph_id,
-            last_seen: seen,
-            sketch: vec![0.0; self.dim],
-            tail: VecDeque::new(),
-        });
-        self.order.remove(&graph.last_seen);
-        graph.last_seen = seen;
+        let graph = match self.graphs.entry(id) {
+            Entry::Occupied(occ) => {
+                let g = occ.into_mut();
+                self.order.remove(&g.last_seen);
+                g.last_seen = seen;
+                g
+            }
+            Entry::Vacant(vac) => vac.insert(Graph {
+                id: graph_id,
+                last_seen: seen,
+                sketch: vec![0.0; self.dim],
+                tail: VecDeque::new(),
+            }),
+        };
         self.order.insert(seen, id);
+        let update = Self::shingle_parts(
+            &self.index_hash,
+            &self.sign_hash,
+            self.dim,
+            self.shingle_size,
+            Some(graph),
+            token,
+        );
         if let Some((index, sign)) = update {
             graph.sketch[index] += sign;
         }
         if self.shingle_size > 1 {
-            if graph.tail.len() == self.shingle_size - 1 {
-                graph.tail.pop_front();
-            }
-            graph.tail.push_back(token.to_vec());
+            let mut buf = if graph.tail.len() == self.shingle_size - 1 {
+                graph.tail.pop_front().unwrap_or_default()
+            } else {
+                Vec::with_capacity(token.len())
+            };
+            buf.clear();
+            buf.extend_from_slice(token);
+            graph.tail.push_back(buf);
         }
         if self.counts.len() < self.n_clusters {
             self.centers.extend_from_slice(&graph.sketch);

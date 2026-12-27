@@ -5,7 +5,7 @@
 //! histograms, optional multiplicative count decay, and additive per-feature
 //! attribution matching Python.
 
-use crate::reduction::map_sum;
+use crate::reduction::{indexed_sum, map_sum};
 use crate::rng::Rng;
 use std::fmt;
 
@@ -403,8 +403,20 @@ impl Loda {
     ///
     /// Returns [`LodaError`] if `values` is empty, non-finite, or mismatched in width.
     pub fn score(&self, values: &[f64]) -> Result<f64, LodaError> {
-        let probabilities: Vec<_> = self.bin_probabilities(values)?.collect();
-        Ok(map_sum(&probabilities, 0, |p| -p.ln()) / self.n_projections as f64)
+        self.validate_values(values)?;
+        if !self.ready {
+            return Ok(0.0);
+        }
+        let pseudo = self.pseudocount;
+        let nb = self.n_bins;
+        let pseudo_bins = pseudo * nb as f64;
+        let total = indexed_sum(self.sparse_rows.len(), 0, |p| {
+            let b = self.bin_index(p, self.sparse_rows[p].project(values));
+            let count = self.bin_counts[p * nb + b];
+            let prob = (count + pseudo) / (self.bin_totals[p] + pseudo_bins);
+            -prob.ln()
+        });
+        Ok(total / self.n_projections as f64)
     }
 
     /// Per-projection bin probabilities, empty before fitting. The host can

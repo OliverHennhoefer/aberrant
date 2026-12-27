@@ -181,7 +181,7 @@ class _OnlineTailDetector(BackendSupport, BaseModel):
         event = self._boundary.preview(x)
         if self._primary is None or not self.readiness.ready:
             return 0.0
-        score, _ = self._evaluate(event.features.values)
+        score, _ = self._evaluate(event.features.values, need_terms=False)
         return score
 
     def attribute_one(self, x: dict[str, float]) -> dict[str, float]:
@@ -195,33 +195,39 @@ class _OnlineTailDetector(BackendSupport, BaseModel):
         names = event.features.names
         if self._primary is None or not self.readiness.ready:
             return dict.fromkeys(names, 0.0)
-        _, terms = self._evaluate(event.features.values)
+        _, terms = self._evaluate(event.features.values, need_terms=True)
+        assert terms is not None
         return dict(zip(names, terms.tolist(), strict=True))
 
-    def _evaluate(self, vector: np.ndarray) -> tuple[float, np.ndarray]:
+    def _evaluate(
+        self, vector: np.ndarray, *, need_terms: bool
+    ) -> tuple[float, np.ndarray | None]:
         assert self._primary is not None
-        score, terms = self._aggregate(self._primary, vector)
+        score, terms = self._aggregate(self._primary, vector, need_terms=need_terms)
         history = self._history
         if history is not None and self._history_samples_seen >= self.warm_up:
             # ESOD flags a point only when it is an outlier against both the
             # recent window and the long-run history; as a single score that
             # is the smaller of the two.
-            history_score, history_terms = self._aggregate(history, vector)
+            history_score, history_terms = self._aggregate(
+                history, vector, need_terms=need_terms
+            )
             if history_score < score:
                 return history_score, history_terms
         return score, terms
 
     def _aggregate(
-        self, reference: _BaseReference, vector: np.ndarray
-    ) -> tuple[float, np.ndarray]:
+        self, reference: _BaseReference, vector: np.ndarray, *, need_terms: bool
+    ) -> tuple[float, np.ndarray | None]:
         log_left, log_right = reference.tail_log_probabilities(vector)
         signs = reference.skew_signs(vector)
         if self._rust is not None:
             mode = "paper" if self.aggregation == "paper" else self._pyod_variant
-            score, terms = self._rust.aggregate_tails(
-                log_left, log_right, signs, mode, reduction_block()
+            terms_out = reference._buf_terms if need_terms else None
+            score = self._rust.aggregate_tails(
+                log_left, log_right, signs, mode, reduction_block(), terms_out
             )
-            return float(score), np.asarray(terms)
+            return score, terms_out
         left = -log_left
         right = -log_right
 

@@ -412,8 +412,7 @@ impl RSHash {
                     ..(member * n_hashes + table + 1) * sub_size];
                 let mut acc = i128::from(self.hash_b[member * n_hashes + table]);
                 for j in 0..sub_size {
-                    let prod = (a_row[j] * residues[j]).rem_euclid(HASH_MODULUS);
-                    acc += i128::from(prod);
+                    acc += i128::from(a_row[j]) * i128::from(residues[j]);
                 }
                 let hashed = acc.rem_euclid(i128::from(HASH_MODULUS)) as usize;
                 buckets.push(hashed % width);
@@ -551,6 +550,78 @@ impl RSHash {
         }
     }
 
+    fn validate_initialized_state(
+        &self,
+        state: &RSHashState,
+        dim: usize,
+        sub_size: usize,
+    ) -> Result<(), RSHashError> {
+        let invalid = RSHashError::InvalidState;
+        let expected_sub_size = self
+            .subspace_size
+            .unwrap_or_else(|| ((dim as f64).sqrt().ceil() as usize).max(1));
+        if dim == 0 || sub_size == 0 || sub_size > dim || sub_size != expected_sub_size {
+            return Err(invalid("dim or resolved_subspace_size out of range"));
+        }
+        let mh = self
+            .n_members
+            .checked_mul(self.n_hashes)
+            .ok_or(invalid("hash array length overflows"))?;
+        let ms = self
+            .n_members
+            .checked_mul(sub_size)
+            .ok_or(invalid("subspace array length overflows"))?;
+        let mhs = mh
+            .checked_mul(sub_size)
+            .ok_or(invalid("hash_a array length overflows"))?;
+        let mhw = mh
+            .checked_mul(self.sketch_width)
+            .ok_or(invalid("counts array length overflows"))?;
+        if state.subspace_indices.len() != ms
+            || state.subspace_shifts.len() != ms
+            || state.hash_a.len() != mhs
+            || state.hash_b.len() != mh
+            || state.counts.len() != mhw
+        {
+            return Err(invalid("hash or count array lengths mismatch"));
+        }
+        if state
+            .subspace_indices
+            .iter()
+            .any(|&idx| idx < 0 || (idx as usize) >= dim)
+        {
+            return Err(invalid("subspace index out of feature range"));
+        }
+        if state
+            .hash_a
+            .iter()
+            .any(|&a| !(1..HASH_MODULUS).contains(&a))
+            || state
+                .hash_b
+                .iter()
+                .any(|&b| !(0..HASH_MODULUS).contains(&b))
+        {
+            return Err(invalid("hash parameters out of range"));
+        }
+        if !state.subspace_shifts.iter().all(|v| v.is_finite())
+            || !state.counts.iter().all(|v| v.is_finite() && *v >= 0.0)
+        {
+            return Err(invalid("shifts or counts contain invalid values"));
+        }
+        let stats_valid = if state.n_stats == 0 {
+            state.mean.is_empty() && state.m2.is_empty()
+        } else {
+            state.mean.len() == dim
+                && state.m2.len() == dim
+                && state.mean.iter().all(|v| v.is_finite())
+                && state.m2.iter().all(|v| v.is_finite() && *v >= 0.0)
+        };
+        if !stats_valid {
+            return Err(invalid("running stats mismatch"));
+        }
+        Ok(())
+    }
+
     /// Replace learned state with one from [`Self::export`] or Python.
     ///
     /// # Errors
@@ -572,6 +643,9 @@ impl RSHash {
                 if state.samples_seen != 0
                     || state.n_stats != 0
                     || !state.subspace_indices.is_empty()
+                    || !state.subspace_shifts.is_empty()
+                    || !state.hash_a.is_empty()
+                    || !state.hash_b.is_empty()
                     || !state.counts.is_empty()
                     || !state.mean.is_empty()
                     || !state.m2.is_empty()
@@ -585,44 +659,7 @@ impl RSHash {
                 Ok(())
             }
             (Some(dim), Some(sub_size)) => {
-                let n_members = self.n_members;
-                let n_hashes = self.n_hashes;
-                let width = self.sketch_width;
-                if dim == 0 || sub_size == 0 || sub_size > dim {
-                    return Err(invalid("dim or resolved_subspace_size out of range"));
-                }
-                if state.subspace_indices.len() != n_members * sub_size
-                    || state.subspace_shifts.len() != n_members * sub_size
-                    || state.hash_a.len() != n_members * n_hashes * sub_size
-                    || state.hash_b.len() != n_members * n_hashes
-                    || state.counts.len() != n_members * n_hashes * width
-                {
-                    return Err(invalid("hash or count array lengths mismatch"));
-                }
-                if state
-                    .subspace_indices
-                    .iter()
-                    .any(|&idx| idx < 0 || (idx as usize) >= dim)
-                {
-                    return Err(invalid("subspace index out of feature range"));
-                }
-                if !state.subspace_shifts.iter().all(|v| v.is_finite())
-                    || !state.counts.iter().all(|v| v.is_finite() && *v >= 0.0)
-                {
-                    return Err(invalid("shifts or counts contain invalid values"));
-                }
-                let stats_valid = if state.n_stats == 0 {
-                    state.mean.is_empty() && state.m2.is_empty()
-                } else {
-                    state.mean.len() == dim
-                        && state.m2.len() == dim
-                        && state.mean.iter().all(|v| v.is_finite())
-                        && state.m2.iter().all(|v| v.is_finite() && *v >= 0.0)
-                };
-                if !stats_valid {
-                    return Err(invalid("running stats mismatch"));
-                }
-
+                self.validate_initialized_state(state, dim, sub_size)?;
                 self.dim = Some(dim);
                 self.resolved_subspace_size = Some(sub_size);
                 self.rng.set_state(state.rng.0, state.rng.1);
@@ -725,5 +762,110 @@ mod tests {
         };
         assert!(m.import(&bad).is_err());
         assert_eq!(m.n_samples_seen(), 0);
+    }
+
+    #[test]
+    fn hardened_import_and_dot_product_parity() {
+        let mut m = RSHash::new(4, 2, 16, Some(2), 1.0, 0.01, 4, 7).unwrap();
+        let uninit = m.export();
+
+        // Uninitialized non-empty arrays must be rejected.
+        let mut bad_shifts = uninit.clone();
+        bad_shifts.subspace_shifts = vec![0.0];
+        assert!(matches!(
+            m.import(&bad_shifts),
+            Err(RSHashError::InvalidState(_))
+        ));
+        let mut bad_a = uninit.clone();
+        bad_a.hash_a = vec![1];
+        assert!(matches!(
+            m.import(&bad_a),
+            Err(RSHashError::InvalidState(_))
+        ));
+        let mut bad_b = uninit;
+        bad_b.hash_b = vec![0];
+        assert!(matches!(
+            m.import(&bad_b),
+            Err(RSHashError::InvalidState(_))
+        ));
+
+        let valid = RSHashState {
+            dim: Some(3),
+            resolved_subspace_size: Some(2),
+            rng: (1, 1),
+            subspace_indices: vec![0, 1, 0, 2, 1, 2, 0, 1],
+            subspace_shifts: vec![0.0; 8],
+            hash_a: vec![HASH_MODULUS - 1; 16],
+            hash_b: vec![HASH_MODULUS - 1; 8],
+            counts: vec![0.0; 128],
+            mean: vec![0.0; 3],
+            m2: vec![0.0; 3],
+            n_stats: 1,
+            samples_seen: 1,
+            mass: 1.0,
+            scale: 1.0,
+        };
+
+        // resolved_subspace_size must match configured subspace_size.
+        let mut bad_sub = valid.clone();
+        bad_sub.resolved_subspace_size = Some(1);
+        assert!(matches!(
+            m.import(&bad_sub),
+            Err(RSHashError::InvalidState(_))
+        ));
+
+        // hash_a must be in 1..HASH_MODULUS; hash_b must be in 0..HASH_MODULUS.
+        for a in [0, -1, HASH_MODULUS] {
+            let mut bad = valid.clone();
+            bad.hash_a[0] = a;
+            assert!(matches!(m.import(&bad), Err(RSHashError::InvalidState(_))));
+        }
+        for b in [-1, HASH_MODULUS] {
+            let mut bad = valid.clone();
+            bad.hash_b[0] = b;
+            assert!(matches!(m.import(&bad), Err(RSHashError::InvalidState(_))));
+        }
+
+        // Default resolved_subspace_size must equal ceil(sqrt(dim)) when subspace_size is None.
+        let mut auto_sub = RSHash::new(4, 2, 16, None, 1.0, 0.01, 4, 7).unwrap();
+        let mut auto_bad = valid.clone();
+        auto_bad.dim = Some(5); // ceil(sqrt(5)) == 3 != 2
+        auto_bad.mean = vec![0.0; 5];
+        auto_bad.m2 = vec![0.0; 5];
+        assert!(matches!(
+            auto_sub.import(&auto_bad),
+            Err(RSHashError::InvalidState(_))
+        ));
+
+        // Checked multiplication prevents overflow on huge configured counts.
+        let mut huge = RSHash::new(usize::MAX, 2, 1, Some(2), 1.0, 0.0, 1, 0).unwrap();
+        assert!(matches!(
+            huge.import(&valid),
+            Err(RSHashError::InvalidState(_))
+        ));
+
+        // Verify i128 deferred modular reduction matches per-term modular reduction at max values.
+        m.import(&valid).unwrap();
+        let query = [1e6, -1e6, (HASH_MODULUS - 1) as f64];
+        let buckets = m.bucket_indices(&query);
+        let norm = m.normalized(&query);
+        let mut residues = [0i64; 2];
+        for member in 0..m.n_members {
+            for j in 0..2 {
+                let col = m.subspace_indices[member * 2 + j] as usize;
+                let v = (norm[col] + m.subspace_shifts[member * 2 + j]).floor();
+                residues[j] = (v as i64).rem_euclid(HASH_MODULUS);
+            }
+            for table in 0..m.n_hashes {
+                let mut ref_acc = i128::from(m.hash_b[member * m.n_hashes + table]);
+                for (j, &res) in residues.iter().enumerate() {
+                    let a = m.hash_a[(member * m.n_hashes + table) * 2 + j];
+                    ref_acc += i128::from((a * res).rem_euclid(HASH_MODULUS));
+                }
+                let expected =
+                    (ref_acc.rem_euclid(i128::from(HASH_MODULUS)) as usize) % m.sketch_width;
+                assert_eq!(buckets[member * m.n_hashes + table], expected);
+            }
+        }
     }
 }

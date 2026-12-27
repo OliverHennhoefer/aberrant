@@ -1,13 +1,12 @@
 //! Sliding-window iForestASD anomaly detector, ported from
 //! `aberrant/model/forest/asd.py`.
 
-use std::collections::VecDeque;
 use std::fmt;
 
+use super::{RingWindow, average_path_length};
 use crate::rng::Rng;
 
 const LEAF: u32 = u32::MAX;
-const EULER_MASCHERONI: f64 = 0.577_215_664_901_532_9;
 
 /// Errors returned by [`ASDIsolationForest`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,17 +43,6 @@ impl fmt::Display for AsdError {
 }
 
 impl std::error::Error for AsdError {}
-
-fn average_path_length(n: u64) -> f64 {
-    if n <= 1 {
-        return 0.0;
-    }
-    if n == 2 {
-        return 1.0;
-    }
-    let m = (n - 1) as f64;
-    2.0 * (m.ln() + EULER_MASCHERONI) - (2.0 * m) / (n as f64)
-}
 
 #[derive(Debug, Clone, Copy)]
 struct Node {
@@ -112,7 +100,7 @@ pub struct ASDIsolationForest {
     retrain_interval: usize,
     dim: Option<usize>,
     rng: Rng,
-    window: VecDeque<Vec<f64>>,
+    window: RingWindow,
     roots: Vec<usize>,
     nodes: Vec<Node>,
     c_n: f64,
@@ -161,7 +149,7 @@ impl ASDIsolationForest {
             retrain_interval,
             dim: None,
             rng: Rng::new(seed),
-            window: VecDeque::with_capacity(window_size),
+            window: RingWindow::new(window_size),
             roots: Vec::new(),
             nodes: Vec::new(),
             c_n,
@@ -240,10 +228,7 @@ impl ASDIsolationForest {
         if self.dim.is_none() {
             self.dim = Some(values.len());
         }
-        if self.window.len() == self.window_size {
-            self.window.pop_front();
-        }
-        self.window.push_back(values.to_vec());
+        self.window.push(values);
         self.samples_since_retrain += 1;
 
         let initial_fit_due = self.roots.is_empty() && self.window.len() == self.window_size;
@@ -444,7 +429,7 @@ impl ASDIsolationForest {
     /// Export learned state in the portable layout shared with Python.
     #[must_use]
     pub fn export(&self) -> ForestState {
-        let window: Vec<f64> = self.window.iter().flatten().copied().collect();
+        let window = self.window.export_rows();
         let mut node_feature = Vec::with_capacity(self.nodes.len());
         let mut node_value = Vec::with_capacity(self.nodes.len());
         for &root in &self.roots {
@@ -493,11 +478,7 @@ impl ASDIsolationForest {
                 if !state.window.is_empty() || !state.node_feature.is_empty() {
                     return Err(invalid("uninitialized forest cannot hold window or trees"));
                 }
-                (
-                    VecDeque::with_capacity(self.window_size),
-                    Vec::new(),
-                    Vec::new(),
-                )
+                (RingWindow::new(self.window_size), Vec::new(), Vec::new())
             }
             Some(d) => {
                 if d == 0
@@ -510,10 +491,7 @@ impl ASDIsolationForest {
                 if rows > self.window_size {
                     return Err(invalid("window exceeds window_size"));
                 }
-                let mut win = VecDeque::with_capacity(self.window_size);
-                for chunk in state.window.chunks_exact(d) {
-                    win.push_back(chunk.to_vec());
-                }
+                let win = RingWindow::from_flat(self.window_size, d, state.window.clone());
                 let (roots, nodes) = if state.node_feature.is_empty() {
                     (Vec::new(), Vec::new())
                 } else {

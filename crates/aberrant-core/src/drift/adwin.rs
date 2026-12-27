@@ -236,7 +236,10 @@ impl Window {
         let mut sum = 0.;
         let mut m2 = 0.;
         let mut removed = 0;
-        let mut pops = vec![0_usize; self.levels.len()];
+        // Every level represents buckets of size 2^level and total width fits in usize,
+        // so restore() and insert() maintain levels.len() <= usize::BITS.
+        let mut pops_buf = [0_usize; usize::BITS as usize];
+        let pops = &mut pops_buf[..self.levels.len()];
         for (level, row) in self.levels.iter().enumerate().rev() {
             let size = 1_usize << level;
             for &bucket in row {
@@ -264,7 +267,7 @@ impl Window {
         } else {
             0.
         };
-        for (row, take) in self.levels.iter_mut().zip(pops) {
+        for (row, &take) in self.levels.iter_mut().zip(pops.iter()) {
             if take > 0 {
                 row.drain(..take);
             }
