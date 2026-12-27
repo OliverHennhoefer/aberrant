@@ -14,6 +14,7 @@ __all__ = [
     "ranking_metrics",
     "PeakWindow",
     "grimshaw_grid",
+    "BayesTracker",
     "bayes_quantile",
     "bayes_update",
     "CalibrationWindow",
@@ -1040,6 +1041,44 @@ def bayes_update(
     ]
     | None
 ): ...
+
+@final
+class BayesTracker:
+    def __new__(
+        cls,
+        runs: list[
+            tuple[
+                int,
+                float,
+                tuple[float, float, float],
+                tuple[float, float, float, float],
+                tuple[float, float, float],
+            ]
+        ],
+    ) -> Self: ...
+    def __len__(self) -> int: ...
+    def observe(
+        self,
+        base: tuple[float, float, float, float],
+        x: float,
+        hazard: float,
+        limit: int,
+        minimum: float,
+    ) -> bool: ...
+    def quantile(self, p: float, guess: float | None = None) -> float | None: ...
+    def survival(self, max_age: int) -> list[float]: ...
+    def weights_by_length(self, cap: int) -> list[tuple[int, float]]: ...
+    def export(
+        self,
+    ) -> list[
+        tuple[
+            int,
+            float,
+            tuple[float, float, float],
+            tuple[float, float, float, float],
+            tuple[float, float, float],
+        ]
+    ]: ...
 
 @final
 class PeakWindow:
