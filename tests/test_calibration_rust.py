@@ -295,6 +295,13 @@ def test_sorted_scores_legacy_unpickling_and_atomic_replay(monkeypatch):
         assert legacy.items == [(1.0, 0)]
         assert list(legacy._recent) == [1.0]
 
+        round_tripped = pickle.loads(pickle.dumps(legacy))
+        assert round_tripped.backend == "auto"
+        assert round_tripped._native is None
+        assert round_tripped._weights == []
+        assert round_tripped.items == [(1.0, 0)]
+        assert list(round_tripped._recent) == [1.0]
+
     weighted = SortedScores.__new__(SortedScores)
     weighted.__setstate__(
         {

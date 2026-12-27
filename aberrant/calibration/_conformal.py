@@ -514,14 +514,13 @@ class SortedScores:
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         vars(self).update(state)
-        has_backend = "backend" in state
         self.backend = state.get("backend", "auto")
         self._weights = state.get("_weights", [])
         module = resolve_backend(self.backend)
         self._native = None
         if (
             module is not None
-            and (has_backend or self._weights)
+            and bool(self._weights)
             and all(_fits_float(x) for x in self._recent)
         ):
             native = module.WeightedWindow(self.max_len, self._weights)
