@@ -511,10 +511,13 @@ impl Tree {
     ) -> Result<Self, ForestError> {
         let invalid = ForestError::InvalidState;
         let count = state.size.len();
+        let box_values = count
+            .checked_mul(dim)
+            .ok_or(invalid("tree box array length overflows"))?;
         if state.cut_dim.len() != count
             || state.cut.len() != count
-            || state.low.len() != count * dim
-            || state.high.len() != count * dim
+            || state.low.len() != box_values
+            || state.high.len() != box_values
         {
             return Err(invalid("tree arrays differ in length"));
         }
@@ -524,12 +527,21 @@ impl Tree {
         if count > 2 * MAX_SAMPLE_SIZE {
             return Err(invalid("tree is too large"));
         }
+        if !state.cut.iter().all(|v| v.is_finite())
+            || !state.low.iter().all(|v| v.is_finite())
+            || !state.high.iter().all(|v| v.is_finite())
+        {
+            return Err(invalid("tree holds non-finite floats"));
+        }
+        let boxes_cap = box_values
+            .checked_mul(2)
+            .ok_or(invalid("tree box buffer length overflows"))?;
         let (state_bits, increment) = state.rng;
         rng.set_state(state_bits, increment);
         let mut tree = Self::new(rng);
         tree.dim = dim;
         tree.nodes = Vec::with_capacity(count);
-        tree.boxes = Vec::with_capacity(2 * dim * count);
+        tree.boxes = Vec::with_capacity(boxes_cap);
         // Branches whose children are not all placed yet.
         let mut open: Vec<u32> = Vec::new();
         for i in 0..count {
@@ -566,14 +578,21 @@ impl Tree {
                     .ok()
                     .filter(|&cut_dim| (cut_dim as usize) < dim)
                     .ok_or(invalid("cut dimension out of range"))?;
+                if low.iter().zip(high).any(|(a, b)| a > b) {
+                    return Err(invalid("branch box lower corner exceeds upper corner"));
+                }
                 node.cut = state.cut[i];
                 open.push(index);
-            } else if low
-                .iter()
-                .zip(high)
-                .any(|(a, b)| a.to_bits() != b.to_bits())
-            {
-                return Err(invalid("leaf box is not a point"));
+            } else if state.cut_dim[i] == -1 {
+                if low
+                    .iter()
+                    .zip(high)
+                    .any(|(a, b)| a.to_bits() != b.to_bits())
+                {
+                    return Err(invalid("leaf box is not a point"));
+                }
+            } else {
+                return Err(invalid("leaf cut_dim must be -1"));
             }
             tree.nodes.push(node);
             tree.boxes.extend_from_slice(low);
@@ -607,7 +626,9 @@ impl Tree {
             if node.is_leaf() {
                 below[i] = u64::from(node.size);
             } else {
-                below[i] = below[node.left as usize] + below[node.right as usize];
+                below[i] = below[node.left as usize]
+                    .checked_add(below[node.right as usize])
+                    .ok_or(invalid("branch size sum overflows"))?;
                 if below[i] != u64::from(node.size) {
                     return Err(invalid("branch size is not the sum of its children"));
                 }
@@ -947,14 +968,15 @@ impl RandomCutForest {
         if state.trees.len() != self.trees.len() {
             return Err(invalid("the number of trees differs from n_trees"));
         }
-        let window = usize::try_from(state.window)
-            .ok()
-            .filter(|&window| window <= self.sample_size)
-            .ok_or(invalid("the window exceeds sample_size"))?;
         let inserted = usize::try_from(state.inserted)
             .ok()
-            .filter(|&inserted| inserted >= window)
-            .ok_or(invalid("the window exceeds the inserted shingles"))?;
+            .ok_or(invalid("the inserted shingle count is too large"))?;
+        let window = usize::try_from(state.window)
+            .ok()
+            .filter(|&window| window == inserted.min(self.sample_size))
+            .ok_or(invalid(
+                "the window does not match inserted shingles and sample_size",
+            ))?;
         let history: VecDeque<Vec<f64>> = match state.dim {
             None if state.history.is_empty() && inserted == 0 => VecDeque::new(),
             None => return Err(invalid("history without a dimension")),
@@ -973,7 +995,11 @@ impl RandomCutForest {
         if history.len() > self.shingle_size || complete != (inserted > 0) {
             return Err(invalid("history does not match the inserted shingles"));
         }
-        let point_dim = state.dim.unwrap_or(0) * self.shingle_size;
+        let point_dim = state
+            .dim
+            .unwrap_or(0)
+            .checked_mul(self.shingle_size)
+            .ok_or(invalid("shingled dimension overflows"))?;
         let trees = self
             .trees
             .iter()
@@ -1223,5 +1249,59 @@ mod tests {
             assert_eq!(forest.export(), before);
         }
         forest.import(&good).unwrap();
+    }
+
+    #[test]
+    fn hardened_import_rejects_corrupted_state() {
+        let mut forest = RandomCutForest::new(3, 8, 1, None, 0).unwrap();
+        scores(&mut forest, &stream(7, 30, 2));
+        let good = forest.export();
+        let corruptions: Vec<fn(&mut ForestState)> = vec![
+            |s| s.trees[0].cut[0] = f64::NAN,
+            |s| s.trees[0].cut[0] = f64::INFINITY,
+            |s| s.trees[0].low[0] = f64::NEG_INFINITY,
+            |s| s.trees[0].high[0] = f64::INFINITY,
+            |s| {
+                let leaf = s.trees[0].cut_dim.iter().position(|&d| d == -1).unwrap();
+                s.trees[0].cut_dim[leaf] = -2;
+            },
+            |s| s.trees[0].low[0] = s.trees[0].high[0] + 1.0,
+            |s| s.inserted = 4, // window is 8, min(4, 8) = 4
+            |s| s.inserted = 3, // window != min(inserted, sample_size)
+        ];
+        for corrupt in corruptions {
+            let mut state = good.clone();
+            corrupt(&mut state);
+            let before = forest.export();
+            assert!(matches!(
+                forest.import(&state),
+                Err(ForestError::InvalidState(_))
+            ));
+            assert_eq!(forest.export(), before);
+        }
+
+        // window < min(inserted, sample_size).
+        let mut small = RandomCutForest::new(1, 4, 1, None, 0).unwrap();
+        small.learn(&[1.0]).unwrap();
+        let mut bad_window = small.export();
+        bad_window.inserted = 2; // window == 1 != min(2, 4) == 2
+        assert!(matches!(
+            small.import(&bad_window),
+            Err(ForestError::InvalidState(_))
+        ));
+
+        // dim * shingle_size overflow.
+        let mut shingled = RandomCutForest::new(1, 2, 2, None, 0).unwrap();
+        let overflow = ForestState {
+            dim: Some(usize::MAX / 2 + 1),
+            history: vec![],
+            inserted: 0,
+            window: 0,
+            trees: vec![TreeState::default()],
+        };
+        assert!(matches!(
+            shingled.import(&overflow),
+            Err(ForestError::InvalidState(_))
+        ));
     }
 }

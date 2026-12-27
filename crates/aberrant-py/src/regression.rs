@@ -4,7 +4,7 @@
     clippy::needless_pass_by_value,
     reason = "owned buffers at the Python boundary"
 )]
-use crate::buffers::check;
+use crate::buffers::{check, vectors, writable};
 use aberrant_core::forecast::regression;
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyOverflowError, PyValueError};
@@ -30,14 +30,11 @@ fn regression_scale(
     spread: Vector,
     out: Vector,
 ) -> PyResult<()> {
-    check(
-        values.dimensions() == 1
-            && values.shape() == center.shape()
-            && values.shape() == spread.shape()
-            && values.shape() == out.shape(),
-    )?;
+    check(vectors(&values, [&center, &spread, &out]))?;
+    writable(&out)?;
     let mut row = values.to_vec(py)?;
-    regression::standardize(&mut row, &center.to_vec(py)?, &spread.to_vec(py)?);
+    regression::standardize(&mut row, &center.to_vec(py)?, &spread.to_vec(py)?)
+        .map_err(crate::numeric_error)?;
     out.copy_from_slice(py, &row)
 }
 
@@ -50,12 +47,7 @@ fn rls_reduce(
     out: Vector,
 ) -> PyResult<()> {
     let n = gain.item_count();
-    check(
-        gain.dimensions() == 1
-            && projected.shape() == [n]
-            && matrix.shape() == [n, n]
-            && out.shape() == [n, n],
-    )?;
+    check(vectors(&gain, [&projected]) && matrix.shape() == [n, n] && out.shape() == [n, n])?;
     let mut data = matrix.to_vec(py)?;
     regression::reduce(&mut data, &gain.to_vec(py)?, &projected.to_vec(py)?)
         .map_err(PyValueError::new_err)?;
@@ -72,12 +64,7 @@ fn rls_finish(
     weights: Vector,
 ) -> PyResult<()> {
     let n = gain.item_count();
-    check(
-        gain.dimensions() == 1
-            && reduced.shape() == [n]
-            && matrix.shape() == [n, n]
-            && weights.shape() == [n],
-    )?;
+    check(vectors(&gain, [&reduced, &weights]) && matrix.shape() == [n, n])?;
     let mut data = matrix.to_vec(py)?;
     regression::finish(
         &mut data,
@@ -101,11 +88,7 @@ fn pa_step(
     options: (f64, f64),
     out: Vector,
 ) -> PyResult<()> {
-    check(
-        weights.dimensions() == 1
-            && weights.shape() == design.shape()
-            && weights.shape() == out.shape(),
-    )?;
+    check(vectors(&weights, [&design, &out]))?;
     let mut coeff = weights.to_vec(py)?;
     regression::passive(
         &mut coeff,
@@ -114,7 +97,8 @@ fn pa_step(
         norm_squared,
         options.0,
         options.1,
-    );
+    )
+    .map_err(crate::numeric_error)?;
     finite(&coeff)?;
     out.copy_from_slice(py, &coeff)
 }
@@ -130,11 +114,7 @@ fn sgd_step(
     out: (Vector, Vector),
 ) -> PyResult<()> {
     check(
-        weights.dimensions() == 1
-            && weights.shape() == design.shape()
-            && weights.shape() == squares.shape()
-            && weights.shape() == out.0.shape()
-            && weights.shape() == out.1.shape()
+        vectors(&weights, [&design, &squares, &out.0, &out.1])
             && !out.0.readonly()
             && !out.1.readonly(),
     )?;
@@ -148,7 +128,8 @@ fn sgd_step(
         options.0,
         options.1,
         options.2,
-    );
+    )
+    .map_err(crate::numeric_error)?;
     finite(&coeff)?;
     finite(&sums)?;
     out.0.copy_from_slice(py, &coeff)?;

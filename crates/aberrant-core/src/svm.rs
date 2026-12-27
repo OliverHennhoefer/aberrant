@@ -125,17 +125,26 @@ pub fn kernel_exponents(
 /// nine. Generate only this band, in upper-triangle order.
 ///
 /// # Errors
-/// Samples must have the width of the moment vectors.
+/// Samples must have the width of the moment vectors. The complete band
+/// must fit in one allocation.
 pub fn near_pairs(
     samples: &mut [f64],
     mean: &[f64],
     std: &[f64],
 ) -> Result<Vec<f64>, &'static str> {
+    const NEIGHBORS: usize = 9;
     standardize(samples, mean, std)?;
     let width = mean.len();
+    let mut rows = samples.chunks_exact(width);
+    let pairs = (1..=NEIGHBORS)
+        .map(|lag| rows.len().saturating_sub(lag))
+        .sum::<usize>();
     let mut output = Vec::new();
-    for (i, row) in samples.chunks_exact(width).enumerate() {
-        for other in samples[(i + 1) * width..].chunks_exact(width).take(9) {
+    output
+        .try_reserve_exact(pairs.saturating_mul(width))
+        .map_err(|_| "too many sample pairs")?;
+    while let Some(row) = rows.next() {
+        for other in rows.clone().take(NEIGHBORS) {
             output.extend(row.iter().zip(other).map(|(&x, &y)| x - y));
         }
     }
@@ -188,6 +197,22 @@ mod tests {
         let pairs = near_pairs(&mut data, &[0.0], &[1.0]).unwrap();
         assert_eq!(pairs.len(), 54);
         assert_eq!(&pairs[7..11], &[-8.0, -9.0, -1.0, -2.0]);
+    }
+
+    #[test]
+    fn gamma_band_handles_short_and_multicolumn_samples() {
+        for n in 0..=50 {
+            let mut rows: Vec<_> = (0..n * 2).map(f64::from).collect();
+            let pairs = near_pairs(&mut rows, &[1., 2.], &[2., 4.]).unwrap();
+            let mut expected = Vec::new();
+            for i in 0..n {
+                for j in i + 1..n.min(i + 10) {
+                    let delta = f64::from(i - j);
+                    expected.extend([delta, delta * 0.5]);
+                }
+            }
+            assert_eq!(pairs, expected);
+        }
     }
 
     #[test]

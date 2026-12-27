@@ -167,7 +167,8 @@ class LeadErrors:
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         vars(self).update(state)
-        self._rust = resolve_backend(getattr(self, "_backend", "python"))
+        self._backend = state.get("_backend", "auto")
+        self._rust = resolve_backend(self._backend)
 
     def _scored(self) -> range:
         """Leads with an issued forecast for the next value."""
