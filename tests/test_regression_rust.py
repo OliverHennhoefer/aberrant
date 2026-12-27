@@ -137,3 +137,26 @@ def test_knn_regressor_does_not_mutate_before_commit(monkeypatch):
         model.learn_one({"x": 10.0}, 10.0)
     assert model._size == 4
     assert model.predict_one({"x": 1.0}) is not None
+
+
+def test_vector_shape_errors_precede_readonly_checks():
+    rs = pytest.importorskip("aberrant_rs")
+    values = np.arange(6.0)
+    out = values[::-2]
+    out.flags.writeable = False
+    x = values[::2]
+    with pytest.raises(ValueError, match="shapes"):
+        rs.regression_scale(x, x[:, None], x, out)
+    with pytest.raises(BufferError, match="read-only"):
+        rs.regression_scale(x, x, x, out)
+    np.testing.assert_array_equal(values, np.arange(6.0))
+
+
+def test_vector_outputs_can_overlap_their_inputs():
+    rs = pytest.importorskip("aberrant_rs")
+    values = np.arange(8.0)
+    view = values[::2]
+    expected = (view - 1.0) / 2.0
+    rs.regression_scale(view, np.ones(4), np.full(4, 2.0), view[::-1])
+    np.testing.assert_array_equal(view[::-1], expected)
+    np.testing.assert_array_equal(values[1::2], [1.0, 3.0, 5.0, 7.0])

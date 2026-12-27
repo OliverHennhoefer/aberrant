@@ -1,6 +1,7 @@
 """Event order, optional ranking metrics and range curves in both backends."""
 
 import math
+import pickle
 from collections import UserDict
 
 import numpy as np
@@ -8,6 +9,7 @@ import pytest
 
 from aberrant._utils import backend
 from aberrant.evaluate import PrequentialEvaluator, vus
+from aberrant.exceptions import MissingOptionalDependencyError
 from aberrant.model import NullModel, RandomModel
 from tests.backend_helpers import switch_backend
 
@@ -156,4 +158,78 @@ def test_evaluation_helpers_reject_invalid_shapes_and_thresholds():
     out = np.ones(4)
     with pytest.raises(ValueError):
         curves.curve(1, out, out, np.empty(2))
+    precision = np.empty(3)
+    precision.flags.writeable = False
+    with pytest.raises(ValueError):
+        curves.curve(1, out, out, precision)
     np.testing.assert_array_equal(out, np.ones(4))
+
+
+def test_rust_evaluator_computes_metrics_and_pickles_without_sklearn(monkeypatch):
+    rs = pytest.importorskip("aberrant_rs")
+
+    def missing(_name):
+        raise ModuleNotFoundError("sklearn")
+
+    monkeypatch.setattr("aberrant.evaluate._metrics.import_module", missing)
+    evaluator = PrequentialEvaluator(
+        RandomModel(seed=7, backend="python"),
+        metrics=True,
+        backend="rust",
+        measure_time=False,
+    )
+    events = [({"x": float(i)}, i % 2) for i in range(12)]
+    records = list(evaluator.iter_evaluate(events))
+    pairs = [(r.label, r.score) for r in records if r.label is not None]
+    expected_ap, expected_auc, expected_rate = rs.ranking_metrics(
+        pairs, backend.reduction_block()
+    )
+    result = evaluator.result()
+    assert result.average_precision == expected_ap
+    assert result.roc_auc == expected_auc
+    assert result.metric_prevalence == expected_rate
+
+    payload = pickle.dumps(evaluator)
+    assert b"sklearn" not in payload
+    restored = pickle.loads(payload)
+    assert restored._ranking._ap is None
+    assert restored._ranking._auc is None
+    assert restored.result() == result
+
+    extra = restored.update({"x": 12.0}, 1)
+    pairs.append((extra.label, extra.score))
+    updated_ap, updated_auc, updated_rate = rs.ranking_metrics(
+        pairs, backend.reduction_block()
+    )
+    updated = restored.result()
+    assert updated.average_precision == updated_ap
+    assert updated.roc_auc == updated_auc
+    assert updated.metric_prevalence == updated_rate
+
+
+def test_unpickled_python_evaluator_raises_when_sklearn_missing(monkeypatch):
+    pytest.importorskip("aberrant_rs")
+
+    def missing(_name):
+        raise ModuleNotFoundError("sklearn")
+
+    monkeypatch.setattr("aberrant.evaluate._metrics.import_module", missing)
+    evaluator = PrequentialEvaluator(
+        RandomModel(seed=7, backend="python"),
+        metrics=True,
+        backend="auto",
+        measure_time=False,
+    )
+    assert evaluator.active_backend == "rust"
+    evaluator.update({"x": 0.0}, 0)
+    evaluator.update({"x": 1.0}, 1)
+    payload = pickle.dumps(evaluator)
+    assert b"sklearn" not in payload
+
+    monkeypatch.setattr(backend, "rust_module", lambda: None)
+    restored = pickle.loads(payload)
+    assert restored.active_backend == "python"
+    with pytest.raises(MissingOptionalDependencyError, match="eval"):
+        restored.result()
+    with pytest.raises(MissingOptionalDependencyError, match="eval"):
+        restored._ranking.snapshot(None)
